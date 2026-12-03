@@ -108,7 +108,7 @@ flowchart LR
 
    字库会单独打包成 `assets.bin`，`idf.py flash` 时自动烧到 assets 分区。
 
-3. **macOS 模拟器**（需要 `brew install cmake ninja sdl2 libwebsockets cjson jpeg-turbo libpng`）
+3. **macOS 模拟器**（需要 `brew install cmake ninja pkg-config sdl2 libpng libwebsockets cjson jpeg-turbo`）
 
    ```sh
    cmake -G Ninja -B sim/build sim && cmake --build sim/build -j
