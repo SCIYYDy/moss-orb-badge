@@ -36,8 +36,9 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
-        PRIV_REQUIRES svc
+        PRIV_REQUIRES svc orb_net
     )
+    set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()
     add_library(orb_ui STATIC ${ORB_UI_SRCS})
     target_include_directories(orb_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")

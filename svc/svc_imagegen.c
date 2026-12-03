@@ -11,6 +11,12 @@
     "text, watermark, signature, logo, frame, border, circular frame, round border, " \
     "vignette border, white margin, blurry, low quality, bad anatomy, deformed hands"
 
+/*
+ * Unified v5 Frame FX defaults (aligned with ui/media/orb_media.c orb_media_fx_defaults()
+ * and docs/media-format.md): full-image wind OFF, ribbons v5 (feather 1.5, amp 8,
+ * radius 12, wavelength 200, speed 0.5), sheen holo, fog 0.5 #fff6ec, parallax 1.0.
+ * Style presets only customize prompt, color grading, and particle species/color/dir.
+ */
 static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
     [SVC_IMG_PRESET_XIANXIA] = {
         .id = SVC_IMG_PRESET_XIANXIA,
@@ -21,10 +27,10 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "主体人物或核心视觉元素严格居中构图，青金与朱砂流光光效，"
             "背景延展至四角边缘可被裁切，画面精致细腻、体积光与粒子感丰富，无圆形边框，无文字无水印。",
         .negative_prompt = COMMON_NEG ", modern clothing, sci-fi, monochrome, dull colors",
-        .wind_on = true, .wind_amp = 6.0f, .wind_wavelength = 140.0f, .wind_speed = 1.1f, .wind_anchor = 0.85f,
-        .fog_density = 0.45f, .fog_color = "#fff6ec",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
         .particle_type = "dust", .particle_color = "#FFD470", .particle_dir = "up",
-        .sheen_style = "gold",
+        .sheen_style = "holo",
     },
     [SVC_IMG_PRESET_CYBER] = {
         .id = SVC_IMG_PRESET_CYBER,
@@ -35,9 +41,9 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "主体严格居中构图，雨夜霓虹全息质感与金属反光细节拉满，背景自然延展至画面边缘，"
             "无圆形外框，无任何文字、招牌字母或水印。",
         .negative_prompt = COMMON_NEG ", ancient, pastoral, low contrast, washed out, readable text, neon letters",
-        .wind_on = true, .wind_amp = 4.5f, .wind_wavelength = 110.0f, .wind_speed = 1.6f, .wind_anchor = 0.90f,
-        .fog_density = 0.35f, .fog_color = "#102838",
-        .particle_type = "dust", .particle_color = "#00F5FF", .particle_dir = "down",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
+        .particle_type = "ember", .particle_color = "#00F5FF", .particle_dir = "down",
         .sheen_style = "holo",
     },
     [SVC_IMG_PRESET_FAIRYTALE] = {
@@ -49,8 +55,8 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "主体居中构图，繁花萤火、琉璃光斑与柔雾层次细腻，背景向四角自然淡出可裁切，"
             "无边框无画框，无文字无水印。",
         .negative_prompt = COMMON_NEG ", horror, dark grim, gore, grayscale",
-        .wind_on = true, .wind_amp = 5.5f, .wind_wavelength = 160.0f, .wind_speed = 0.9f, .wind_anchor = 0.80f,
-        .fog_density = 0.40f, .fog_color = "#ffeef8",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
         .particle_type = "petal", .particle_color = "#FFB7F0", .particle_dir = "up",
         .sheen_style = "holo",
     },
@@ -63,8 +69,8 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "主体居中构图，星环折射与深空微粒细节极致清晰，背景星海满铺至边缘无黑边，"
             "无圆形边框，无文字无水印。",
         .negative_prompt = COMMON_NEG ", daytime sky, flat cartoon, muddy brown, white margin",
-        .wind_on = true, .wind_amp = 3.5f, .wind_wavelength = 200.0f, .wind_speed = 0.6f, .wind_anchor = 0.50f,
-        .fog_density = 0.30f, .fog_color = "#1a1e40",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
         .particle_type = "star", .particle_color = "#7CE8FF", .particle_dir = "drift",
         .sheen_style = "holo",
     },
@@ -77,10 +83,10 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "主体严格居中构图，战甲雕纹、余烬火星与体积烟尘极其细腻，背景暗流延展至四角边缘，"
             "无圆形画框，无文字无水印。",
         .negative_prompt = COMMON_NEG ", cute pastel, bright daytime, flat shading, chibi",
-        .wind_on = true, .wind_amp = 7.0f, .wind_wavelength = 120.0f, .wind_speed = 1.4f, .wind_anchor = 0.92f,
-        .fog_density = 0.55f, .fog_color = "#2a1210",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
         .particle_type = "ember", .particle_color = "#FF5A1F", .particle_dir = "up",
-        .sheen_style = "gold",
+        .sheen_style = "holo",
     },
     [SVC_IMG_PRESET_ANIME] = {
         .id = SVC_IMG_PRESET_ANIME,
@@ -91,10 +97,10 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
             "人物或核心主体严格居中构图，逆光丁达尔光斑与氛围微粒层次丰富，"
             "画面铺满整个正方形画布，无圆形边框，无文字无水印。",
         .negative_prompt = COMMON_NEG ", 3d realistic photo, western comic, muddy, extra limbs",
-        .wind_on = true, .wind_amp = 5.0f, .wind_wavelength = 150.0f, .wind_speed = 1.0f, .wind_anchor = 0.85f,
-        .fog_density = 0.20f, .fog_color = "#fff2f6",
-        .particle_type = "petal", .particle_color = "#FF8FB8", .particle_dir = "drift",
-        .sheen_style = "white",
+        .wind_on = false, .wind_amp = 4.0f, .wind_wavelength = 150.0f, .wind_speed = 0.8f, .wind_anchor = 0.6f,
+        .fog_density = 0.5f, .fog_color = "#fff6ec",
+        .particle_type = "petal", .particle_color = "#FF8FB8", .particle_dir = "down",
+        .sheen_style = "holo",
     },
 };
 
@@ -186,11 +192,13 @@ char *svc_imagegen_build_orbm_metadata(svc_img_preset_id_t preset,
     cJSON_AddItemToObject(fx, "wind", wind);
 
     cJSON *ribbons = cJSON_CreateObject();
-    cJSON_AddBoolToObject(ribbons, "on", 0);
+    cJSON_AddBoolToObject(ribbons, "on", 1);
+    cJSON_AddStringToObject(ribbons, "algo", "v5");
+    cJSON_AddNumberToObject(ribbons, "feather", 1.5);
     cJSON_AddNumberToObject(ribbons, "amp", 8);
-    cJSON_AddNumberToObject(ribbons, "radius", 28);
-    cJSON_AddNumberToObject(ribbons, "wavelength", 120);
-    cJSON_AddNumberToObject(ribbons, "speed", 1.5);
+    cJSON_AddNumberToObject(ribbons, "radius", 12);
+    cJSON_AddNumberToObject(ribbons, "wavelength", 200);
+    cJSON_AddNumberToObject(ribbons, "speed", 0.5);
     cJSON_AddItemToObject(ribbons, "strokes", cJSON_CreateArray());
     cJSON_AddItemToObject(fx, "ribbons", ribbons);
 

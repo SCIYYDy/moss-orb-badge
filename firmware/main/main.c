@@ -19,19 +19,39 @@
 
 static const char *TAG = "orb_main";
 
+static void log_mem_snapshot(const char *stage)
+{
+    size_t int_free    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t int_min     = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t int_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t dma_free    = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    size_t ps_free     = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    size_t ps_min      = heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM);
+    ESP_LOGI(TAG,
+             "[mem:%s] INT free=%u KB min=%u KB maxblk=%u KB | DMA=%u KB | PSRAM free=%u KB min=%u KB",
+             stage,
+             (unsigned)(int_free / 1024),
+             (unsigned)(int_min / 1024),
+             (unsigned)(int_largest / 1024),
+             (unsigned)(dma_free / 1024),
+             (unsigned)(ps_free / 1024),
+             (unsigned)(ps_min / 1024));
+}
+
 /*
  * Firmware task topology (ESP32-S3 dual-core, PSRAM stacks where SPI-flash safe):
  *   - wifi / tiT (LwIP)  : Core 0 / Any, Prio 23 / 18, Internal SRAM (ESP-IDF defaults)
- *   - orb_audio_play     : Core 1,       Prio 6,       4096 B Internal SRAM (128 KB ring in PSRAM)
- *   - orb_afe_feed       : Core 1,       Prio 6,       4096 B Internal SRAM (active during mic)
- *   - orb_afe_fetch      : Core 1,       Prio 5,       4096 B Internal SRAM (AFE state in PSRAM)
+ *   - orb_audio_play     : Core 1,       Prio 6,       4096 B PSRAM (128 KB ring + 8 KB SFX in PSRAM)
+ *   - orb_afe_feed       : Core 1,       Prio 6,       4096 B PSRAM (static internal TCB; active during mic)
+ *   - orb_afe_fetch      : Core 1,       Prio 5,       4096 B Internal SRAM (AFE state in PSRAM; invokes callbacks)
  *   - lvgl (adapter)     : Core Any,     Prio 6,       8192 B Internal SRAM (draw bufs in PSRAM; FATFS/NVS safe)
+ *   - lv_draw_sw (x1)    : Core Any,     Prio 5,       8192 B Internal SRAM (single SW draw unit)
  *   - websocket_task     : Core Any,     Prio 5,       6144 B Internal SRAM (RX reassembly in PSRAM)
  *   - orb_moss_live      : Core 0,       Prio 4,       6144 B PSRAM (network/audio-control only; no flash/NVS)
  *   - orb_meeting_live   : Core 0,       Prio 4,       8192 B PSRAM (ASR/LLM only; /media/notes write on LVGL task)
  *   - orb_frame_live     : Core 0,       Prio 4,       8192 B PSRAM (ASR/ImageGen only; ORBM write on LVGL task)
  *   - httpd (orb_web)    : Core 0,       Prio 4,       8192 B Internal SRAM (streams uploads to FATFS)
- *   - orb_audio_cli      : Core 0,       Prio 1,       3072 B Internal SRAM
+ *   - orb_audio_cli      : Core 0,       Prio 1,       3072 B PSRAM
  */
 
 static SemaphoreHandle_t s_net_url_mux = NULL;
@@ -112,6 +132,7 @@ static void on_net_status_changed(const orb_net_status_t *status, void *user_dat
             }
         }
         push_web_state_to_ui(false);
+        log_mem_snapshot("after_wifi_ip");
     } else if (status->state == ORB_WIFI_DISCONNECTED || status->state == ORB_WIFI_FAILED) {
         if (s_net_url_mux && xSemaphoreTake(s_net_url_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
             s_board_ip[0] = '\0';
@@ -170,9 +191,7 @@ void app_main(void)
         on_net_status_changed(&net_st, NULL);
     }
 
-    ESP_LOGI(TAG, "Free internal RAM: %u KB, Free PSRAM: %u KB",
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
-             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+    log_mem_snapshot("boot_after_ui");
 
     /* UI timers and display refresh run inside esp_lv_adapter task */
     while (true) {

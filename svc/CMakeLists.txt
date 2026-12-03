@@ -14,6 +14,7 @@ if(ESP_PLATFORM)
         REQUIRES ui json
         PRIV_REQUIRES orb_net
     )
+    set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()
     add_library(orb_svc STATIC ${ORB_SVC_SRCS})
     target_include_directories(orb_svc PUBLIC
