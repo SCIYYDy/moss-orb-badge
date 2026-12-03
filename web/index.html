@@ -1,0 +1,1834 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>小圆屏 · 电子挂画上传</title>
+<style>
+:root {
+  --bg: #000000;
+  --surface: #111116;
+  --surface2: #191922;
+  --surface3: #22222e;
+  --border: #262632;
+  --text: #ffffff;
+  --sub: #b8b8c4;
+  --mut: #7a7a88;
+  --accent1: #ff7e5f;
+  --accent2: #feb47b;
+  --accent3: #c86dd7;
+  --moss1: #7c5cff;
+  --moss2: #2fd3ff;
+  --ok: #4ade80;
+  --warn: #ff4d5e;
+  --radius-card: 22px;
+  --radius-pill: 999px;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100dvh;
+  overflow-x: hidden;
+}
+body {
+  padding-bottom: calc(96px + env(safe-area-inset-bottom));
+}
+.ambient-bg {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(circle at 50% 18%, rgba(255,126,95,0.16) 0%, rgba(200,109,215,0.08) 32%, transparent 62%),
+    radial-gradient(circle at 82% 72%, rgba(124,92,255,0.08) 0%, transparent 45%);
+}
+.app {
+  position: relative; z-index: 1;
+  max-width: 460px; margin: 0 auto;
+  padding: calc(12px + env(safe-area-inset-top)) 16px 24px;
+}
+/* Header */
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 14px;
+}
+.brand {
+  display: flex; align-items: center; gap: 9px; min-width: 0;
+}
+.brand-orb {
+  width: 26px; height: 26px; border-radius: 50%;
+  background: radial-gradient(circle at 32% 28%, #ffe1b5 0%, var(--accent2) 32%, var(--accent1) 70%, var(--accent3) 100%);
+  box-shadow: 0 0 18px rgba(255,126,95,0.55);
+  flex-shrink: 0;
+}
+.brand-title {
+  font-size: 16px; font-weight: 600; letter-spacing: 0.2px; white-space: nowrap;
+}
+.brand-sub {
+  font-size: 11px; color: var(--mut); margin-top: 1px; white-space: nowrap;
+}
+.status-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: var(--radius-pill);
+  background: rgba(25,25,34,0.88);
+  border: 1px solid var(--border);
+  font-size: 11.5px; color: var(--sub);
+  cursor: pointer; flex-shrink: 0;
+  max-width: 58%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.status-dot {
+  width: 7px; height: 7px; border-radius: 50%;
+  background: var(--ok);
+  box-shadow: 0 0 8px var(--ok);
+  flex-shrink: 0;
+}
+.status-dot.warn { background: #ffb84d; box-shadow: 0 0 8px #ffb84d; }
+.status-dot.err { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+
+/* Circular Preview Stage */
+.stage-wrap {
+  display: flex; flex-direction: column; align-items: center;
+  margin: 4px 0 18px;
+}
+.bezel {
+  position: relative;
+  width: min(74vw, 296px);
+  height: min(74vw, 296px);
+  border-radius: 50%;
+  padding: 6px;
+  background: linear-gradient(145deg, #2d2d39 0%, #14141a 52%, #24242f 100%);
+  box-shadow:
+    0 22px 54px rgba(0,0,0,0.85),
+    0 0 42px rgba(255,126,95,0.16),
+    inset 0 1px 1px rgba(255,255,255,0.14);
+}
+.screen-circle {
+  position: relative;
+  width: 100%; height: 100%;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #000000;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.screen-circle canvas {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  display: block;
+}
+#fxOverlay { pointer-events: none; }
+.crop-reticle {
+  position: absolute; inset: 0; border-radius: 50%;
+  pointer-events: none; opacity: 0; transition: opacity 0.2s ease;
+}
+.crop-reticle.active { opacity: 1; }
+.crop-reticle::before {
+  content: ""; position: absolute; inset: 4.5%;
+  border-radius: 50%;
+  border: 1.5px dashed rgba(255,255,255,0.55);
+  box-shadow: 0 0 0 999px rgba(0,0,0,0.34);
+}
+.crop-reticle::after {
+  content: ""; position: absolute;
+  left: 50%; top: 50%; width: 18px; height: 18px;
+  margin: -9px 0 0 -9px;
+  border-radius: 50%;
+  border: 1px solid rgba(255,255,255,0.45);
+}
+.empty-overlay {
+  position: absolute; inset: 0;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; padding: 24px; cursor: pointer;
+  background: radial-gradient(circle at 50% 42%, rgba(255,126,95,0.18), rgba(0,0,0,0.65) 70%);
+  transition: opacity 0.25s ease;
+}
+.empty-overlay.hidden { opacity: 0; pointer-events: none; }
+.empty-icon {
+  width: 52px; height: 52px; border-radius: 50%;
+  display: grid; place-items: center;
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.16);
+  margin-bottom: 12px;
+}
+.empty-title { font-size: 16px; font-weight: 600; }
+.empty-desc { font-size: 12px; color: var(--sub); margin-top: 4px; line-height: 1.45; }
+.stage-meta {
+  margin-top: 10px;
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center;
+  font-size: 12px; color: var(--mut);
+  min-height: 22px;
+}
+.meta-chip {
+  background: var(--surface2);
+  border: 1px solid var(--border);
+  padding: 3px 10px; border-radius: var(--radius-pill);
+  color: var(--sub);
+}
+
+/* Cards */
+.card {
+  background: rgba(17,17,22,0.92);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 15px 16px;
+  margin-bottom: 12px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.card-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 12px;
+}
+.card-title {
+  font-size: 14px; font-weight: 600; color: var(--text);
+  display: flex; align-items: center; gap: 7px;
+}
+.card-sub { font-size: 12px; color: var(--mut); }
+
+/* File row */
+.file-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.file-info { min-width: 0; flex: 1; }
+.file-name {
+  font-size: 14px; font-weight: 500;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.file-detail { font-size: 12px; color: var(--mut); margin-top: 2px; }
+.btn-ghost {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 14px; border-radius: var(--radius-pill);
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--text); font-size: 13px; font-weight: 500;
+  cursor: pointer; flex-shrink: 0;
+}
+.btn-ghost:active { transform: scale(0.97); }
+.btn-mini {
+  padding: 5px 11px; font-size: 12px; border-radius: var(--radius-pill);
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--sub); cursor: pointer;
+}
+
+/* Toggle Switch */
+.switch {
+  position: relative; width: 46px; height: 26px; flex-shrink: 0;
+}
+.switch input { opacity: 0; width: 0; height: 0; }
+.slider-sw {
+  position: absolute; inset: 0; border-radius: var(--radius-pill);
+  background: var(--surface3); border: 1px solid var(--border);
+  transition: 0.2s; cursor: pointer;
+}
+.slider-sw::before {
+  content: ""; position: absolute; left: 3px; top: 2px;
+  width: 20px; height: 20px; border-radius: 50%;
+  background: #ffffff; transition: 0.2s;
+  box-shadow: 0 2px 6px rgba(0,0,0,0.45);
+}
+.switch input:checked + .slider-sw {
+  background: linear-gradient(135deg, var(--accent1), var(--accent3));
+  border-color: transparent;
+}
+.switch input:checked + .slider-sw::before {
+  transform: translateX(20px);
+}
+
+/* Controls inside cards */
+.crop-panel {
+  display: none; flex-direction: column; gap: 10px;
+  padding-top: 10px; border-top: 1px solid var(--border); margin-top: 10px;
+}
+.crop-panel.open { display: flex; }
+.range-row {
+  display: flex; align-items: center; gap: 10px; font-size: 12px; color: var(--sub);
+}
+input[type="range"] {
+  -webkit-appearance: none; appearance: none; flex: 1; height: 5px;
+  border-radius: 99px; background: var(--surface3); outline: none;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none;
+  width: 18px; height: 18px; border-radius: 50%;
+  background: #fff; border: 2px solid var(--accent1);
+  box-shadow: 0 2px 8px rgba(0,0,0,0.5);
+  cursor: pointer;
+}
+
+/* Pill groups */
+.pill-row {
+  display: flex; gap: 8px; flex-wrap: wrap;
+}
+.pill-scroll {
+  display: flex; gap: 8px; overflow-x: auto; padding-bottom: 2px;
+  scrollbar-width: none;
+}
+.pill-scroll::-webkit-scrollbar { display: none; }
+.chip {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 8px 13px; border-radius: var(--radius-pill);
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--sub); font-size: 13px; font-weight: 500;
+  cursor: pointer; white-space: nowrap; transition: 0.16s ease;
+}
+.chip.active {
+  background: rgba(255,126,95,0.16);
+  border-color: var(--accent1);
+  color: #ffffff;
+  box-shadow: 0 0 16px rgba(255,126,95,0.18);
+}
+.border-dot {
+  width: 14px; height: 14px; border-radius: 50%; flex-shrink: 0;
+}
+
+/* Quality mode cards */
+.quality-grid {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 10px;
+}
+.q-card {
+  padding: 12px; border-radius: 16px;
+  background: var(--surface2); border: 1.5px solid var(--border);
+  cursor: pointer; transition: 0.16s ease; text-align: left;
+  color: var(--text);
+}
+.q-card.active {
+  background: linear-gradient(155deg, rgba(255,126,95,0.16), rgba(200,109,215,0.1));
+  border-color: var(--accent1);
+}
+.q-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; justify-content: space-between; }
+.q-tag {
+  font-size: 10px; padding: 2px 6px; border-radius: 99px;
+  background: rgba(255,255,255,0.1); color: var(--accent2);
+}
+.q-desc { font-size: 11.5px; color: var(--sub); margin-top: 5px; line-height: 1.4; }
+.estimate-bar {
+  margin-top: 10px; padding: 9px 12px; border-radius: 12px;
+  background: rgba(255,255,255,0.035); border: 1px solid rgba(255,255,255,0.06);
+  font-size: 12px; color: var(--sub); line-height: 1.45;
+}
+.estimate-bar.warn {
+  border-color: rgba(255,184,77,0.45);
+  background: rgba(255,184,77,0.08);
+  color: #ffd58a;
+}
+
+/* FX sub-rows */
+.fx-section { display: flex; flex-direction: column; gap: 11px; }
+.fx-section.disabled { opacity: 0.42; pointer-events: none; }
+.fx-label { font-size: 12px; color: var(--mut); margin-bottom: 5px; }
+
+/* Sticky Footer */
+.footer-bar {
+  position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+  padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  background: linear-gradient(to top, rgba(0,0,0,0.98) 70%, rgba(0,0,0,0));
+}
+.footer-inner {
+  max-width: 460px; margin: 0 auto;
+}
+.btn-primary {
+  width: 100%; height: 50px; border-radius: var(--radius-pill);
+  border: none;
+  background: linear-gradient(135deg, var(--accent1) 0%, var(--accent2) 55%, var(--accent3) 100%);
+  color: #10080a; font-size: 15px; font-weight: 700; letter-spacing: 0.3px;
+  cursor: pointer;
+  box-shadow: 0 10px 28px rgba(255,126,95,0.34);
+  transition: transform 0.15s ease, opacity 0.2s ease;
+}
+.btn-primary:active { transform: scale(0.985); }
+.btn-primary:disabled {
+  opacity: 0.35; cursor: not-allowed; box-shadow: none;
+}
+
+/* Progress / Done / Token Modal */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 30;
+  background: rgba(0,0,0,0.78);
+  backdrop-filter: blur(12px); -webkit-backdrop-filter: blur(12px);
+  display: none; align-items: center; justify-content: center;
+  padding: 20px;
+}
+.modal-backdrop.open { display: flex; }
+.modal-card {
+  width: 100%; max-width: 360px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: 26px; padding: 24px 20px; text-align: center;
+  box-shadow: 0 24px 60px rgba(0,0,0,0.9);
+}
+.prog-ring {
+  width: 82px; height: 82px; border-radius: 50%; margin: 0 auto 14px;
+  display: grid; place-items: center;
+  background: conic-gradient(var(--accent1) var(--pct, 0%), var(--surface3) 0);
+  position: relative;
+}
+.prog-ring::after {
+  content: ""; position: absolute; inset: 6px; border-radius: 50%;
+  background: var(--surface);
+}
+.prog-num {
+  position: relative; z-index: 1; font-size: 16px; font-weight: 700;
+}
+.prog-bar {
+  height: 6px; border-radius: 99px; background: var(--surface3);
+  overflow: hidden; margin: 14px 0 8px;
+}
+.prog-fill {
+  height: 100%; width: 0%;
+  background: linear-gradient(90deg, var(--accent1), var(--accent2), var(--accent3));
+  transition: width 0.12s linear;
+}
+.done-badge {
+  width: 68px; height: 68px; border-radius: 50%; margin: 0 auto 14px;
+  display: grid; place-items: center;
+  background: rgba(74,222,128,0.14);
+  border: 1.5px solid rgba(74,222,128,0.55);
+  color: var(--ok); font-size: 30px;
+  box-shadow: 0 0 28px rgba(74,222,128,0.28);
+}
+.modal-title { font-size: 19px; font-weight: 700; margin-bottom: 6px; }
+.modal-desc { font-size: 13px; color: var(--sub); line-height: 1.5; margin-bottom: 16px; }
+.token-input {
+  width: 100%; padding: 11px 14px; border-radius: 14px;
+  background: var(--surface2); border: 1px solid var(--border);
+  color: #fff; font-size: 14px; outline: none; margin-bottom: 14px;
+  text-align: center; letter-spacing: 1px;
+}
+.modal-actions { display: flex; gap: 10px; }
+.modal-actions button { flex: 1; }
+</style>
+</head>
+<body>
+<div class="ambient-bg"></div>
+
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-orb"></div>
+      <div>
+        <div class="brand-title">电子挂画</div>
+        <div class="brand-sub">ORB BADGE · 无线传图</div>
+      </div>
+    </div>
+    <button type="button" class="status-pill" id="statusPill" title="点击配置访问令牌">
+      <span class="status-dot warn" id="statusDot"></span>
+      <span id="statusText">连接设备中…</span>
+    </button>
+  </header>
+
+  <!-- Circular 466/512 Preview -->
+  <section class="stage-wrap">
+    <div class="bezel">
+      <div class="screen-circle" id="screenCircle">
+        <canvas id="previewCanvas" width="512" height="512"></canvas>
+        <canvas id="fxOverlay" width="512" height="512"></canvas>
+        <div class="crop-reticle" id="cropReticle"></div>
+        <div class="empty-overlay" id="emptyOverlay">
+          <div class="empty-icon">
+            <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#feb47b" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="3" width="18" height="18" rx="5"></rect>
+              <circle cx="8.5" cy="8.5" r="1.5"></circle>
+              <path d="M21 15l-5-5L5 21"></path>
+            </svg>
+          </div>
+          <div class="empty-title">选择照片、GIF 或视频</div>
+          <div class="empty-desc">支持 HEIC / JPG / PNG / GIF / MP4 / MOV<br>将在手机本地转码为 512² ORBM</div>
+        </div>
+      </div>
+    </div>
+    <div class="stage-meta" id="stageMeta">
+      <span class="meta-chip">466px 圆屏 · 四周 23px 视差余量</span>
+    </div>
+  </section>
+
+  <input type="file" id="fileInput" hidden accept="image/heic,image/heif,image/jpeg,image/png,image/gif,video/mp4,video/quicktime,.heic,.heif,.jpg,.jpeg,.png,.gif,.mp4,.mov">
+
+  <!-- 1. File Selection -->
+  <div class="card">
+    <div class="file-row">
+      <div class="file-info">
+        <div class="file-name" id="fileName">尚未选择媒体文件</div>
+        <div class="file-detail" id="fileDetail">点击下方按钮从相册选择图片、GIF 或视频</div>
+      </div>
+      <button type="button" class="btn-ghost" id="pickBtn">选择文件</button>
+    </div>
+  </div>
+
+  <!-- 2. Framing & Saturation -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <div class="card-title">取景框与调色</div>
+        <div class="card-sub" id="cropModeDesc">默认居中裁切，开启后可拖动与双指缩放</div>
+      </div>
+      <label class="switch" aria-label="开启取景框">
+        <input type="checkbox" id="cropToggle">
+        <span class="slider-sw"></span>
+      </label>
+    </div>
+    <div class="range-row" style="margin-bottom: 10px;">
+      <span style="min-width: 44px;">饱和度</span>
+      <div class="pill-row" id="satGroup" style="flex:1;">
+        <button type="button" class="chip active" data-sat="1.0">原色</button>
+        <button type="button" class="chip" data-sat="1.25">鲜艳 +25%</button>
+        <button type="button" class="chip" data-sat="1.5">浓郁 +50%</button>
+      </div>
+    </div>
+    <div class="crop-panel" id="cropPanel">
+      <div class="range-row">
+        <span style="min-width: 44px;">缩放</span>
+        <input type="range" id="zoomRange" min="1.0" max="4.0" step="0.02" value="1.0">
+        <span id="zoomVal" style="min-width: 38px; text-align:right;">1.0×</span>
+        <button type="button" class="btn-mini" id="resetCropBtn">重置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Decorative Borders -->
+  <div class="card">
+    <div class="card-head" style="margin-bottom:10px;">
+      <div class="card-title">花纹边框</div>
+      <div class="card-sub">合成进每一帧</div>
+    </div>
+    <div class="pill-scroll" id="borderGroup">
+      <button type="button" class="chip active" data-border="none">
+        <span class="border-dot" style="border:1.5px dashed #555;"></span>无
+      </button>
+      <button type="button" class="chip" data-border="metal">
+        <span class="border-dot" style="border:2px solid #d4c4a8;box-shadow:0 0 6px rgba(212,196,168,0.4);"></span>细金属环
+      </button>
+      <button type="button" class="chip" data-border="wreath">
+        <span class="border-dot" style="border:2px dotted #a8e070;background:rgba(124,255,178,0.12);"></span>花环
+      </button>
+      <button type="button" class="chip" data-border="dots">
+        <span class="border-dot" style="border:2px dashed #feb47b;"></span>点阵
+      </button>
+      <button type="button" class="chip" data-border="neon">
+        <span class="border-dot" style="border:2px solid #2fd3ff;box-shadow:0 0 8px #7c5cff;"></span>霓虹
+      </button>
+    </div>
+  </div>
+
+  <!-- 4. Quality Mode -->
+  <div class="card">
+    <div class="card-head" style="margin-bottom:10px;">
+      <div class="card-title">画质与空间</div>
+      <div class="card-sub" id="quotaLabel">剩余空间 6.50 MB</div>
+    </div>
+    <div class="quality-grid" id="qualityGroup">
+      <button type="button" class="q-card active" data-q="adaptive">
+        <div class="q-title">自适应 <span class="q-tag">默认</span></div>
+        <div class="q-desc">按剩余容量自动平衡清晰度、帧率与时长</div>
+      </button>
+      <button type="button" class="q-card" data-q="highest">
+        <div class="q-title">最高画质</div>
+        <div class="q-desc">优先保证高画质，超出容量部分自动截断</div>
+      </button>
+    </div>
+    <div class="estimate-bar" id="estimateBar">选择文件后将计算预计帧数、画质与占用空间</div>
+  </div>
+
+  <!-- 5. Board FX -->
+  <div class="card">
+    <div class="card-head">
+      <div>
+        <div class="card-title">屏幕动效</div>
+        <div class="card-sub">写入 ORBM 动效元数据</div>
+      </div>
+      <label class="switch" aria-label="开启动效">
+        <input type="checkbox" id="fxToggle" checked>
+        <span class="slider-sw"></span>
+      </label>
+    </div>
+    <div class="fx-section" id="fxSection">
+      <div>
+        <div class="fx-label">粒子</div>
+        <div class="pill-scroll" id="particleGroup">
+          <button type="button" class="chip" data-p="none">无</button>
+          <button type="button" class="chip active" data-p="dust">星尘</button>
+          <button type="button" class="chip" data-p="petal">花瓣</button>
+          <button type="button" class="chip" data-p="snow">落雪</button>
+          <button type="button" class="chip" data-p="ember">火星</button>
+          <button type="button" class="chip" data-p="star">星辉</button>
+        </div>
+      </div>
+      <div>
+        <div class="fx-label">流光</div>
+        <div class="pill-scroll" id="sheenGroup">
+          <button type="button" class="chip" data-sheen="none">关闭</button>
+          <button type="button" class="chip active" data-sheen="holo">幻彩</button>
+          <button type="button" class="chip" data-sheen="gold">流金</button>
+          <button type="button" class="chip" data-sheen="white">银白</button>
+        </div>
+      </div>
+      <div>
+        <div class="fx-label">雾气与环境</div>
+        <div class="pill-row">
+          <button type="button" class="chip active" id="fogChip">轻雾</button>
+          <button type="button" class="chip" id="windChip">微风摇曳</button>
+          <button type="button" class="chip active" id="parallaxChip">陀螺仪视差</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Sticky Upload CTA -->
+<div class="footer-bar">
+  <div class="footer-inner">
+    <button type="button" class="btn-primary" id="uploadBtn" disabled>请先选择图片或视频</button>
+  </div>
+</div>
+
+<!-- Progress / Done Modal -->
+<div class="modal-backdrop" id="progressModal">
+  <div class="modal-card">
+    <div id="stateProgress">
+      <div class="prog-ring" id="progRing" style="--pct:0%;"><span class="prog-num" id="progPct">0%</span></div>
+      <div class="modal-title" id="progTitle">正在转码为 ORBM…</div>
+      <div class="modal-desc" id="progDesc">正在生成 512×512 基线 JPEG 帧</div>
+      <div class="prog-bar"><div class="prog-fill" id="progFill"></div></div>
+    </div>
+    <div id="stateDone" style="display:none;">
+      <div class="done-badge">✓</div>
+      <div class="modal-title">已显示在板子上</div>
+      <div class="modal-desc" id="doneDesc">传输完成</div>
+      <div class="modal-actions">
+        <button type="button" class="btn-primary" id="doneOkBtn" style="height:44px;">完成</button>
+      </div>
+    </div>
+    <div id="stateError" style="display:none;">
+      <div class="done-badge" style="border-color:rgba(255,77,94,0.6);background:rgba(255,77,94,0.14);color:#ff4d5e;">!</div>
+      <div class="modal-title">发送未成功</div>
+      <div class="modal-desc" id="errDesc">请检查网络或令牌</div>
+      <div class="modal-actions">
+        <button type="button" class="btn-ghost" id="errCloseBtn">关闭</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Token Config Modal -->
+<div class="modal-backdrop" id="tokenModal">
+  <div class="modal-card">
+    <div class="modal-title">屏幕访问令牌</div>
+    <div class="modal-desc">扫描板子二维码会自动携带一次性 Token；若手动打开页面，请输入屏幕上显示的 Token。</div>
+    <input type="text" class="token-input" id="tokenInput" placeholder="输入 Token">
+    <div class="modal-actions">
+      <button type="button" class="btn-ghost" id="tokenCancelBtn">取消</button>
+      <button type="button" class="btn-primary" id="tokenSaveBtn" style="height:42px;">保存</button>
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+ * Embedded MIT-licensed GIF87a/GIF89a frame-by-frame decoder (OrbGifDecoder)
+ * Copyright (c) 2026 moss-orb-badge contributors (MIT License)
+ * Permission is hereby granted, free of charge, to any person obtaining a copy
+ * of this software and associated documentation files (the "Software"), to deal
+ * in the Software without restriction, including without limitation the rights
+ * to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+ * copies of the Software, and to permit persons to whom the Software is
+ * furnished to do so, subject to the following conditions:
+ * The above copyright notice and this permission notice shall be included in
+ * all copies or substantial portions of the Software.
+ */
+class OrbGifDecoder {
+  constructor(bytes) {
+    this.d = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    this.p = 0;
+    this.width = 0;
+    this.height = 0;
+    this.frames = [];
+  }
+  u8() { return this.d[this.p++]; }
+  u16() { const v = this.d[this.p] | (this.d[this.p + 1] << 8); this.p += 2; return v; }
+  skipSubBlocks() {
+    let n;
+    while ((n = this.u8()) > 0) this.p += n;
+  }
+  readSubBlocks() {
+    const chunks = [];
+    let total = 0, n;
+    while ((n = this.u8()) > 0) {
+      chunks.push(this.d.subarray(this.p, this.p + n));
+      this.p += n;
+      total += n;
+    }
+    const out = new Uint8Array(total);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.length; }
+    return out;
+  }
+  lzwDecode(minCodeSize, compressed, pixelCount) {
+    const clearCode = 1 << minCodeSize;
+    const eoiCode = clearCode + 1;
+    let codeSize = minCodeSize + 1;
+    let nextCode = eoiCode + 1;
+    let codeMask = (1 << codeSize) - 1;
+    const prefix = new Int32Array(4096);
+    const suffix = new Uint8Array(4096);
+    const stack = new Uint8Array(4096);
+    for (let i = 0; i < clearCode; i++) { prefix[i] = -1; suffix[i] = i; }
+
+    const out = new Uint8Array(pixelCount);
+    let outPos = 0;
+    let bitBuf = 0, bitCount = 0, bytePos = 0;
+    let oldCode = -1, firstChar = 0;
+
+    const readCode = () => {
+      while (bitCount < codeSize && bytePos < compressed.length) {
+        bitBuf |= compressed[bytePos++] << bitCount;
+        bitCount += 8;
+      }
+      if (bitCount < codeSize) return eoiCode;
+      const c = bitBuf & codeMask;
+      bitBuf >>= codeSize;
+      bitCount -= codeSize;
+      return c;
+    };
+
+    while (outPos < pixelCount) {
+      const code = readCode();
+      if (code === clearCode) {
+        codeSize = minCodeSize + 1;
+        nextCode = eoiCode + 1;
+        codeMask = (1 << codeSize) - 1;
+        oldCode = -1;
+        continue;
+      }
+      if (code === eoiCode) break;
+      if (oldCode === -1) {
+        out[outPos++] = suffix[code];
+        oldCode = code;
+        firstChar = suffix[code];
+        continue;
+      }
+      let cur = code, sp = 0;
+      if (cur >= nextCode) {
+        stack[sp++] = firstChar;
+        cur = oldCode;
+      }
+      while (cur >= clearCode && sp < 4096) {
+        stack[sp++] = suffix[cur];
+        cur = prefix[cur];
+      }
+      firstChar = suffix[cur];
+      stack[sp++] = firstChar;
+      while (sp > 0 && outPos < pixelCount) {
+        out[outPos++] = stack[--sp];
+      }
+      if (nextCode < 4096) {
+        prefix[nextCode] = oldCode;
+        suffix[nextCode] = firstChar;
+        nextCode++;
+        if (nextCode > codeMask && codeSize < 12) {
+          codeSize++;
+          codeMask = (1 << codeSize) - 1;
+        }
+      }
+      oldCode = code;
+    }
+    return out;
+  }
+  decode() {
+    const sig = String.fromCharCode(...this.d.subarray(0, 6));
+    if (sig !== 'GIF87a' && sig !== 'GIF89a') throw new Error('无效的 GIF 文件头');
+    this.p = 6;
+    this.width = this.u16();
+    this.height = this.u16();
+    const packed = this.u8();
+    this.u8(); // bgColorIdx
+    this.u8(); // pixelAspect
+    let gct = null;
+    if (packed & 0x80) {
+      const gctSize = 1 << ((packed & 0x07) + 1);
+      gct = this.d.subarray(this.p, this.p + gctSize * 3);
+      this.p += gctSize * 3;
+    }
+    let gce = { disposal: 0, delayMs: 100, transIdx: -1 };
+    while (this.p < this.d.length) {
+      const b = this.u8();
+      if (b === 0x3B) break;
+      if (b === 0x21) {
+        const label = this.u8();
+        if (label === 0xF9) {
+          const sz = this.u8();
+          const flags = this.u8();
+          const delayCs = this.u16();
+          const trans = this.u8();
+          if (sz > 4) this.p += sz - 4;
+          this.skipSubBlocks();
+          gce = {
+            disposal: (flags >> 2) & 0x07,
+            delayMs: delayCs <= 1 ? 100 : delayCs * 10,
+            transIdx: (flags & 0x01) ? trans : -1
+          };
+        } else {
+          this.skipSubBlocks();
+        }
+      } else if (b === 0x2C) {
+        const left = this.u16(), top = this.u16();
+        const w = this.u16(), h = this.u16();
+        const imgPacked = this.u8();
+        let ct = gct;
+        if (imgPacked & 0x80) {
+          const lctSize = 1 << ((imgPacked & 0x07) + 1);
+          ct = this.d.subarray(this.p, this.p + lctSize * 3);
+          this.p += lctSize * 3;
+        }
+        const minCode = this.u8();
+        const compressed = this.readSubBlocks();
+        const indices = this.lzwDecode(minCode, compressed, w * h);
+        const interlaced = (imgPacked & 0x40) !== 0;
+        const rgba = new Uint8ClampedArray(w * h * 4);
+        const passStarts = [0, 4, 2, 1];
+        const passSteps = [8, 8, 4, 2];
+        let srcRow = 0;
+        const writeRow = (dstY) => {
+          for (let x = 0; x < w; x++) {
+            const idx = indices[srcRow * w + x];
+            const o = (dstY * w + x) * 4;
+            if (idx === gce.transIdx || !ct) {
+              rgba[o + 3] = 0;
+            } else {
+              const ci = idx * 3;
+              rgba[o] = ct[ci];
+              rgba[o + 1] = ct[ci + 1];
+              rgba[o + 2] = ct[ci + 2];
+              rgba[o + 3] = 255;
+            }
+          }
+          srcRow++;
+        };
+        if (interlaced) {
+          for (let pass = 0; pass < 4; pass++) {
+            for (let y = passStarts[pass]; y < h; y += passSteps[pass]) writeRow(y);
+          }
+        } else {
+          for (let y = 0; y < h; y++) writeRow(y);
+        }
+        this.frames.push({
+          x: left, y: top, w, h,
+          delayMs: gce.delayMs,
+          disposal: gce.disposal,
+          rgba
+        });
+        gce = { disposal: 0, delayMs: 100, transIdx: -1 };
+      } else {
+        break;
+      }
+    }
+    return this;
+  }
+}
+
+/* ---- IEEE CRC32 ---- */
+const CRC32_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[i] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes, endLen) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < endLen; i++) c = CRC32_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+
+/* ---- App State ---- */
+const STATE = {
+  token: '',
+  freeBytes: 6.5 * 1024 * 1024,
+  totalBytes: 6.5 * 1024 * 1024,
+  connected: false,
+  media: null,
+  cropEnabled: false,
+  zoom: 1.0,
+  panX: 0,
+  panY: 0,
+  saturation: 1.0,
+  border: 'none',
+  qualityMode: 'adaptive',
+  fx: {
+    enabled: true,
+    particle: 'dust',
+    sheen: 'holo',
+    fog: true,
+    wind: false,
+    parallax: true
+  },
+  busy: false
+};
+
+const $ = (id) => document.getElementById(id);
+const previewCanvas = $('previewCanvas');
+const pCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
+const fxOverlay = $('fxOverlay');
+const fxCtx = fxOverlay.getContext('2d');
+const workCanvas = document.createElement('canvas');
+workCanvas.width = 512; workCanvas.height = 512;
+const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
+
+/* Reusable GIF composition canvases */
+const gifCompCanvas = document.createElement('canvas');
+const gifCompCtx = gifCompCanvas.getContext('2d');
+const gifPatchCanvas = document.createElement('canvas');
+const gifPatchCtx = gifPatchCanvas.getContext('2d');
+let gifPrevSnapshot = null;
+let gifCurFrameIdx = -1;
+let gifLastTickMs = 0;
+let gifAccumMs = 0;
+
+/* Extract token from URL ?token=... or #token=... or sessionStorage */
+function initToken() {
+  const qs = new URLSearchParams(location.search);
+  let tok = qs.get('token') || '';
+  if (!tok && location.hash) {
+    const hs = new URLSearchParams(location.hash.slice(1));
+    tok = hs.get('token') || '';
+  }
+  if (tok) {
+    STATE.token = tok.trim();
+    try { sessionStorage.setItem('orb_token', STATE.token); } catch (_) {}
+  } else {
+    try { STATE.token = sessionStorage.getItem('orb_token') || ''; } catch (_) {}
+  }
+}
+
+function fmtMB(bytes) {
+  return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+function fmtSize(bytes) {
+  if (bytes < 1024) return bytes + ' B';
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+  return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+}
+
+async function fetchDeviceInfo() {
+  const dot = $('statusDot');
+  const txt = $('statusText');
+  try {
+    const r = await fetch('/api/info', { cache: 'no-store' });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const info = await r.json();
+    STATE.connected = true;
+    if (typeof info.free_bytes === 'number' && info.free_bytes >= 0) {
+      STATE.freeBytes = info.free_bytes;
+    }
+    if (typeof info.total_bytes === 'number' && info.total_bytes > 0) {
+      STATE.totalBytes = info.total_bytes;
+    }
+    $('quotaLabel').textContent = '剩余空间 ' + fmtMB(STATE.freeBytes);
+    dot.className = STATE.token ? 'status-dot' : 'status-dot warn';
+    const shortName = (info.device_name || '小圆屏').replace(/^moss-orb-badge.*/, '小圆屏');
+    txt.textContent = STATE.token
+      ? `${shortName} · ${fmtMB(STATE.freeBytes)}`
+      : `${shortName} · 未设令牌`;
+    updateEstimate();
+  } catch (e) {
+    STATE.connected = false;
+    dot.className = 'status-dot warn';
+    txt.textContent = STATE.token ? '本地预览 · 已填令牌' : '本地预览模式';
+  }
+}
+
+/* ---- Border Renderer (Canvas 2D, 512x512 aligned to 466px visible circle R=233) ---- */
+function drawBorder(ctx, style) {
+  if (!style || style === 'none') return;
+  const cx = 256, cy = 256;
+  ctx.save();
+  if (style === 'metal') {
+    const g = ctx.createLinearGradient(40, 40, 472, 472);
+    g.addColorStop(0.0, 'rgba(255,248,232,0.95)');
+    g.addColorStop(0.28, 'rgba(182,170,152,0.75)');
+    g.addColorStop(0.55, 'rgba(255,252,244,0.95)');
+    g.addColorStop(0.82, 'rgba(130,124,116,0.75)');
+    g.addColorStop(1.0, 'rgba(240,230,210,0.92)');
+    ctx.beginPath();
+    ctx.arc(cx, cy, 224, 0, Math.PI * 2);
+    ctx.lineWidth = 4.5;
+    ctx.strokeStyle = g;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, 217, 0, Math.PI * 2);
+    ctx.lineWidth = 1.2;
+    ctx.strokeStyle = 'rgba(255,255,255,0.42)';
+    ctx.stroke();
+  } else if (style === 'wreath') {
+    const count = 36;
+    for (let i = 0; i < count; i++) {
+      const a = (i / count) * Math.PI * 2;
+      const r = 216;
+      const lx = cx + Math.cos(a) * r;
+      const ly = cy + Math.sin(a) * r;
+      ctx.save();
+      ctx.translate(lx, ly);
+      ctx.rotate(a + Math.PI / 2);
+      for (const side of [-1, 1]) {
+        ctx.save();
+        ctx.rotate(side * 0.42);
+        ctx.beginPath();
+        ctx.ellipse(0, side * -6, 4.2, 10.5, 0, 0, Math.PI * 2);
+        ctx.fillStyle = i % 3 === 0 ? 'rgba(182,235,138,0.88)' : 'rgba(116,198,136,0.82)';
+        ctx.fill();
+        ctx.restore();
+      }
+      if (i % 6 === 0) {
+        ctx.beginPath();
+        ctx.arc(0, 0, 4.4, 0, Math.PI * 2);
+        ctx.fillStyle = '#feb47b';
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+        ctx.fillStyle = '#fff5d6';
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, 223, 0, Math.PI * 2);
+    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = 'rgba(254,180,123,0.45)';
+    ctx.stroke();
+  } else if (style === 'dots') {
+    const total = 60;
+    for (let i = 0; i < total; i++) {
+      const a = (i / total) * Math.PI * 2;
+      const major = i % 5 === 0;
+      const r = 221;
+      const x = cx + Math.cos(a) * r;
+      const y = cy + Math.sin(a) * r;
+      ctx.beginPath();
+      ctx.arc(x, y, major ? 3.4 : 1.7, 0, Math.PI * 2);
+      ctx.fillStyle = major ? 'rgba(255,255,255,0.92)' : 'rgba(254,180,123,0.58)';
+      ctx.fill();
+    }
+    ctx.beginPath();
+    ctx.arc(cx, cy, 211, 0, Math.PI * 2);
+    ctx.lineWidth = 1;
+    ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+    ctx.stroke();
+  } else if (style === 'neon') {
+    const g = ctx.createLinearGradient(40, 40, 472, 472);
+    g.addColorStop(0.0, '#2fd3ff');
+    g.addColorStop(0.5, '#7c5cff');
+    g.addColorStop(1.0, '#ff7e5f');
+    ctx.shadowColor = '#7c5cff';
+    ctx.shadowBlur = 16;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 222, 0, Math.PI * 2);
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = g;
+    ctx.stroke();
+
+    ctx.shadowBlur = 0;
+    ctx.beginPath();
+    ctx.arc(cx, cy, 222, 0, Math.PI * 2);
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/* Fast pixel-level saturation adjustment (works identically on iOS Safari & Chrome) */
+function applySaturation(ctx, sat) {
+  if (Math.abs(sat - 1.0) < 0.01) return;
+  const img = ctx.getImageData(0, 0, 512, 512);
+  const d = img.data;
+  const inv = 1 - sat;
+  const rw = 0.299 * inv, gw = 0.587 * inv, bw = 0.114 * inv;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const lum = rw * r + gw * g + bw * b;
+    const nr = lum + sat * r;
+    const ng = lum + sat * g;
+    const nb = lum + sat * b;
+    d[i]     = nr < 0 ? 0 : nr > 255 ? 255 : nr;
+    d[i + 1] = ng < 0 ? 0 : ng > 255 ? 255 : ng;
+    d[i + 2] = nb < 0 ? 0 : nb > 255 ? 255 : nb;
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
+/* Render a source drawable onto a 512x512 canvas with cover crop + user pan/zoom + saturation + border */
+function renderFrameToCanvas(ctx, src, srcW, srcH, includeMarginDim) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, 512, 512);
+  if (src && srcW > 0 && srcH > 0) {
+    const baseScale = Math.max(512 / srcW, 512 / srcH);
+    const scale = baseScale * (STATE.cropEnabled ? STATE.zoom : 1.0);
+    const drawW = srcW * scale;
+    const drawH = srcH * scale;
+    const maxPanX = Math.max(0, (drawW - 512) / 2);
+    const maxPanY = Math.max(0, (drawH - 512) / 2);
+    const px = STATE.cropEnabled ? Math.max(-maxPanX, Math.min(maxPanX, STATE.panX)) : 0;
+    const py = STATE.cropEnabled ? Math.max(-maxPanY, Math.min(maxPanY, STATE.panY)) : 0;
+    STATE.panX = px;
+    STATE.panY = py;
+    const dx = (512 - drawW) / 2 + px;
+    const dy = (512 - drawH) / 2 + py;
+    ctx.drawImage(src, dx, dy, drawW, drawH);
+    applySaturation(ctx, STATE.saturation);
+  }
+  drawBorder(ctx, STATE.border);
+  if (includeMarginDim) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, 512, 512);
+    ctx.arc(256, 256, 233, 0, Math.PI * 2, true);
+    ctx.fillStyle = 'rgba(0,0,0,0.42)';
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+/* GIF sequential frame composition helper */
+function resetGifComp(gif) {
+  gifCompCanvas.width = gif.width;
+  gifCompCanvas.height = gif.height;
+  gifCompCtx.clearRect(0, 0, gif.width, gif.height);
+  gifPrevSnapshot = null;
+  gifCurFrameIdx = -1;
+}
+function stepGifToFrame(gif, targetIdx) {
+  if (targetIdx < gifCurFrameIdx || gifCurFrameIdx < 0) resetGifComp(gif);
+  while (gifCurFrameIdx < targetIdx) {
+    const prevIdx = gifCurFrameIdx;
+    if (prevIdx >= 0) {
+      const pf = gif.frames[prevIdx];
+      if (pf.disposal === 2) {
+        gifCompCtx.clearRect(pf.x, pf.y, pf.w, pf.h);
+      } else if (pf.disposal === 3 && gifPrevSnapshot) {
+        gifCompCtx.putImageData(gifPrevSnapshot, 0, 0);
+      }
+    }
+    const idx = prevIdx + 1;
+    const f = gif.frames[idx];
+    if (f.disposal === 3) {
+      gifPrevSnapshot = gifCompCtx.getImageData(0, 0, gif.width, gif.height);
+    }
+    gifPatchCanvas.width = f.w;
+    gifPatchCanvas.height = f.h;
+    gifPatchCtx.putImageData(new ImageData(f.rgba, f.w, f.h), 0, 0);
+    gifCompCtx.drawImage(gifPatchCanvas, f.x, f.y);
+    gifCurFrameIdx = idx;
+  }
+  return gifCompCanvas;
+}
+
+/* ---- Live Preview & FX Overlay Loop ---- */
+const previewParticles = Array.from({ length: 24 }, (_, i) => ({
+  x: (i * 97) % 512,
+  y: (i * 131) % 512,
+  r: 1.5 + (i % 3) * 1.1,
+  vy: -0.4 - (i % 4) * 0.22,
+  vx: ((i % 5) - 2) * 0.16,
+  phase: i * 0.7
+}));
+
+function drawFxPreview(nowMs) {
+  fxCtx.clearRect(0, 0, 512, 512);
+  if (!STATE.media || !STATE.fx.enabled) return;
+  const t = nowMs * 0.001;
+  fxCtx.save();
+  fxCtx.beginPath();
+  fxCtx.arc(256, 256, 233, 0, Math.PI * 2);
+  fxCtx.clip();
+
+  if (STATE.fx.fog) {
+    const g = fxCtx.createRadialGradient(256, 420, 30, 256, 380, 240);
+    g.addColorStop(0, 'rgba(255,246,236,0.22)');
+    g.addColorStop(1, 'rgba(255,246,236,0)');
+    fxCtx.fillStyle = g;
+    fxCtx.fillRect(0, 140, 512, 372);
+  }
+  if (STATE.fx.sheen !== 'none') {
+    const sweep = ((t * 0.35) % 1.8) - 0.4;
+    const x0 = sweep * 512;
+    const sg = fxCtx.createLinearGradient(x0 - 110, 0, x0 + 110, 512);
+    const col = STATE.fx.sheen === 'gold' ? 'rgba(255,214,140,0.18)'
+              : STATE.fx.sheen === 'white' ? 'rgba(255,255,255,0.16)'
+              : 'rgba(124,92,255,0.18)';
+    sg.addColorStop(0, 'transparent');
+    sg.addColorStop(0.5, col);
+    sg.addColorStop(1, 'transparent');
+    fxCtx.fillStyle = sg;
+    fxCtx.fillRect(0, 0, 512, 512);
+  }
+  if (STATE.fx.particle !== 'none') {
+    const pCol = STATE.fx.particle === 'petal' ? '#ff9ec4'
+               : STATE.fx.particle === 'snow' ? '#ffffff'
+               : STATE.fx.particle === 'ember' ? '#ff7e5f'
+               : STATE.fx.particle === 'star' ? '#7cd4ff'
+               : '#ffd68c';
+    const dir = (STATE.fx.particle === 'snow' || STATE.fx.particle === 'petal') ? 1 : -1;
+    fxCtx.fillStyle = pCol;
+    for (const p of previewParticles) {
+      p.y += p.vy * dir * -1.2;
+      p.x += p.vx + Math.sin(t * 1.4 + p.phase) * 0.25;
+      if (p.y < 10) p.y = 502;
+      if (p.y > 502) p.y = 10;
+      if (p.x < 10) p.x = 502;
+      if (p.x > 502) p.x = 10;
+      fxCtx.globalAlpha = 0.5 + 0.4 * Math.sin(t * 2 + p.phase);
+      fxCtx.beginPath();
+      fxCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+      fxCtx.fill();
+    }
+  }
+  fxCtx.restore();
+}
+
+function tickPreview(nowMs) {
+  if (STATE.media && !STATE.busy) {
+    const m = STATE.media;
+    if (m.kind === 'image') {
+      if (m.dirty) {
+        renderFrameToCanvas(pCtx, m.img, m.width, m.height, true);
+        m.dirty = false;
+      }
+    } else if (m.kind === 'gif') {
+      const dt = gifLastTickMs ? Math.min(100, nowMs - gifLastTickMs) : 16;
+      gifLastTickMs = nowMs;
+      gifAccumMs += dt;
+      const nextIdx = gifCurFrameIdx < 0 ? 0 : gifCurFrameIdx;
+      const delay = m.gif.frames[nextIdx]?.delayMs || 100;
+      if (gifCurFrameIdx < 0 || gifAccumMs >= delay || m.dirty) {
+        let target = gifCurFrameIdx < 0 ? 0 : gifCurFrameIdx;
+        if (gifAccumMs >= delay) {
+          gifAccumMs = 0;
+          target = (target + 1) % m.gif.frames.length;
+        }
+        const comp = stepGifToFrame(m.gif, target);
+        renderFrameToCanvas(pCtx, comp, m.width, m.height, true);
+        m.dirty = false;
+      }
+    } else if (m.kind === 'video') {
+      if (m.video.readyState >= 2) {
+        renderFrameToCanvas(pCtx, m.video, m.width, m.height, true);
+      }
+    }
+  }
+  drawFxPreview(nowMs);
+  requestAnimationFrame(tickPreview);
+}
+requestAnimationFrame(tickPreview);
+
+function markPreviewDirty() {
+  if (STATE.media) STATE.media.dirty = true;
+}
+
+/* ---- File Loading ---- */
+async function handleFile(file) {
+  if (!file) return;
+  if (STATE.media && STATE.media.objectUrl) {
+    URL.revokeObjectURL(STATE.media.objectUrl);
+  }
+  if (STATE.media && STATE.media.video) {
+    STATE.media.video.pause();
+  }
+  STATE.zoom = 1.0;
+  STATE.panX = 0;
+  STATE.panY = 0;
+  $('zoomRange').value = '1.0';
+  $('zoomVal').textContent = '1.0×';
+
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  const type = (file.type || '').toLowerCase();
+  const isGif = type === 'image/gif' || ext === 'gif';
+  const isVideo = type.startsWith('video/') || ext === 'mp4' || ext === 'mov' || ext === 'm4v';
+
+  try {
+    if (isGif) {
+      const buf = new Uint8Array(await file.arrayBuffer());
+      const gif = new OrbGifDecoder(buf).decode();
+      if (!gif.frames.length) throw new Error('GIF 不包含有效帧');
+      const totalMs = gif.frames.reduce((s, f) => s + f.delayMs, 0);
+      const duration = Math.max(0.1, totalMs / 1000);
+      const fps = Math.max(1, Math.min(30, gif.frames.length / duration));
+      resetGifComp(gif);
+      gifLastTickMs = 0; gifAccumMs = 0;
+      STATE.media = {
+        kind: 'gif', name: file.name,
+        width: gif.width, height: gif.height,
+        duration, fps, gif,
+        framesCount: gif.frames.length,
+        dirty: true
+      };
+    } else if (isVideo) {
+      const url = URL.createObjectURL(file);
+      const video = document.createElement('video');
+      video.muted = true;
+      video.loop = true;
+      video.playsInline = true;
+      video.setAttribute('playsinline', '');
+      video.setAttribute('webkit-playsinline', '');
+      video.preload = 'auto';
+      video.src = url;
+      await new Promise((res, rej) => {
+        const timer = setTimeout(() => rej(new Error('视频元数据加载超时')), 12000);
+        video.onloadeddata = () => { clearTimeout(timer); res(); };
+        video.onerror = () => { clearTimeout(timer); rej(new Error('浏览器不支持该视频编码')); };
+      });
+      video.play().catch(() => {});
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 3.0;
+      STATE.media = {
+        kind: 'video', name: file.name, objectUrl: url,
+        width: video.videoWidth || 512, height: video.videoHeight || 512,
+        duration: dur, fps: 20, video,
+        framesCount: Math.max(1, Math.round(dur * 20)),
+        dirty: true
+      };
+    } else {
+      const url = URL.createObjectURL(file);
+      const img = new Image();
+      img.src = url;
+      await new Promise((res, rej) => {
+        img.onload = () => res();
+        img.onerror = () => rej(new Error('无法解码图片（若为 HEIC 请使用 Safari 或转换格式）'));
+      });
+      STATE.media = {
+        kind: 'image', name: file.name, objectUrl: url,
+        width: img.naturalWidth, height: img.naturalHeight,
+        duration: 0, fps: 0, img,
+        framesCount: 1,
+        dirty: true
+      };
+    }
+
+    $('emptyOverlay').classList.add('hidden');
+    $('fileName').textContent = file.name;
+    const m = STATE.media;
+    const kindLabel = m.kind === 'image' ? '静图' : m.kind === 'gif' ? `GIF · ${m.framesCount}帧` : `视频 · ${m.duration.toFixed(1)}s`;
+    $('fileDetail').textContent = `${kindLabel} · ${m.width}×${m.height} · 原文件 ${fmtSize(file.size)}`;
+    $('stageMeta').innerHTML = `<span class="meta-chip">${kindLabel}</span><span class="meta-chip">输出 512×512 基线 JPEG</span>`;
+    $('uploadBtn').disabled = false;
+    $('uploadBtn').textContent = '生成并发送到小圆屏';
+    await updateEstimate();
+  } catch (err) {
+    alert(err.message || '读取文件失败');
+  }
+}
+
+/* Sample 1 JPEG frame at quality q to measure realistic byte size for this media */
+async function canvasToJpegBytes(canvas, q) {
+  const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', q));
+  return new Uint8Array(await blob.arrayBuffer());
+}
+
+async function computeEncodingPlan() {
+  const m = STATE.media;
+  if (!m) return null;
+  const maxBytes = Math.max(256 * 1024, Math.floor(STATE.freeBytes * 0.94));
+  const frameBudget = maxBytes - 16384;
+
+  if (m.kind === 'image') {
+    renderFrameToCanvas(wCtx, m.img, m.width, m.height, false);
+  } else if (m.kind === 'gif') {
+    const comp = stepGifToFrame(m.gif, 0);
+    renderFrameToCanvas(wCtx, comp, m.width, m.height, false);
+  } else if (m.kind === 'video') {
+    renderFrameToCanvas(wCtx, m.video, m.width, m.height, false);
+  }
+
+  if (m.kind === 'image') {
+    const q = STATE.qualityMode === 'highest' ? 0.92 : 0.86;
+    const sample = await canvasToJpegBytes(workCanvas, q);
+    return {
+      mode: STATE.qualityMode,
+      fps: 0,
+      quality: q,
+      targetFrames: 1,
+      totalDesiredFrames: 1,
+      keptSec: 0,
+      truncated: false,
+      estBytes: sample.length + 1024,
+      maxBytes
+    };
+  }
+
+  if (STATE.qualityMode === 'highest') {
+    const q = 0.88;
+    const sample = await canvasToJpegBytes(workCanvas, q);
+    const estPerFrame = Math.max(12000, Math.min(250 * 1024, Math.round(sample.length * 1.06)));
+    const targetFps = m.kind === 'gif'
+      ? Math.max(1, Math.min(24, Math.round(m.fps)))
+      : 20;
+    const totalDesired = Math.max(1, Math.round(m.duration * targetFps));
+    const maxBySpace = Math.max(1, Math.floor(frameBudget / estPerFrame));
+    const cap = Math.min(1800, maxBySpace);
+    const targetFrames = Math.min(totalDesired, cap);
+    const truncated = targetFrames < totalDesired;
+    const keptSec = targetFrames / targetFps;
+    return {
+      mode: 'highest',
+      fps: targetFps,
+      quality: q,
+      targetFrames,
+      totalDesiredFrames: totalDesired,
+      keptSec,
+      truncated,
+      estBytes: targetFrames * estPerFrame + 2048,
+      maxBytes
+    };
+  }
+
+  // Adaptive mode: search (fps, quality) to preserve full duration when possible
+  const baseSample = await canvasToJpegBytes(workCanvas, 0.78);
+  const fpsPool = [15, 12, 10, 8, 6, 4].filter((f) => f <= (m.kind === 'gif' ? Math.max(6, Math.ceil(m.fps)) : 15));
+  if (!fpsPool.length) fpsPool.push(Math.max(1, Math.round(m.fps)));
+  const qPool = [0.82, 0.74, 0.65, 0.55, 0.45];
+
+  for (const fps of fpsPool) {
+    const frames = Math.max(1, Math.round(m.duration * fps));
+    if (frames > 1800) continue;
+    for (const q of qPool) {
+      const ratio = q / 0.78;
+      const estPerFrame = Math.max(8000, Math.round(baseSample.length * (0.35 + 0.65 * ratio * ratio)));
+      if (frames * estPerFrame <= frameBudget) {
+        return {
+          mode: 'adaptive',
+          fps,
+          quality: q,
+          targetFrames: frames,
+          totalDesiredFrames: frames,
+          keptSec: m.duration,
+          truncated: false,
+          estBytes: frames * estPerFrame + 2048,
+          maxBytes
+        };
+      }
+    }
+  }
+  const q = 0.56, fps = 8;
+  const fallbackSample = await canvasToJpegBytes(workCanvas, q);
+  const estPerFrame = Math.max(9000, Math.round(fallbackSample.length * 1.06));
+  const maxBySpace = Math.min(1800, Math.max(1, Math.floor(frameBudget / estPerFrame)));
+  const totalDesired = Math.max(1, Math.round(m.duration * fps));
+  const targetFrames = Math.min(totalDesired, maxBySpace);
+  return {
+    mode: 'adaptive',
+    fps,
+    quality: q,
+    targetFrames,
+    totalDesiredFrames: totalDesired,
+    keptSec: targetFrames / fps,
+    truncated: targetFrames < totalDesired,
+    estBytes: targetFrames * estPerFrame + 2048,
+    maxBytes
+  };
+}
+
+let lastPlan = null;
+async function updateEstimate() {
+  const bar = $('estimateBar');
+  if (!STATE.media) {
+    bar.className = 'estimate-bar';
+    bar.textContent = '选择文件后将计算预计帧数、画质与占用空间';
+    return;
+  }
+  const plan = await computeEncodingPlan();
+  lastPlan = plan;
+  if (!plan) return;
+  if (STATE.media.kind === 'image') {
+    bar.className = 'estimate-bar';
+    bar.textContent = `静图 1 帧 · JPEG 质量 ${Math.round(plan.quality * 100)}% · 预计 ${fmtSize(plan.estBytes)}`;
+  } else if (plan.truncated) {
+    bar.className = 'estimate-bar warn';
+    bar.textContent = `${plan.mode === 'highest' ? '最高画质' : '自适应'}超长截断：保留前 ${plan.keptSec.toFixed(1)} 秒（${plan.targetFrames} 帧 @ ${plan.fps} fps，约 ${fmtSize(plan.estBytes)}）`;
+  } else {
+    bar.className = 'estimate-bar';
+    bar.textContent = `${plan.mode === 'highest' ? '最高画质' : '自适应'}：${plan.targetFrames} 帧 @ ${plan.fps} fps · 质量 ${Math.round(plan.quality * 100)}% · 约 ${fmtSize(plan.estBytes)}`;
+  }
+}
+
+/* ---- ORBM Binary Builder (strict docs/media-format.md) ---- */
+function buildOrbmMetadata(keptSec) {
+  const fxOn = STATE.fx.enabled;
+  const pType = STATE.fx.particle;
+  const pColorMap = {
+    dust: '#ffd68c', petal: '#ff9ec4', snow: '#ffffff',
+    ember: '#ff7e5f', star: '#7cd4ff', none: '#ffd68c'
+  };
+  const pDirMap = {
+    dust: 'up', petal: 'down', snow: 'down',
+    ember: 'up', star: 'drift', none: 'up'
+  };
+  const tzOffsetMin = -new Date().getTimezoneOffset();
+  const sign = tzOffsetMin >= 0 ? '+' : '-';
+  const absMin = Math.abs(tzOffsetMin);
+  const pad = (n) => String(n).padStart(2, '0');
+  const now = new Date();
+  const created = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}T` +
+    `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}${sign}${pad(Math.floor(absMin / 60))}:${pad(absMin % 60)}`;
+
+  const meta = {
+    source: 'upload',
+    title: STATE.media ? STATE.media.name.slice(0, 64) : 'upload',
+    preset: null,
+    created,
+    fx: {
+      enabled: fxOn,
+      wind: { on: fxOn && STATE.fx.wind, mode: 'field', amp: 4, wavelength: 150, speed: 0.8, anchor: 0.6 },
+      ribbons: { on: false, amp: 0, radius: 24, wavelength: 120, speed: 1.2, strokes: [] },
+      sheen: {
+        on: fxOn && STATE.fx.sheen !== 'none',
+        style: STATE.fx.sheen === 'none' ? 'holo' : STATE.fx.sheen,
+        strength: 0.26, width: 0.45, gyro: true, auto: true
+      },
+      fog: { on: fxOn && STATE.fx.fog, density: STATE.fx.fog ? 0.45 : 0.0, color: '#fff6ec' },
+      particles: {
+        on: fxOn && pType !== 'none',
+        type: pType,
+        color: pColorMap[pType] || '#ffd68c',
+        count: pType === 'none' ? 0 : 40,
+        dir: pDirMap[pType] || 'up'
+      },
+      parallax: { on: fxOn && STATE.fx.parallax, depth: 1.0 }
+    }
+  };
+  if (keptSec > 0) meta.duration_sec = Number(keptSec.toFixed(2));
+  return JSON.stringify(meta);
+}
+
+function packOrbmFile(jpegFrames, fps, metaJson) {
+  const N = jpegFrames.length;
+  const metaBytes = new TextEncoder().encode(metaJson);
+  const M = metaBytes.length;
+  const headerSize = 20 + M + 8 * N;
+  let dataSize = 0;
+  for (const f of jpegFrames) dataSize += f.length;
+  const totalSize = headerSize + dataSize + 4;
+  const out = new Uint8Array(totalSize);
+  const dv = new DataView(out.buffer);
+
+  out[0] = 0x4F; out[1] = 0x52; out[2] = 0x42; out[3] = 0x4D;
+  dv.setUint16(4, 1, true);
+  dv.setUint16(6, N, true);
+  dv.setUint16(8, 512, true);
+  dv.setUint16(10, 512, true);
+  dv.setUint16(12, N === 1 ? 0 : Math.max(100, Math.min(3000, Math.round(fps * 100))), true);
+  dv.setUint16(14, 0, true);
+  dv.setUint32(16, M, true);
+  out.set(metaBytes, 20);
+
+  let cursor = headerSize;
+  for (let i = 0; i < N; i++) {
+    const idxOff = 20 + M + i * 8;
+    dv.setUint32(idxOff, cursor, true);
+    dv.setUint32(idxOff + 4, jpegFrames[i].length, true);
+    out.set(jpegFrames[i], cursor);
+    cursor += jpegFrames[i].length;
+  }
+
+  const sum = crc32(out, totalSize - 4);
+  dv.setUint32(totalSize - 4, sum, true);
+  return out;
+}
+
+/* Encode canvas frame ensuring <= 256 KB per frame */
+async function encodeBoundedJpeg(canvas, quality) {
+  let q = quality;
+  let bytes = await canvasToJpegBytes(canvas, q);
+  while (bytes.length > 256 * 1024 && q > 0.25) {
+    q = Math.max(0.25, q - 0.1);
+    bytes = await canvasToJpegBytes(canvas, q);
+  }
+  return bytes;
+}
+
+async function seekVideo(video, timeSec) {
+  const clamped = Math.max(0, Math.min(timeSec, Math.max(0, (video.duration || 0) - 0.01)));
+  if (Math.abs(video.currentTime - clamped) < 0.002) return;
+  await new Promise((res) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; video.removeEventListener('seeked', finish); res(); } };
+    video.addEventListener('seeked', finish);
+    setTimeout(finish, 400);
+    video.currentTime = clamped;
+  });
+}
+
+async function transcodeToOrbm(onProgress) {
+  const m = STATE.media;
+  const plan = await computeEncodingPlan();
+  const maxBytes = plan.maxBytes;
+  const frames = [];
+  let runningBytes = 2048;
+
+  if (m.kind === 'image') {
+    onProgress(0.3, '正在编码 512×512 JPEG…');
+    renderFrameToCanvas(wCtx, m.img, m.width, m.height, false);
+    frames.push(await encodeBoundedJpeg(workCanvas, plan.quality));
+    onProgress(1.0, '打包 ORBM 文件…');
+  } else if (m.kind === 'gif') {
+    const totalMs = m.gif.frames.reduce((s, f) => s + f.delayMs, 0);
+    const frameTimes = [];
+    for (let i = 0; i < m.gif.frames.length; i++) {
+      frameTimes.push((i === 0 ? 0 : frameTimes[i - 1] + m.gif.frames[i - 1].delayMs));
+    }
+    resetGifComp(m.gif);
+    let srcCursor = 0;
+    for (let i = 0; i < plan.targetFrames; i++) {
+      const tMs = Math.min(totalMs - 1, (i / plan.fps) * 1000);
+      while (srcCursor + 1 < m.gif.frames.length && frameTimes[srcCursor + 1] <= tMs) srcCursor++;
+      const comp = stepGifToFrame(m.gif, srcCursor);
+      renderFrameToCanvas(wCtx, comp, m.width, m.height, false);
+      const jb = await encodeBoundedJpeg(workCanvas, plan.quality);
+      if (frames.length > 0 && runningBytes + jb.length + 8 > maxBytes) break;
+      frames.push(jb);
+      runningBytes += jb.length + 8;
+      onProgress((i + 1) / plan.targetFrames, `正在转码 ${i + 1}/${plan.targetFrames} 帧`);
+    }
+  } else if (m.kind === 'video') {
+    const wasPlaying = !m.video.paused;
+    m.video.pause();
+    for (let i = 0; i < plan.targetFrames; i++) {
+      const tSec = i / plan.fps;
+      await seekVideo(m.video, tSec);
+      renderFrameToCanvas(wCtx, m.video, m.width, m.height, false);
+      const jb = await encodeBoundedJpeg(workCanvas, plan.quality);
+      if (frames.length > 0 && runningBytes + jb.length + 8 > maxBytes) break;
+      frames.push(jb);
+      runningBytes += jb.length + 8;
+      onProgress((i + 1) / plan.targetFrames, `正在转码 ${i + 1}/${plan.targetFrames} 帧`);
+    }
+    if (wasPlaying) m.video.play().catch(() => {});
+  }
+
+  const keptSec = frames.length > 1 ? frames.length / plan.fps : 0;
+  const truncated = frames.length < plan.totalDesiredFrames;
+  const metaJson = buildOrbmMetadata(keptSec);
+  const orbmBytes = packOrbmFile(frames, plan.fps, metaJson);
+  return { orbmBytes, framesCount: frames.length, fps: frames.length === 1 ? 0 : plan.fps, keptSec, truncated };
+}
+
+window.OrbEncoder = { transcodeToOrbm, packOrbmFile, crc32, OrbGifDecoder };
+
+/* ---- Upload Flow ---- */
+function setModalState(mode) {
+  $('progressModal').classList.add('open');
+  $('stateProgress').style.display = mode === 'progress' ? 'block' : 'none';
+  $('stateDone').style.display = mode === 'done' ? 'block' : 'none';
+  $('stateError').style.display = mode === 'error' ? 'block' : 'none';
+}
+function setProgress(pct, title, desc) {
+  const p = Math.max(0, Math.min(100, Math.round(pct)));
+  $('progRing').style.setProperty('--pct', p + '%');
+  $('progPct').textContent = p + '%';
+  $('progFill').style.width = p + '%';
+  if (title) $('progTitle').textContent = title;
+  if (desc) $('progDesc').textContent = desc;
+}
+
+function uploadOrbmBlob(bytes) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const url = STATE.token ? `/api/media?token=${encodeURIComponent(STATE.token)}` : '/api/media';
+    xhr.open('POST', url, true);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    if (STATE.token) xhr.setRequestHeader('X-Orb-Token', STATE.token);
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable) {
+        const frac = ev.loaded / ev.total;
+        setProgress(50 + frac * 48, '正在发送到小圆屏…', `${fmtSize(ev.loaded)} / ${fmtSize(ev.total)}`);
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try { resolve(JSON.parse(xhr.responseText)); } catch (_) { resolve({ ok: true }); }
+      } else {
+        let msg = `HTTP ${xhr.status}`;
+        try {
+          const j = JSON.parse(xhr.responseText);
+          msg = j.message || j.error || msg;
+        } catch (_) {}
+        if (xhr.status === 401) msg = '访问令牌无效或已过期，请重新扫码';
+        else if (xhr.status === 413) msg = '文件超出板端剩余存储空间';
+        else if (xhr.status === 409 || xhr.status === 503) msg = '板子正在接收另一个上传，请稍后再试';
+        reject(new Error(msg));
+      }
+    };
+    xhr.onerror = () => reject(new Error('网络连接中断，请确认与小圆屏在同一 Wi-Fi'));
+    xhr.send(bytes);
+  });
+}
+
+$('uploadBtn').addEventListener('click', async () => {
+  if (!STATE.media || STATE.busy) return;
+  if (!STATE.token) {
+    $('tokenInput').value = STATE.token;
+    $('tokenModal').classList.add('open');
+    return;
+  }
+  STATE.busy = true;
+  setModalState('progress');
+  setProgress(2, '正在转码为 ORBM…', '准备画布与编码器');
+  try {
+    const res = await transcodeToOrbm((frac, text) => {
+      setProgress(frac * 50, '正在转码为 ORBM…', text);
+    });
+    setProgress(52, '正在发送到小圆屏…', `总计 ${fmtSize(res.orbmBytes.length)}`);
+    await uploadOrbmBlob(res.orbmBytes);
+    setProgress(100, '完成', '');
+    let summary = `${res.framesCount} 帧 · ${fmtSize(res.orbmBytes.length)}`;
+    if (res.framesCount > 1) {
+      summary = `${res.framesCount} 帧 @ ${res.fps} fps · ${fmtSize(res.orbmBytes.length)}`;
+      if (res.truncated) summary += `（已保留前 ${res.keptSec.toFixed(1)} 秒）`;
+    }
+    $('doneDesc').textContent = summary;
+    setModalState('done');
+    fetchDeviceInfo();
+  } catch (err) {
+    $('errDesc').textContent = err.message || '上传失败';
+    setModalState('error');
+  } finally {
+    STATE.busy = false;
+  }
+});
+
+/* ---- Touch Drag & Pinch-to-Zoom for Optional Crop Reticle ---- */
+const screenCircle = $('screenCircle');
+const activePointers = new Map();
+let lastPinchDist = 0;
+let lastSinglePt = null;
+
+function distPts(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y);
+}
+screenCircle.addEventListener('pointerdown', (e) => {
+  if (!STATE.cropEnabled || !STATE.media) return;
+  screenCircle.setPointerCapture(e.pointerId);
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (activePointers.size === 1) {
+    lastSinglePt = { x: e.clientX, y: e.clientY };
+  } else if (activePointers.size === 2) {
+    const pts = [...activePointers.values()];
+    lastPinchDist = distPts(pts[0], pts[1]);
+  }
+});
+screenCircle.addEventListener('pointermove', (e) => {
+  if (!STATE.cropEnabled || !STATE.media || !activePointers.has(e.pointerId)) return;
+  activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  const rect = screenCircle.getBoundingClientRect();
+  const scaleToCanvas = 512 / Math.max(1, rect.width);
+
+  if (activePointers.size === 1 && lastSinglePt) {
+    const dx = (e.clientX - lastSinglePt.x) * scaleToCanvas;
+    const dy = (e.clientY - lastSinglePt.y) * scaleToCanvas;
+    STATE.panX += dx;
+    STATE.panY += dy;
+    lastSinglePt = { x: e.clientX, y: e.clientY };
+    markPreviewDirty();
+  } else if (activePointers.size >= 2) {
+    const pts = [...activePointers.values()];
+    const d = distPts(pts[0], pts[1]);
+    if (lastPinchDist > 0) {
+      STATE.zoom = Math.max(1.0, Math.min(4.0, STATE.zoom * (d / lastPinchDist)));
+      $('zoomRange').value = STATE.zoom.toFixed(2);
+      $('zoomVal').textContent = STATE.zoom.toFixed(1) + '×';
+      markPreviewDirty();
+    }
+    lastPinchDist = d;
+  }
+});
+function endPointer(e) {
+  activePointers.delete(e.pointerId);
+  if (activePointers.size === 1) {
+    lastSinglePt = [...activePointers.values()][0];
+  } else {
+    lastSinglePt = null;
+    lastPinchDist = 0;
+  }
+}
+screenCircle.addEventListener('pointerup', endPointer);
+screenCircle.addEventListener('pointercancel', endPointer);
+
+/* ---- Wire UI Controls ---- */
+$('emptyOverlay').addEventListener('click', () => $('fileInput').click());
+$('pickBtn').addEventListener('click', () => $('fileInput').click());
+$('fileInput').addEventListener('change', (e) => handleFile(e.target.files[0]));
+
+$('cropToggle').addEventListener('change', (e) => {
+  STATE.cropEnabled = e.target.checked;
+  $('cropPanel').classList.toggle('open', STATE.cropEnabled);
+  $('cropReticle').classList.toggle('active', STATE.cropEnabled);
+  $('cropModeDesc').textContent = STATE.cropEnabled
+    ? '拖动画面或双指缩放，调整圆屏内构图'
+    : '默认居中裁切，开启后可拖动与双指缩放';
+  markPreviewDirty();
+});
+$('zoomRange').addEventListener('input', (e) => {
+  STATE.zoom = parseFloat(e.target.value);
+  $('zoomVal').textContent = STATE.zoom.toFixed(1) + '×';
+  markPreviewDirty();
+});
+$('resetCropBtn').addEventListener('click', () => {
+  STATE.zoom = 1.0; STATE.panX = 0; STATE.panY = 0;
+  $('zoomRange').value = '1.0';
+  $('zoomVal').textContent = '1.0×';
+  markPreviewDirty();
+});
+
+function wireChips(groupId, attr, cb) {
+  const g = $(groupId);
+  g.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-' + attr + ']');
+    if (!btn) return;
+    g.querySelectorAll('.chip, .q-card').forEach((el) => el.classList.remove('active'));
+    btn.classList.add('active');
+    cb(btn.dataset[attr]);
+  });
+}
+wireChips('satGroup', 'sat', (v) => { STATE.saturation = parseFloat(v); markPreviewDirty(); });
+wireChips('borderGroup', 'border', (v) => { STATE.border = v; markPreviewDirty(); });
+wireChips('qualityGroup', 'q', (v) => { STATE.qualityMode = v; updateEstimate(); });
+wireChips('particleGroup', 'p', (v) => { STATE.fx.particle = v; });
+wireChips('sheenGroup', 'sheen', (v) => { STATE.fx.sheen = v; });
+
+$('fxToggle').addEventListener('change', (e) => {
+  STATE.fx.enabled = e.target.checked;
+  $('fxSection').classList.toggle('disabled', !STATE.fx.enabled);
+});
+$('fogChip').addEventListener('click', () => {
+  STATE.fx.fog = !STATE.fx.fog;
+  $('fogChip').classList.toggle('active', STATE.fx.fog);
+});
+$('windChip').addEventListener('click', () => {
+  STATE.fx.wind = !STATE.fx.wind;
+  $('windChip').classList.toggle('active', STATE.fx.wind);
+});
+$('parallaxChip').addEventListener('click', () => {
+  STATE.fx.parallax = !STATE.fx.parallax;
+  $('parallaxChip').classList.toggle('active', STATE.fx.parallax);
+});
+
+$('doneOkBtn').addEventListener('click', () => $('progressModal').classList.remove('open'));
+$('errCloseBtn').addEventListener('click', () => $('progressModal').classList.remove('open'));
+
+$('statusPill').addEventListener('click', () => {
+  $('tokenInput').value = STATE.token;
+  $('tokenModal').classList.add('open');
+});
+$('tokenCancelBtn').addEventListener('click', () => $('tokenModal').classList.remove('open'));
+$('tokenSaveBtn').addEventListener('click', () => {
+  STATE.token = $('tokenInput').value.trim();
+  try { sessionStorage.setItem('orb_token', STATE.token); } catch (_) {}
+  $('tokenModal').classList.remove('open');
+  fetchDeviceInfo();
+});
+
+initToken();
+fetchDeviceInfo();
+</script>
+</body>
+</html>

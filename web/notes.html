@@ -1,0 +1,226 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>会议纪要 · 小圆屏</title>
+<style>
+:root {
+  --bg: #000000;
+  --surface: #111116;
+  --surface2: #191922;
+  --border: #262632;
+  --text: #ffffff;
+  --sub: #b8b8c4;
+  --mut: #7a7a88;
+  --red: #ff4d5e;
+  --violet: #7c5cff;
+  --teal: #14b8a6;
+}
+* { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  line-height: 1.72;
+}
+.glow {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(circle at 18% 8%, rgba(255,77,94,0.14), transparent 42%),
+    radial-gradient(circle at 85% 22%, rgba(124,92,255,0.13), transparent 45%);
+}
+.header {
+  position: sticky; top: 0; z-index: 10;
+  background: rgba(0,0,0,0.82);
+  backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+  border-bottom: 1px solid var(--border);
+  padding: calc(10px + env(safe-area-inset-top)) 16px 10px;
+}
+.header-inner {
+  max-width: 720px; margin: 0 auto;
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+}
+.brand { display: flex; align-items: center; gap: 9px; min-width: 0; }
+.dot {
+  width: 10px; height: 10px; border-radius: 50%;
+  background: var(--red); box-shadow: 0 0 12px var(--red);
+  flex-shrink: 0;
+}
+.note-id {
+  font-size: 14px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.actions { display: flex; gap: 8px; flex-shrink: 0; }
+.btn {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 7px 13px; border-radius: 999px;
+  font-size: 12.5px; font-weight: 600; text-decoration: none;
+  cursor: pointer; border: 1px solid var(--border);
+  background: var(--surface2); color: var(--text);
+}
+.btn-dl {
+  background: linear-gradient(135deg, var(--violet), var(--teal));
+  border-color: transparent; color: #ffffff;
+}
+.container {
+  position: relative; z-index: 1;
+  max-width: 720px; margin: 0 auto;
+  padding: 20px 16px calc(48px + env(safe-area-inset-bottom));
+}
+.article {
+  background: rgba(17,17,22,0.92);
+  border: 1px solid var(--border);
+  border-radius: 22px;
+  padding: 22px 20px;
+  box-shadow: 0 20px 50px rgba(0,0,0,0.75);
+}
+.article h1 {
+  font-size: 22px; line-height: 1.35; margin: 0 0 14px;
+  background: linear-gradient(90deg, #fff, #c4b5fd);
+  -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+}
+.article h2 {
+  font-size: 17px; margin: 22px 0 10px; padding-bottom: 6px;
+  border-bottom: 1px solid var(--border); color: #f4f4f8;
+}
+.article h3 { font-size: 15px; margin: 16px 0 8px; color: #d8d4ff; }
+.article p { margin: 8px 0; color: var(--sub); font-size: 14.5px; }
+.article ul, .article ol { margin: 8px 0; padding-left: 20px; color: var(--sub); font-size: 14.5px; }
+.article li { margin: 5px 0; }
+.article blockquote {
+  margin: 12px 0; padding: 10px 14px;
+  background: rgba(124,92,255,0.08);
+  border-left: 3px solid var(--violet);
+  border-radius: 0 12px 12px 0; color: #d6d3f0;
+}
+.article code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12.5px; background: var(--surface2);
+  padding: 2px 6px; border-radius: 6px; color: #5eead4;
+}
+.article pre {
+  background: #0b0b10; border: 1px solid var(--border);
+  border-radius: 14px; padding: 12px 14px; overflow-x: auto;
+}
+.article pre code { background: none; padding: 0; color: #e2e8f0; }
+.article hr { border: none; border-top: 1px solid var(--border); margin: 18px 0; }
+.spk {
+  display: inline-block; padding: 1px 7px; border-radius: 8px;
+  font-size: 12px; font-weight: 600; margin-right: 6px;
+  background: rgba(124,92,255,0.22); color: #c4b5fd;
+}
+.spk.s2 { background: rgba(20,184,166,0.22); color: #5eead4; }
+.spk.s3 { background: rgba(255,77,94,0.22); color: #fda4af; }
+.todo { display: inline-flex; align-items: center; gap: 6px; }
+.empty { text-align: center; color: var(--mut); padding: 40px 0; }
+</style>
+</head>
+<body>
+<div class="glow"></div>
+<header class="header">
+  <div class="header-inner">
+    <div class="brand">
+      <span class="dot"></span>
+      <span class="note-id" id="noteTitle">会议纪要</span>
+    </div>
+    <div class="actions">
+      <button type="button" class="btn" id="copyBtn">复制</button>
+      <a class="btn btn-dl" id="dlLink" href="#" download>下载 .md</a>
+    </div>
+  </div>
+</header>
+<main class="container">
+  <article class="article" id="content">
+    <div class="empty">正在加载纪要…</div>
+  </article>
+</main>
+<script>
+const noteId = decodeURIComponent(location.pathname.replace(/^\/notes\//, '').replace(/\.md$/, '')) || 'note';
+document.getElementById('noteTitle').textContent = noteId;
+const mdUrl = '/notes/' + encodeURIComponent(noteId) + '.md?raw=1';
+const dlLink = document.getElementById('dlLink');
+dlLink.href = '/notes/' + encodeURIComponent(noteId) + '.md';
+dlLink.download = noteId + '.md';
+
+let rawMarkdown = '';
+
+function esc(s) {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function inlineFmt(s) {
+  let out = esc(s);
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong style="color:#fff;">$1</strong>');
+  out = out.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+  out = out.replace(/\[([^\]]+)\]\((https?:\/\/[^)]+)\)/g, '<a href="$2" style="color:#5eead4;">$1</a>');
+  out = out.replace(/\b(S0?1|S0?2|S0?3|说话人\s*[A-Z0-9]+)\b/g, (m) => {
+    const cls = m.includes('2') ? 's2' : m.includes('3') ? 's3' : '';
+    return `<span class="spk ${cls}">${m}</span>`;
+  });
+  return out;
+}
+function renderMd(md) {
+  const lines = md.replace(/\r\n/g, '\n').split('\n');
+  let html = '', inCode = false, listMode = null;
+  const closeList = () => { if (listMode) { html += `</${listMode}>`; listMode = null; } };
+  for (const line of lines) {
+    if (line.startsWith('```')) {
+      closeList();
+      if (!inCode) { html += '<pre><code>'; inCode = true; }
+      else { html += '</code></pre>'; inCode = false; }
+      continue;
+    }
+    if (inCode) { html += esc(line) + '\n'; continue; }
+    if (!line.trim()) { closeList(); continue; }
+    if (/^---+$/.test(line.trim())) { closeList(); html += '<hr>'; continue; }
+    const h = line.match(/^(#{1,3})\s+(.*)$/);
+    if (h) { closeList(); const lvl = h[1].length; html += `<h${lvl}>${inlineFmt(h[2])}</h${lvl}>`; continue; }
+    if (line.startsWith('> ')) { closeList(); html += `<blockquote>${inlineFmt(line.slice(2))}</blockquote>`; continue; }
+    const ul = line.match(/^[-*]\s+(.*)$/);
+    if (ul) {
+      if (listMode !== 'ul') { closeList(); html += '<ul>'; listMode = 'ul'; }
+      let body = ul[1];
+      if (body.startsWith('[ ] ')) body = '☐ ' + body.slice(4);
+      else if (body.startsWith('[x] ') || body.startsWith('[X] ')) body = '☑ ' + body.slice(4);
+      html += `<li>${inlineFmt(body)}</li>`;
+      continue;
+    }
+    const ol = line.match(/^\d+\.\s+(.*)$/);
+    if (ol) {
+      if (listMode !== 'ol') { closeList(); html += '<ol>'; listMode = 'ol'; }
+      html += `<li>${inlineFmt(ol[1])}</li>`;
+      continue;
+    }
+    closeList();
+    html += `<p>${inlineFmt(line)}</p>`;
+  }
+  closeList();
+  if (inCode) html += '</code></pre>';
+  return html || '<div class="empty">纪要内容为空</div>';
+}
+
+fetch(mdUrl, { cache: 'no-store' })
+  .then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+  .then((text) => {
+    rawMarkdown = text;
+    document.getElementById('content').innerHTML = renderMd(text);
+  })
+  .catch(() => {
+    document.getElementById('content').innerHTML = '<div class="empty">未找到该会议纪要</div>';
+  });
+
+document.getElementById('copyBtn').addEventListener('click', async () => {
+  if (!rawMarkdown) return;
+  try {
+    await navigator.clipboard.writeText(rawMarkdown);
+    const b = document.getElementById('copyBtn');
+    b.textContent = '已复制';
+    setTimeout(() => { b.textContent = '复制'; }, 1500);
+  } catch (_) {}
+});
+</script>
+</body>
+</html>
