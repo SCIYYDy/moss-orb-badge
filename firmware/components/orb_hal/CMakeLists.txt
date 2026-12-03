@@ -17,6 +17,7 @@ idf_component_register(
         nvs_flash
         fatfs
         wear_levelling
+        espressif__esp-sr
 )
 
 # Ensure orb_hal_fs.c.obj is linked before ui/libui.a resolves orb_platform_fs_*

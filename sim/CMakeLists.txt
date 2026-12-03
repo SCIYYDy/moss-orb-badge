@@ -44,7 +44,7 @@ add_executable(orb_sim
     src/main.c
     src/sim_platform.c
     src/sim_png.c
-    src/sim_fs.c
+    src/sim_audio.c
 )
 
 target_include_directories(orb_sim PRIVATE

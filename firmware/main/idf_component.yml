@@ -8,3 +8,5 @@ dependencies:
   lvgl/lvgl:
     version: "9.5.0"
     public: true
+  espressif/esp-sr:
+    version: "^2.0.0"

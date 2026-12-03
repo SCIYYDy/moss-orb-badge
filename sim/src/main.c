@@ -3,6 +3,7 @@
 #include "orb_theme.h"
 #include "orb_ui.h"
 #include "sim_platform.h"
+#include "sim_audio.h"
 #include "sim_png.h"
 
 #include <SDL.h>
@@ -373,21 +374,31 @@ static int run_interactive_sdl(void)
 static void print_usage(const char *argv0)
 {
     printf("Usage:\n"
-           "  %s                                  # Interactive 466x466 SDL2 window\n"
-           "  %s --script <file> --out <dir>      # Headless deterministic PNG capture\n",
-           argv0, argv0);
+           "  %s [--mic-file <wav>]                        # Interactive 466x466 SDL2 window\n"
+           "  %s --script <file> --out <dir> [--mic-file <wav>] # Headless deterministic PNG capture\n"
+           "  %s --audio-selftest [--audio-out <wav>] [--mic-file <wav>] # 3s record + WAV + playback test\n",
+           argv0, argv0, argv0);
 }
 
 int main(int argc, char **argv)
 {
     const char *script_path = NULL;
     const char *out_dir = "out";
+    const char *mic_file = NULL;
+    const char *audio_out_wav = NULL;
+    bool run_audio_selftest = false;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
             script_path = argv[++i];
         } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
             out_dir = argv[++i];
+        } else if (strcmp(argv[i], "--mic-file") == 0 && i + 1 < argc) {
+            mic_file = argv[++i];
+        } else if (strcmp(argv[i], "--audio-selftest") == 0) {
+            run_audio_selftest = true;
+        } else if (strcmp(argv[i], "--audio-out") == 0 && i + 1 < argc) {
+            audio_out_wav = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -398,8 +409,26 @@ int main(int argc, char **argv)
         }
     }
 
+    if (mic_file) {
+        sim_audio_set_mic_file(mic_file);
+        if (!sim_audio_get_mic_file()) {
+            fprintf(stderr, "orb_sim: failed to load --mic-file '%s'\n", mic_file);
+            return 1;
+        }
+    }
+
+    if (run_audio_selftest) {
+        sim_platform_init(false);
+        bool ok = sim_audio_selftest_to_wav(audio_out_wav);
+        sim_platform_shutdown();
+        SDL_Quit();
+        return ok ? 0 : 1;
+    }
+
     if (script_path) {
-        return run_headless_script(script_path, out_dir);
+        int rc = run_headless_script(script_path, out_dir);
+        sim_platform_shutdown();
+        return rc;
     }
     return run_interactive_sdl();
 }

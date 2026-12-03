@@ -1,0 +1,211 @@
+# moss-orb-badge 音频平台层设计、内存与实板验证文档
+
+本文档记录任务 G（音频平台层：采集、播放、回声消除）的接口契约、ESP32-S3 固件链路、ESP-SR AFE 配置与内存预算、端到端时延估算、macOS 模拟器实现与验证结果，以及到货后的实板确认清单。
+
+---
+
+## 1. 平台契约 (`ui/orb_platform_audio.h`)
+
+固件与模拟器共用统一的 16 kHz 单声道 `s16le` 流式音频接口，向上层应用（MOSS Live 实时对话、会议纪要实时转写、挂画短句转写）屏蔽底层硬件与操作系统差异：
+
+| 参数 | 固定规格 | 说明 |
+|---|---|---|
+| 采样率 | `16,000 Hz` (`ORB_AUDIO_SAMPLE_RATE`) | 与 MOSS Live / ASR 云端接口零重采样直连 |
+| 声道数 | `1`（单声道，`ORB_AUDIO_CHANNELS`） | 固件经 AFE 输出单声道；模拟器重采样并下混为单声道 |
+| 位深 / 字节序 | `s16le`（`int16_t`） | 小端有符号 16-bit PCM |
+| 麦克风回调帧长 | `20 ms = 320 samples = 640 bytes` | 无论底层 AFE 帧长（16 ms/32 ms）或 CoreAudio 块大小如何，均经重分帧 FIFO 保证严格 20 ms 回调 |
+
+### 1.1 核心接口能力
+- **麦克风流**：`orb_audio_mic_start(cfg, cb, user_ctx)` / `orb_audio_mic_stop()` / `orb_audio_mic_get_rms()`
+  - 回调 `orb_audio_mic_frame_t` 提供：20 ms PCM 数据（开启 AEC 时为回声消除+降噪后的干净语音频谱）、归一化音量 RMS `[0.0f, 1.0f]`、VAD 人声状态 `vad_speech`、`aec_active` 标志与单调时间戳 `timestamp_ms`。
+  - 回调在音频线程触发（**非 LVGL 线程**），推 UI 状态时须通过 `lv_async_call()` 转发。
+- **播放流**：`orb_audio_play_write()` / `orb_audio_play_flush()` / `orb_audio_play_get_played_samples()` / `orb_audio_play_get_played_ms()` / `orb_audio_play_reset_played_samples()` / `orb_audio_play_get_rms()`
+  - **已播放样本计数**：仅统计经 `orb_audio_play_write()` 实际送入 DAC 的样本数（不含提示音），供 MOSS Live 精确发送 `playback.chunk.completed` 与打断回执 `played_audio_ms`。
+  - **打断立即清空**：`orb_audio_play_flush()` 立即丢弃播放环形缓冲中所有未播样本，并将当前播放 RMS 归零，同时返回 flush 瞬间的 `played_samples` 快照（不自动清零计数器，避免先 flush 后读导致丢失 `played_audio_ms`）。
+  - **嘴形动画 RMS**：`orb_audio_play_get_rms()` 线程安全返回当前 20 ms 输出帧的归一化 RMS `[0.0f, 1.0f]`，空闲或 flush 后立即归零。
+- **提示音共存策略（混音共存，Additive Mixing）**：
+  - `orb_platform_play_sound()` / `orb_platform_play_tone()`（22–38 ms 短触感替代音效）不再阻塞 LVGL 线程，而是异步合成/写入独立提示音槽，由播放任务与主语音流**实时混音**：
+  - 提示音与语音流重叠时，语音流柔和闪避至 `0.7x`（约 `-3 dB`）后与提示音叠加，并做 `int16_t` 饱和限幅（`[-32768, 32767]`）。
+  - 提示音**不计入** `played_samples`，也**不会被** `orb_audio_play_flush()` 打断，确保 MOSS 说话期间点击 UI 触发轻响时，语音流不断流、回执计数不偏移。
+- **功放 PA（GPIO46）自动门控**：
+  - 开机默认关闭（`LOW`），彻底消除静态底噪。
+  - 语音流或提示音任一非空时自动拉高（`HIGH`），首帧做 2 ms（32 样本）线性淡入防“噗”声，并留 5 ms 功放唤醒时间。
+  - 两者均清空后持续输出静音并等待 `200 ms` 尾声窗口（跨过 MOSS Live 100 ms 分块间的网络抖动，避免句中频繁开关 PA 产生爆音），超时后自动拉低 `GPIO46` 关断功放。
+
+---
+
+## 2. 固件音频链路与通道映射（1.75C）
+
+```mermaid
+flowchart LR
+    subgraph Hardware["Waveshare ESP32-S3-Touch-AMOLED-1.75C"]
+        MIC1["MIC1 (模拟麦 1)"] --> ES7210["ES7210 4ch ADC\nI2C1 0x40 (8-bit 0x80)"]
+        MIC2["MIC2 (模拟麦 2)"] --> ES7210
+        SPK_FB["喇叭回采信号"] -->|"硬件电阻衰减 -> MIC3"| ES7210
+        ES8311["ES8311 DAC\nI2C1 0x18 (8-bit 0x30)"] --> PA["PA 功放\nGPIO46 自动门控"] --> SPK["扬声器"]
+        PA -.->|"模拟回采"| SPK_FB
+    end
+
+    subgraph ESP32S3["ESP32-S3R8 (I2S1 全双工 Master, 16 kHz, MCLK=4.096 MHz)"]
+        ES7210 -->|"DIN=GPIO10\n4-slot TDM (S0:M1, S1:M3_Ref, S2:M2, S3:NC)"| FEED["orb_afe_feed\nCore 1 (Prio 6)\n重排为 MMR"]
+        FEED --> AFE["ESP-SR AFE v2.6.2\nAFE_TYPE_VC + LOW_COST\nAEC + 2-Mic SE + WebRTC NS/VAD\n(PSRAM 优先)"]
+        AFE --> FETCH["orb_afe_fetch\nCore 1 (Prio 5)\n重分帧为 20 ms (320 样本)"]
+        FETCH -->|"orb_audio_mic_cb_t"| APP["上层应用 (Live / ASR)"]
+        APP -->|"orb_audio_play_write"| RING["128 KB 播放环形缓冲\n(PSRAM, 4.096 s)"]
+        SFX["orb_platform_play_sound\n8 KB 提示音槽 (PSRAM)"] --> MIX["orb_audio_play\nCore 1 (Prio 6)\n混音 + RMS + PA 门控"]
+        RING --> MIX
+        MIX -->|"DOUT=GPIO8\nSTD (2x32-bit 槽对齐 64 BCLK)"| ES8311
+    end
+```
+
+### 2.1 引脚与总线核对（以 BSP 3.0.0 为准）
+
+| 信号 / 芯片 | 引脚 / 地址 | 核对来源 |
+|---|---|---|
+| I2C1 总线（共享） | `SCL = GPIO14`, `SDA = GPIO15` | `bsp/esp32_s3_touch_amoled_1_75c.h` |
+| ES8311 DAC（播放） | 8-bit `0x30`（7-bit `0x18`） | `ES8311_CODEC_DEFAULT_ADDR` / BSP 3.0.0 |
+| ES7210 ADC（采集） | 8-bit `0x80`（7-bit `0x40`） | `ES7210_CODEC_DEFAULT_ADDR` / BSP 3.0.0 |
+| I2S1 `MCLK` | `GPIO16` (`4.096 MHz = 256 × 16 kHz`) | `BSP_I2S_MCLK` |
+| I2S1 `BCLK / SCLK` | `GPIO9` (`1.024 MHz = 64 × 16 kHz`) | `BSP_I2S_SCLK` |
+| I2S1 `LRCK / WS` | `GPIO45` (`16 kHz`, 50% 占空比) | `BSP_I2S_LCLK` |
+| I2S1 `DOUT`（播放） | `GPIO8` | `BSP_I2S_DOUT` |
+| I2S1 `DIN / DSIN`（采集） | `GPIO10` | `BSP_I2S_DSIN` |
+| 功放使能 `PA` | `GPIO46`（高电平有效） | `BSP_POWER_AMP_IO` |
+
+### 2.2 全双工时钟锁定与 ES7210 TDM 通道顺序
+1. **为什么不直接调用 `bsp_audio_init(NULL)`**：BSP 3.0.0 默认将 I2S1 RX/TX 均初始化为 `22050 Hz` 单声道 STD 模式，且 `bsp_audio_codec_microphone_init()` 未开启 `MIC3` 导致 ES7210 不进入 TDM 模式。我们在 `orb_hal_audio.c` 中直接建立 I2S1 全双工：**TX 为 STD 模式，RX 为 4-slot TDM 模式**。
+2. **先开 RX 再开 TX**：先以 `4 ch × 16-bit`（64 BCLK/LRCK）打开 ES7210，再以 `1 ch × 16-bit` 打开 ES8311；`esp_codec_dev` 会自动把 TX 槽宽扩展为 `2 × 32-bit`（同样 64 BCLK/LRCK），保证双工时钟严丝合缝，且播放启停无需关闭/重配 I2S 通道，避免影响采集流与 AEC 相位。
+3. **ES7210 TDM 槽序 vs 物理增益掩码（关键易错点）**：
+   - ES7210 使能 3 路及以上通道后进入 TDM 模式（`REG12 = 0x02`，LRCK 50% 占空比 I2S-TDM），其串行输出槽序为：
+     - **Slot 0** = 物理 `MIC1`
+     - **Slot 1** = 物理 `MIC3`（喇叭回采参考信号 `R`）
+     - **Slot 2** = 物理 `MIC2`
+     - **Slot 3** = 物理 `MIC4`（未接）
+   - 而 `esp_codec_dev_set_in_channel_gain()` 的 `channel_mask` 按物理引脚编号（bit0=`MIC1`、bit1=`MIC2`、bit2=`MIC3`、bit3=`MIC4`）。因此初始化时为 `MIC1`/`MIC2` 设 `24.0 dB`，为 `MIC3`（高电平喇叭回采）设 `0.0 dB` 防止削波。
+   - `orb_afe_feed` 读取 4-slot TDM 后按 `[Slot0, Slot2, Slot1]` 重排为 **`"MMR"`**（满足 ESP-SR 文档“参考通道放最后一位”的要求）。
+
+### 2.3 ESP-SR AFE 配置与双麦 `"MMR"` vs 单麦 `"MR"` 评估
+- 当前默认配置：`ORB_AUDIO_AFE_DUAL_MIC = 1`，即 **`"MMR"`**（2 麦 + 1 硬件参考），参数如下：
+  - `AFE_TYPE_VC` + `AFE_MODE_LOW_COST`（含非线性残余回声抑制 NLP）
+  - `aec_init = true`、`aec_mode = AEC_MODE_VOIP_LOW_COST`、`aec_filter_length = 4`（64 ms 滤波尾长）
+  - `se_init = true`（双麦空间增强/BSS）
+  - `ns_init = true`（`WebRTC NS`，`ns_model_name = NULL`，**零 Flash 模型分区需求**）
+  - `vad_init = true`（`WebRTC VAD`, `VAD_MODE_2`，`vad_model_name = NULL`）
+  - `wakenet_init = false`、`agc_init = false`
+  - `memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM`、`afe_perferred_core = 1`
+- **实时开销评估与退路**：
+  - 在 ESP32-S3（240 MHz 双核 PIE SIMD + 80 MHz Octal PSRAM）上，`"MMR"` + `LOW_COST` + WebRTC NS/VAD 预计占用 **Core 1 约 22–30% CPU**；Wi-Fi/TLS 与 LVGL（预渲染位图 20–30 fps）主跑 Core 0，双核负载均衡可承受。
+  - 若实板联调时在并发 Wi-Fi + TLS + LVGL 满帧动画下出现内部 SRAM 吃紧或 Core 1 抢占，只需将 `orb_hal_audio.c` 中的 `ORB_AUDIO_AFE_DUAL_MIC` 设为 `0`，即无缝退回单麦加参考 **`"MR"`**（关闭双麦 SE/BSS，AFE 算力降至约 10–15% 单核，且省下约 20 KB 内部 RAM）。
+
+---
+
+## 3. 内存与镜像占用分析
+
+### 3.1 `idf.py size` 实测增量（ESP32-S3，`p1` 基线 `68dd06f` → 任务 G）
+
+| 指标 | 基线 (`p1`) | 任务 G（含 `esp-sr` 2.6.2） | 增量 (Delta) | 剩余 / 说明 |
+|---|---:|---:|---:|---|
+| `orb_badge.bin` 固件大小 | `1,517,712 B` (`0x172890`) | `2,147,616 B` (`0x20c520`) | **`+629,904 B` (+615.1 KB)** | `ota_0` (3.5 MB) 仍余 **1.45 MB (41%)** |
+| Flash Code (`.text`) | `449,736 B` | `1,006,792 B` | **`+557,056 B` (+544.0 KB)** | `dl_lib` 171 KB + `esp-dl` 139 KB + `audio_processor` 79 KB + `nsnet3`/`wakenet` 等 |
+| Flash Data (`.rodata`) | `867,260 B` | `920,644 B` | **`+53,384 B` (+52.1 KB)** | 未启用 WakeNet/MultiNet/NSNet 权重，无需 `model` 分区 |
+| **DIRAM（静态内部 RAM）** | `204,499 B` (59.84%) | `248,831 B` (72.81%) | **`+44,332 B` (+43.3 KB)** | 静态剩余 **`92,929 B` (~90.8 KB)** |
+| ├─ `.iram0.text` | `184,803 B` | `195,167 B` | `+10,364 B` | `esp-dl` 5.3 KB + `dl_lib` 1.8 KB + `audio_processor` 1.8 KB |
+| ├─ `.dram0.data` | `14,732 B` | `23,844 B` | `+9,112 B` | `dl_lib` 5.9 KB + `audio_processor` 3.1 KB |
+| └─ `.dram0.bss` | `3,936 B` | `28,792 B` | `+24,856 B` | 其中 `libnsnet3.a` 静态占 19.0 KB、`esp-dl` 占 5.0 KB |
+
+> 注：我们自己的 `liborb_hal.a` 全部静态内部 RAM 仅占 **`194 B`**（Flash `9,074 B`），所有大缓冲均动态分配在 PSRAM。
+
+### 3.2 运行时动态内存分布（内部 SRAM vs 8 MB Octal PSRAM）
+
+| 模块 / 缓冲区 | 存放位置 | 大小 | 说明 |
+|---|---|---:|---|
+| 播放流环形缓冲 (`s_play_ring`) | **PSRAM** | `128 KB` | 4.096 秒 @ 16 kHz mono s16le，抗 Live 突发 10–30 块下发 |
+| 提示音混音槽 (`s_sfx_buf`) | **PSRAM** | `8 KB` | 256 ms @ 16 kHz |
+| AFE 采集/重分帧工作缓冲 (`tdm_buf`, `afe_in`, `fifo`) | **PSRAM** | `~12 KB` | 采集启动时分配，停止时释放 |
+| ESP-SR AFE 运行时状态 (`AFE_MEMORY_ALLOC_MORE_PSRAM`) | **PSRAM（主体）** | `~350–500 KB` | 延迟线、AFE ringbuf、BSS/AEC 状态 |
+| `orb_audio_selftest()` 3 秒录音缓冲 | **PSRAM（按需）** | `96 KB` | 仅自检期间分配，结束立即释放 |
+| I2S1 TX + RX DMA 描述符与缓冲（`6 × 160` 帧 × 8 B × 2） | **内部 DMA SRAM** | `~15.4 KB` | 硬件 DMA 必须位于内部 SRAM |
+| 音频 FreeRTOS 任务栈（`play` 4 KB + `cli` 3 KB + 采集时 `feed` 4 KB + `fetch` 4 KB + AFE 内部任务） | **内部 SRAM** | `~18–24 KB` | 空闲时仅 `play`+`cli` 约 7 KB |
+| ESP-SR AFE 内部快速 DSP/FFT 临时区（估算） | **内部 SRAM** | `~25–45 KB` | 启动时将在日志中打印实测 `int_ram` / `psram` 差值 |
+
+> **关键观察**：链接 `esp-sr` 2.6.2 后静态 DIRAM 余量约 `90.8 KB`（ESP32-S3 启动后加上 bootloader/heap 回收区域，实际可用内部动态堆约 `150–190 KB`）。`orb_audio_mic_start()` 已打印精确的 `int_ram` 与 `psram` 占用差值，到货后第一时间可核对是否需要切换为 `"MR"` 或裁剪 `esp-sr` 中的 `libnsnet3.a` 静态 `.bss`。
+
+---
+
+## 4. 端到端延迟估算
+
+### 4.1 上行采集链路（人声 → `orb_audio_mic_cb_t`）
+
+| 环节 | 估算延迟 | 说明 |
+|---|---:|---|
+| ES7210 ADC 群延迟 | `~1–2 ms` | Σ-Δ ADC 滤波延迟 |
+| I2S1 RX DMA 读块（256 样本 @ 16 kHz） | `16 ms` | DMA 描述符粒度 10 ms，凑满 1 个 AFE feed chunk |
+| ESP-SR AFE 处理（AEC + SE + WebRTC NS/VAD） | `16–32 ms` | 1 帧 STFT 窗 + 调度 |
+| 20 ms 重分帧 FIFO（256→320 样本 LCM 抖动） | `4–20 ms` | 保证回调恒定 320 样本 |
+| **上行总计** | **`~40–70 ms`** | 远低于云端 1.3 s 端到端响应基线 |
+
+### 4.2 下行播放链路（`orb_audio_play_write()` → 喇叭发声）
+
+| 环节 | 估算延迟 | 说明 |
+|---|---:|---|
+| 播放任务帧粒度 | `20 ms` | 每次混音并提交 320 样本 |
+| I2S1 TX DMA 管道（6 × 10 ms，典型深度 2–3 描述符） | `20–40 ms` | 实际随写入节奏在 20–60 ms 之间 |
+| PA 唤醒（仅从静音起播的首包） | `+5 ms` | 连续播放期间为 `0 ms` |
+| **下行总计（稳态）** | **`~40–60 ms`** | 打断 `orb_audio_play_flush()` 后约 20–40 ms 彻底静音 |
+
+### 4.3 AEC 硬件参考对齐
+- `MIC3` 直接采自 PA/喇叭端模拟回采信号，与 `MIC1`/`MIC2` 共享同一颗 ES7210 芯片与同一组 BCLK/LRCK，因此**回采参考信号与麦克风之间几乎只有声学传播延迟（约 0.2–2 ms）**，天然不存在数字缓冲漂移。
+- `aec_filter_length = 4`（64 ms 回声尾长）足够覆盖小体积桌面摆件的壳体共振与近场桌面反射。
+
+---
+
+## 5. macOS SDL2 模拟器实现与验证
+
+### 5.1 实现要点 (`sim/src/sim_audio.h` / `sim/src/sim_audio.c`)
+- **实时采集与播放**：使用 SDL2 `SDL_OpenAudioDevice` + `SDL_AudioStream` 在 Mac 原生采样率/声道与 `16 kHz mono s16le` 之间自动重采样。
+- **提示音混音共存**：`sim_platform.c` 中的 `orb_platform_play_sound()` / `orb_platform_play_tone()` 统一转发至 `sim_audio.c`，开机将 `assets/sfx/*.wav`（22050 Hz）一次性重采样到 16 kHz，与主播放流在同一回调中做 `-3 dB` 闪避叠加混音。
+- **无回声消除提示**：**模拟器没有回声消除（`frame->aec_active == false`），联调实时语音对话（MOSS Live）时请务必佩戴耳机**，避免扬声器声音回灌麦克风导致误打断。
+- **文件输入模式 `--mic-file <wav>`**：
+  - 内置独立 RIFF/WAVE 解析与重采样器（支持 8/16/24/32-bit PCM 与 32-bit float、任意声道与采样率，自动下混单声道并重采样至 16 kHz），无需依赖 SDL 音频设备，在交互窗口模式与 `--script` 无界面模式下均可工作。
+  - 文件播完后自动补零输出静音（方便触发云端 VAD 尾静音判停）。
+
+### 5.2 新增 CLI 参数
+- `--mic-file <wav>`：用指定 WAV 文件代替 Mac 麦克风作为输入流。
+- `--audio-selftest`：运行 3 秒录音 → 回放 → `flush` + 提示音混音自检。
+- `--audio-out <wav>`：配合 `--audio-selftest` 将 3 秒录音保存为 16 kHz 单声道 WAV 并回读验证。
+
+### 5.3 模拟器实测验证记录
+1. **实麦 3 秒录存 WAV 并回放**：
+   ```sh
+   ./sim/build/orb_sim --audio-selftest --audio-out /tmp/sim_live_3s.wav
+   ```
+   - 采集 `48,000` 样本（`150 × 20 ms` 帧），环境底噪 RMS `0.0061`（`-44.3 dBFS`，峰值 `2592`）。
+   - 保存 WAV 精确 `96,044` 字节（`44 B` 头 + `96,000 B` PCM），回读校验通过。
+   - 回放完成：`played=48000 samples (3000 ms)`，`pa_was_on=1`，空闲 200 ms 后 `pa_after_idle=0`；`flush` 立即清零排队缓冲（`buffered_after=0`）。
+2. **`--mic-file` 文件输入模式（48 kHz 立体声 3 秒多段正弦波 WAV）**：
+   - 输入构造：0–1 s 幅度 `0.25`（理论 RMS `0.1768`）、1–2 s 幅度 `0.50`（理论 RMS `0.3536`）、2–3 s 幅度 `0.10`（理论 RMS `0.0707`）。
+   - 实测回调结果：150 帧完整回调，3 段平均 RMS 分别为 **`0.1768`、`0.3535`、`0.0707`**，与理论值吻合至小数点后 4 位；播放期间 500 ms 处混入 `ORB_SOUND_TICK`，最终 `played=48000` 样本精确无漂移。
+
+---
+
+## 6. 实板验证清单（到货后逐项确认）
+
+当前无实板，固件仅验证编译链接通过。板子到货后，连接 USB 串口（`idf.py monitor`），输入串口命令 **`audio_selftest`**（或 `selftest`）即可触发 `orb_audio_selftest()`，按以下清单逐项核对：
+
+- [ ] **1. I2C1 地址与编解码器探测**：确认开机日志打印 `ES8311=ok, ES7210=ok`，无 I2C NACK 报错（ES8311 `0x18`、ES7210 `0x40`）。
+- [ ] **2. ES7210 TDM 4-slot 通道顺序核对**：观察 `orb_audio_selftest()` 第一阶段 1 kHz 测试音期间打印的 `TDM Slot 0..3` RMS：
+  - 预期：`Slot 1`（物理 `MIC3` 回采）响应最干净且与喇叭信号高度相关；`Slot 0` (`MIC1`) 与 `Slot 2` (`MIC2`) 拾取环境/声学信号；`Slot 3` (`MIC4`) 接近底噪。
+  - 若实板原理图有差异，调整 `orb_hal_audio.c` 顶部的 `ORB_ES7210_SLOT_MIC1/MIC2/REF`。
+- [ ] **3. MIC1/MIC2 与 MIC3 增益调优（防削波）**：
+  - 正常距离（30–50 cm）说话时，确认 `MIC1`/`MIC2` 峰值落在 `3,000–18,000`（`-20` 至 `-5 dBFS`），必要时调 `ORB_ES7210_MIC_GAIN_DB`（当前 `24.0 dB`）。
+  - 喇叭最大常用音量（70–85%）播放时，确认 `MIC3` 参考通道峰值 **< 28,000**（绝不削波，否则线性 AEC 失效）；若削波或偏弱，调整 `ORB_ES7210_REF_GAIN_DB`（当前 `0.0 dB`）或 ES8311 音量上限。
+- [ ] **4. 喇叭失真与 PA 开关爆音/底噪**：
+  - 确认开机静置与播放结束 200 ms 后 `PA GPIO46=LOW`，贴耳无明显电流底噪。
+  - 确认起播与停播无明显“噗”声；若仍有爆音，微调 2 ms 淡入长度与 `pa_set(true)` 后 5 ms 延时。
+  - 确认 70%–85% 音量下 1 kHz 测试音与语音回放无破音失真。
+- [ ] **5. AEC 延迟对齐与双讲（Barge-in）效果**：
+  - 播放持续人声同时近场说话，录制并回放 AFE 输出，确认扬声器回声衰减充分（ERLE 目标 > 20 dB）且近端人声无严重“吃字”或抽吸感。
+  - 若回声残留明显，先排查 `MIC3` 削波与相位/槽序，再评估 `aec_filter_length`（4→6）或 `AEC_MODE_VOIP_HIGH_PERF`。
+- [ ] **6. 双麦 `"MMR"` 实时 CPU 与内部 RAM 压测**：
+  - 同时开启 Wi-Fi + WSS TLS + LVGL 20–30 fps 动画 + AFE `"MMR"` 采集 + 播放，检查 `orb_audio_mic_start()` 打印的 `int_ram` 剩余堆与 FreeRTOS 任务水位、`lv_timer` 帧率。
+  - 若内部 RAM 低于 40 KB 或出现 I2S 丢帧，将 `ORB_AUDIO_AFE_DUAL_MIC` 切至 `0`（退到单麦 `"MR"`）并记录原因。
