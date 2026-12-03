@@ -193,7 +193,7 @@ char *svc_imagegen_build_orbm_metadata(svc_img_preset_id_t preset,
 
     cJSON *ribbons = cJSON_CreateObject();
     cJSON_AddBoolToObject(ribbons, "on", 1);
-    cJSON_AddStringToObject(ribbons, "algo", "v5");
+    cJSON_AddStringToObject(ribbons, "alg", "v5");
     cJSON_AddNumberToObject(ribbons, "feather", 1.5);
     cJSON_AddNumberToObject(ribbons, "amp", 8);
     cJSON_AddNumberToObject(ribbons, "radius", 12);

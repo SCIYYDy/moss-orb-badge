@@ -515,6 +515,49 @@ static const char *match_list_item(const char *line)
     return NULL;
 }
 
+static void trim_utf8_display_units(char *s, int max_units)
+{
+    if (!s || max_units <= 2) return;
+    int units = 0;
+    size_t i = 0;
+    size_t cut_pos = 0;
+    bool overflow = false;
+
+    while (s[i] != '\0') {
+        unsigned char c = (unsigned char)s[i];
+        size_t clen = 1;
+        int w = 1;
+        if ((c & 0x80u) == 0) {
+            clen = 1;
+            w = 1;
+        } else if ((c & 0xE0u) == 0xC0u) {
+            clen = 2;
+            w = 2;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            clen = 3;
+            w = 2;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            clen = 4;
+            w = 2;
+        }
+        if (units + w > max_units) {
+            overflow = true;
+            break;
+        }
+        units += w;
+        if (units <= max_units - 2) {
+            cut_pos = i + clen;
+        }
+        i += clen;
+    }
+
+    if (overflow) {
+        s[cut_pos] = '\0';
+        /* Append UTF-8 ellipsis "…" (3 bytes) if room (caller buffers are >= 128 B) */
+        strcat(s, "…");
+    }
+}
+
 static void extract_title_and_bullets(const char *md,
                                       char *out_title, size_t title_cap,
                                       char out_bullets[ORB_MEETING_MAX_BULLETS][160],
@@ -575,6 +618,12 @@ static void extract_title_and_bullets(const char *md,
     for (size_t i = 0; i < fb_count && *out_bullet_count < ORB_MEETING_MAX_BULLETS; i++) {
         snprintf(out_bullets[*out_bullet_count], 160, "%s", fallback_bullets[i]);
         (*out_bullet_count)++;
+    }
+
+    /* Keep UI summary preview crisp on the 466x466 round screen (full text is in /media/notes/<id>.md) */
+    trim_utf8_display_units(out_title, 34);
+    for (size_t i = 0; i < *out_bullet_count; i++) {
+        trim_utf8_display_units(out_bullets[i], 46);
     }
 }
 
