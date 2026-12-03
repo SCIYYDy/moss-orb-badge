@@ -57,7 +57,9 @@ add_executable(orb_sim
     src/main.c
     src/sim_platform.c
     src/sim_png.c
+    src/sim_fs.c
     src/sim_audio.c
+    src/sim_net.c
     src/sim_net_cli.c
 )
 
@@ -92,6 +94,8 @@ add_executable(svc_smoke
     tools/svc_smoke.c
     src/sim_net.c
     src/sim_platform.c
+    src/sim_audio.c
+    src/sim_fs.c
 )
 
 target_include_directories(svc_smoke PRIVATE

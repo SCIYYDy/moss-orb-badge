@@ -13,3 +13,4 @@ tools/probe/images/
 tools/probe/**/*.wav
 tools/probe/**/*.pcm
 tools/probe/**/*.mp3
+sim/data/
