@@ -939,8 +939,10 @@ int main(int argc, char **argv)
     if (!audio_dir) {
         if (file_exists("tools/probe/audio/question.wav")) {
             audio_dir = "tools/probe/audio";
+        } else if (getenv("ORB_PROBE_AUDIO_DIR")) {
+            audio_dir = getenv("ORB_PROBE_AUDIO_DIR");
         } else {
-            audio_dir = "/Users/yangjianxin/self/orb-badge-artifacts/probe-2026-12-03/audio";
+            audio_dir = "tools/probe/audio";
         }
     }
 

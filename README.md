@@ -90,8 +90,7 @@ flowchart LR
 
 ## 快速开始
 
-> [!NOTE]
-> 具体构建参数与运行命令以 `docs/architecture.md` 为准（当前分支尚未包含该文件，以下为概要步骤，随骨架合入后更新）。
+完整说明见 [`docs/architecture.md`](docs/architecture.md) 第 6 节。
 
 1. **克隆仓库**
 
@@ -100,17 +99,24 @@ flowchart LR
    cd moss-orb-badge
    ```
 
-2. **构建固件（ESP-IDF v5.5.5）**
-
-   安装并激活 ESP-IDF v5.5.5 环境后，在固件工程目录执行：
+2. **构建固件**（ESP-IDF v5.5.5，目标 `esp32s3` 已写在 `sdkconfig.defaults`）
 
    ```sh
-   idf.py set-target esp32s3 build
+   source ~/esp/esp-idf/export.sh
+   cd firmware && idf.py build
    ```
 
-3. **构建 macOS 模拟器**
+   字库会单独打包成 `assets.bin`，`idf.py flash` 时自动烧到 assets 分区。
 
-   使用 CMake 构建 `sim/` 目录（macOS SDL 环境）。
+3. **macOS 模拟器**（需要 `brew install cmake ninja sdl2 libwebsockets cjson jpeg-turbo libpng`）
+
+   ```sh
+   cmake -G Ninja -B sim/build sim && cmake --build sim/build -j
+   ./sim/build/orb_sim --fake        # 假后端，不联网
+   ./sim/build/orb_sim               # 真实云端，需在 ~/.config/orb-badge/secrets.env 写 MOSS_API_KEY
+   ```
+
+   鼠标模拟触控，WASD/方向键模拟倾斜，空格摇晃，F 翻转，H 电源键回主页。
 
 ---
 
