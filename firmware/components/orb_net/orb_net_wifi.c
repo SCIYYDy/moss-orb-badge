@@ -17,6 +17,9 @@
 #include "nvs_flash.h"
 #include "wifi_provisioning/manager.h"
 #include "wifi_provisioning/scheme_ble.h"
+#if CONFIG_BT_ENABLED && CONFIG_BT_CONTROLLER_ENABLED
+#include "esp_bt.h"
+#endif
 
 #include <ctype.h>
 #include <stdio.h>
@@ -77,10 +80,46 @@ static SemaphoreHandle_t   s_mu = NULL;
 static bool                s_inited = false;
 static bool                s_sntp_started = false;
 static bool                s_prov_mgr_inited = false;
+static bool                s_bt_mem_released = false;
 static orb_net_status_t    s_status;
 static orb_net_prov_info_t s_prov;
 static orb_net_status_cb_t s_status_cb = NULL;
 static void               *s_status_cb_ud = NULL;
+
+/*
+ * Release BLE controller + NimBLE static DRAM back to the internal SRAM heap
+ * once provisioning is not needed (already provisioned on boot or finished).
+ * On ESP32-S3 (BLE-only), esp_bt_mem_release(ESP_BT_MODE_BLE) returns the
+ * controller/host .bss/.data and ROM BTDM areas permanently until reboot.
+ */
+static void release_ble_memory_once(const char *reason)
+{
+#if CONFIG_BT_ENABLED && CONFIG_BT_CONTROLLER_ENABLED
+    if (s_bt_mem_released) return;
+    if (esp_bt_controller_get_status() != ESP_BT_CONTROLLER_STATUS_IDLE) {
+        ESP_LOGW(TAG, "Skip BLE memory release (%s): controller still active", reason ? reason : "");
+        return;
+    }
+    size_t before_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
+    esp_err_t err = esp_bt_mem_release(ESP_BT_MODE_BLE);
+    size_t after_kb = heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024;
+    if (err == ESP_OK) {
+        s_bt_mem_released = true;
+        ESP_LOGI(TAG, "Released BLE memory (%s): internal heap %u KB -> %u KB (+%u KB)",
+                 reason ? reason : "",
+                 (unsigned)before_kb, (unsigned)after_kb,
+                 (unsigned)(after_kb > before_kb ? after_kb - before_kb : 0));
+    } else {
+        /* Note: if WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BLE already released it,
+         * mark released so we don't try to re-init BLE controller without reboot. */
+        s_bt_mem_released = true;
+        ESP_LOGD(TAG, "esp_bt_mem_release(BLE) (%s): %s (internal heap=%u KB)",
+                 reason ? reason : "", esp_err_to_name(err), (unsigned)after_kb);
+    }
+#else
+    (void)reason;
+#endif
+}
 
 static void lock_state(void)
 {
@@ -293,6 +332,7 @@ static void net_event_handler(void *arg, esp_event_base_t base,
                     wifi_prov_mgr_deinit();
                     s_prov_mgr_inited = false;
                 }
+                release_ble_memory_once("prov_end");
                 emit_status();
                 break;
             default:
@@ -348,6 +388,8 @@ int orb_net_init(void)
     wifi_config_t stored = {0};
     if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK && stored.sta.ssid[0] != '\0') {
         snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)stored.sta.ssid);
+        /* Already provisioned: reclaim BLE controller/NimBLE DRAM for Wi-Fi/TLS/AFE */
+        release_ble_memory_once("already_provisioned");
         ESP_ERROR_CHECK(esp_wifi_start());
     }
 
@@ -396,6 +438,16 @@ int orb_net_start_provisioning(bool force_reset)
         if (rc != ORB_NET_OK) return rc;
     }
 
+    if (s_bt_mem_released) {
+        if (!force_reset) {
+            return ORB_NET_OK;
+        }
+        /* Clear Wi-Fi NVS credentials so next reboot enters BLE provisioning cleanly */
+        esp_wifi_restore();
+        ESP_LOGW(TAG, "BLE controller memory already released; reboot required to re-enter BLE provisioning");
+        return ORB_NET_ERR_UNSUPPORTED;
+    }
+
     if (s_prov_mgr_inited) {
         wifi_prov_mgr_stop_provisioning();
         wifi_prov_mgr_deinit();
@@ -404,7 +456,8 @@ int orb_net_start_provisioning(bool force_reset)
 
     wifi_prov_mgr_config_t cfg = {
         .scheme = wifi_prov_scheme_ble,
-        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
+        /* ESP32-S3 is BLE-only; FREE_BLE releases BLE controller+host memory on deinit */
+        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BLE,
     };
     esp_err_t err = wifi_prov_mgr_init(cfg);
     if (err != ESP_OK) {
@@ -422,6 +475,7 @@ int orb_net_start_provisioning(bool force_reset)
     if (provisioned && !force_reset) {
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
+        release_ble_memory_once("already_provisioned");
         esp_wifi_start();
         return ORB_NET_OK;
     }
@@ -459,6 +513,7 @@ void orb_net_stop_provisioning(void)
         wifi_prov_mgr_stop_provisioning();
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
+        release_ble_memory_once("prov_stop");
     }
     lock_state();
     s_prov.active = false;

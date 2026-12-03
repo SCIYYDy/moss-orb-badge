@@ -176,7 +176,7 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
                 total += strlen(cfg->headers[i].name) + strlen(cfg->headers[i].value) + 4;
             }
         }
-        hdr_block = (char *)malloc(total);
+        hdr_block = (char *)orb_net_malloc(total);
         if (hdr_block) {
             char *p = hdr_block;
             for (size_t i = 0; i < cfg->header_count; i++) {
@@ -201,7 +201,7 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     ws->client = esp_websocket_client_init(&wcfg);
     if (hdr_block) {
         memset(hdr_block, 0, strlen(hdr_block));
-        free(hdr_block);
+        orb_net_free(hdr_block);
     }
     if (!ws->client) {
         orb_ws_destroy(ws);

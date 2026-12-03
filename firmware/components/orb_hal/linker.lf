@@ -1,0 +1,30 @@
+# Place large, strictly non-ISR / task-context-only .bss buffers in 8MB Octal PSRAM
+# when CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y.
+#
+# Safety invariants:
+# - libnsnet3.a (19 KB GTCRN tables) & esp-dl dl_module_base (5 KB): unused under
+#   WebRTC NS/VAD; never touched from ISR or SPI flash critical sections.
+# - libui.a app state structs (orb_app_{hourglass,frame,meeting,snake}, orb_media):
+#   accessed exclusively from LVGL UI / media worker tasks, never from ISRs.
+
+[mapping:orb_nsnet3_extram]
+archive: libnsnet3.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        * (extram_bss)
+
+[mapping:orb_esp_dl_extram]
+archive: libespressif__esp-dl.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        dl_module_base (extram_bss)
+
+[mapping:orb_ui_extram]
+archive: libui.a
+entries:
+    if ESP_ALLOW_BSS_SEG_EXTERNAL_MEMORY = y:
+        orb_app_hourglass (extram_bss)
+        orb_app_frame (extram_bss)
+        orb_app_meeting (extram_bss)
+        orb_app_snake (extram_bss)
+        orb_media (extram_bss)

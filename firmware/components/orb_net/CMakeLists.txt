@@ -21,4 +21,5 @@ idf_component_register(
         esp_timer
         espressif__libpng
         espressif__esp_new_jpeg
+        bt
 )

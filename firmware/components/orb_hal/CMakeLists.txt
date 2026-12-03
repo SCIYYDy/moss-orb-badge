@@ -18,6 +18,8 @@ idf_component_register(
         fatfs
         wear_levelling
         espressif__esp-sr
+    LDFRAGMENTS
+        "linker.lf"
 )
 
 # Ensure orb_hal_fs.c.obj is linked before ui/libui.a resolves orb_platform_fs_*

@@ -126,6 +126,12 @@ static bool                     s_afe_vad_active = false;
 static const esp_afe_sr_iface_t *s_afe_handle    = NULL;
 static esp_afe_sr_data_t        *s_afe_data      = NULL;
 static TaskHandle_t             s_cli_task       = NULL;
+static StaticTask_t             s_afe_feed_tcb;
+static StackType_t             *s_afe_feed_stack = NULL;
+
+#define ORB_AUDIO_PLAY_STACK_BYTES   4096U
+#define ORB_AUDIO_CLI_STACK_BYTES    3072U
+#define ORB_AFE_FEED_STACK_BYTES     4096U
 
 /* ---- Helpers ---- */
 
@@ -234,7 +240,7 @@ static void audio_play_task(void *arg)
     int16_t *frame = (int16_t *)psram_calloc(ORB_AUDIO_FRAME_SAMPLES, sizeof(int16_t));
     if (!frame) {
         ESP_LOGE(TAG, "Failed to allocate playback frame buffer");
-        vTaskDelete(NULL);
+        vTaskSuspend(NULL);
         return;
     }
 
@@ -567,8 +573,22 @@ esp_err_t orb_hal_audio_init(void)
         ESP_LOGW(TAG, "Codec init (ES8311/ES7210) failed");
     }
 
-    xTaskCreatePinnedToCore(audio_play_task, "orb_audio_play", 4096, NULL, 6, &s_play_task, 1);
-    xTaskCreatePinnedToCore(audio_serial_cli_task, "orb_audio_cli", 3072, NULL, 1, &s_cli_task, 0);
+    /*
+     * Place permanent non-flash-touching audio daemon stacks in PSRAM to preserve
+     * internal SRAM for DMA, Wi-Fi/TLS, and flash-accessing tasks (LVGL/NVS/FATFS).
+     */
+    if (xTaskCreatePinnedToCoreWithCaps(audio_play_task, "orb_audio_play",
+                                        ORB_AUDIO_PLAY_STACK_BYTES, NULL, 6, &s_play_task, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(audio_play_task, "orb_audio_play",
+                                ORB_AUDIO_PLAY_STACK_BYTES, NULL, 6, &s_play_task, 1);
+    }
+    if (xTaskCreatePinnedToCoreWithCaps(audio_serial_cli_task, "orb_audio_cli",
+                                        ORB_AUDIO_CLI_STACK_BYTES, NULL, 1, &s_cli_task, 0,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        xTaskCreatePinnedToCore(audio_serial_cli_task, "orb_audio_cli",
+                                ORB_AUDIO_CLI_STACK_BYTES, NULL, 1, &s_cli_task, 0);
+    }
 
     s_audio_ready = (s_spk_dev != NULL || s_mic_dev != NULL);
     ESP_LOGI(TAG,
@@ -887,7 +907,22 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
                      (unsigned)((int_before > int_after ? int_before - int_after : 0) / 1024),
                      (unsigned)((ps_before > ps_after ? ps_before - ps_after : 0) / 1024));
 
-            xTaskCreatePinnedToCore(afe_feed_task,  "orb_afe_feed",  4096, NULL, 6, NULL, 1);
+            /*
+             * afe_feed_task only touches I2S RX + PSRAM + ESP-SR feed (no flash/NVS ops),
+             * so its stack can safely reside in PSRAM with an internal StaticTask_t TCB.
+             * afe_fetch_task invokes upper-layer callbacks and stays on an internal stack.
+             */
+            s_afe_feed_stack = (StackType_t *)heap_caps_malloc(
+                ORB_AFE_FEED_STACK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (s_afe_feed_stack) {
+                xTaskCreateStaticPinnedToCore(
+                    afe_feed_task, "orb_afe_feed",
+                    ORB_AFE_FEED_STACK_BYTES / sizeof(StackType_t),
+                    NULL, 6, s_afe_feed_stack, &s_afe_feed_tcb, 1);
+            } else {
+                xTaskCreatePinnedToCore(afe_feed_task, "orb_afe_feed",
+                                        ORB_AFE_FEED_STACK_BYTES, NULL, 6, NULL, 1);
+            }
             xTaskCreatePinnedToCore(afe_fetch_task, "orb_afe_fetch", 4096, NULL, 5, NULL, 1);
             return true;
         }
@@ -920,6 +955,12 @@ void orb_audio_mic_stop(void)
         xEventGroupWaitBits(s_mic_events,
                             EVT_FEED_DONE_BIT | EVT_FETCH_DONE_BIT,
                             pdTRUE, pdTRUE, pdMS_TO_TICKS(1000));
+        if (s_afe_feed_stack) {
+            /* Allow idle task one tick to finish cleaning up exited static feed task */
+            vTaskDelay(pdMS_TO_TICKS(10));
+            heap_caps_free(s_afe_feed_stack);
+            s_afe_feed_stack = NULL;
+        }
         if (s_afe_handle && s_afe_data) {
             s_afe_handle->destroy(s_afe_data);
         }

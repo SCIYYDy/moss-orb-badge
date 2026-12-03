@@ -16,7 +16,10 @@ esp_err_t orb_hal_display_init(void)
      * BSP `bsp_display_start()` initializes:
      *   - QSPI CO5300 466x466 RGB565 panel (gap x=0x06, rounder_event_cb to 2px boundary)
      *   - CST9217 capacitive touch over BSP I2C1 (SCL=14, SDA=15, RST=2, INT=11)
-     *   - esp_lv_adapter with double PSRAM draw buffers (466 x 50 x 2 bytes each)
+     *   - esp_lv_adapter with double PSRAM draw buffers (466 x 50 x 2 bytes x 2 = ~93.2 KB)
+     *     kept in 8MB Octal PSRAM (80 MHz) to preserve internal SRAM for Wi-Fi/TLS/I2S DMA;
+     *     the LVGL task stack stays in internal SRAM (`stack_in_psram = false`) because UI
+     *     callbacks perform NVS and FATFS flash I/O.
      *   - Backlight brightness at 100% via CO5300 DCS command 0x51
      *
      * TODO(hardware): Verify whether `touch_flags` mirror_x=1, mirror_y=1 in BSP 3.0.0
