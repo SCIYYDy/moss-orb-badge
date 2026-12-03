@@ -62,6 +62,17 @@ const orb_app_desc_t *orb_app_get(uint32_t index);
 /** Read latest filtered IMU gesture state. */
 const orb_imu_state_t *orb_app_get_imu_state(void);
 
+/**
+ * Temporarily enable or disable the global right-swipe back gesture for the
+ * active app (e.g. while drawing ribbon strokes or swiping on summary pages).
+ * The physical PWR key remains active at all times.
+ * Automatically reset to `true` when entering or exiting an app.
+ */
+void orb_app_set_back_gesture_enabled(bool enabled);
+
+/** Query whether the global right-swipe back gesture is currently enabled. */
+bool orb_app_is_back_gesture_enabled(void);
+
 #ifdef __cplusplus
 }
 #endif

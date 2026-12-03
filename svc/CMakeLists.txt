@@ -12,6 +12,7 @@ if(ESP_PLATFORM)
         SRCS ${ORB_SVC_SRCS}
         INCLUDE_DIRS "."
         REQUIRES ui json
+        PRIV_REQUIRES orb_net
     )
 else()
     add_library(orb_svc STATIC ${ORB_SVC_SRCS})

@@ -1,22 +1,146 @@
+#include "apps/frame/orb_frame.h"
+#include "apps/meeting/orb_meeting_live.h"
+#include "apps/orb_live_async.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "orb_hal.h"
+#include "orb_platform_fs.h"
 #include "orb_platform_net.h"
 #include "orb_ui.h"
+#include "orb_web.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
 
 static const char *TAG = "orb_main";
+
+/*
+ * Firmware task topology (ESP32-S3 dual-core, PSRAM stacks where SPI-flash safe):
+ *   - wifi / tiT (LwIP)  : Core 0 / Any, Prio 23 / 18, Internal SRAM (ESP-IDF defaults)
+ *   - orb_audio_play     : Core 1,       Prio 6,       4096 B Internal SRAM (128 KB ring in PSRAM)
+ *   - orb_afe_feed       : Core 1,       Prio 6,       4096 B Internal SRAM (active during mic)
+ *   - orb_afe_fetch      : Core 1,       Prio 5,       4096 B Internal SRAM (AFE state in PSRAM)
+ *   - lvgl (adapter)     : Core Any,     Prio 6,       8192 B Internal SRAM (draw bufs in PSRAM; FATFS/NVS safe)
+ *   - websocket_task     : Core Any,     Prio 5,       6144 B Internal SRAM (RX reassembly in PSRAM)
+ *   - orb_moss_live      : Core 0,       Prio 4,       6144 B PSRAM (network/audio-control only; no flash/NVS)
+ *   - orb_meeting_live   : Core 0,       Prio 4,       8192 B PSRAM (ASR/LLM only; /media/notes write on LVGL task)
+ *   - orb_frame_live     : Core 0,       Prio 4,       8192 B PSRAM (ASR/ImageGen only; ORBM write on LVGL task)
+ *   - httpd (orb_web)    : Core 0,       Prio 4,       8192 B Internal SRAM (streams uploads to FATFS)
+ *   - orb_audio_cli      : Core 0,       Prio 1,       3072 B Internal SRAM
+ */
+
+static SemaphoreHandle_t s_net_url_mux = NULL;
+static char              s_board_ip[16] = "";
+
+typedef struct {
+    char upload_url[128];
+    bool reload_media;
+} web_ui_sync_t;
+
+static void web_ui_sync_async_cb(void *arg)
+{
+    web_ui_sync_t *msg = (web_ui_sync_t *)arg;
+    if (!msg) return;
+    orb_frame_push_upload_url(msg->upload_url);
+    if (msg->reload_media) {
+        orb_frame_reload_media();
+    }
+    free(msg);
+}
+
+static void push_web_state_to_ui(bool reload_media)
+{
+    web_ui_sync_t *msg = (web_ui_sync_t *)calloc(1, sizeof(*msg));
+    if (!msg) return;
+    msg->reload_media = reload_media;
+
+    char ip[16] = "";
+    if (s_net_url_mux && xSemaphoreTake(s_net_url_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+        snprintf(ip, sizeof(ip), "%s", s_board_ip);
+        xSemaphoreGive(s_net_url_mux);
+    }
+
+    if (ip[0] != '\0' && orb_web_is_running()) {
+        char tok[32] = "";
+        orb_web_get_token(tok, sizeof(tok));
+        if (tok[0] != '\0') {
+            snprintf(msg->upload_url, sizeof(msg->upload_url), "http://%s/?token=%s", ip, tok);
+        } else {
+            snprintf(msg->upload_url, sizeof(msg->upload_url), "http://%s/", ip);
+        }
+    }
+
+    if (!orb_live_async_call(web_ui_sync_async_cb, msg)) {
+        free(msg);
+    }
+}
+
+static void on_web_media_updated(void *user_ctx)
+{
+    (void)user_ctx;
+    ESP_LOGI(TAG, "orb_web upload complete; notifying Frame UI to reload and refresh token QR");
+    push_web_state_to_ui(true);
+}
+
+static void on_net_status_changed(const orb_net_status_t *status, void *user_data)
+{
+    (void)user_data;
+    if (!status) return;
+
+    if (status->state == ORB_WIFI_CONNECTED && status->ip[0] != '\0') {
+        if (s_net_url_mux && xSemaphoreTake(s_net_url_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+            snprintf(s_board_ip, sizeof(s_board_ip), "%s", status->ip);
+            xSemaphoreGive(s_net_url_mux);
+        }
+
+        char base_url[64];
+        snprintf(base_url, sizeof(base_url), "http://%s", status->ip);
+        orb_meeting_live_set_base_url(base_url);
+
+        if (!orb_web_is_running()) {
+            orb_web_config_t wcfg = ORB_WEB_CONFIG_DEFAULT();
+            wcfg.on_media_updated = on_web_media_updated;
+            wcfg.user_ctx         = NULL;
+            esp_err_t werr = orb_web_start(&wcfg);
+            if (werr != ESP_OK) {
+                ESP_LOGW(TAG, "orb_web_start failed: %s", esp_err_to_name(werr));
+            }
+        }
+        push_web_state_to_ui(false);
+    } else if (status->state == ORB_WIFI_DISCONNECTED || status->state == ORB_WIFI_FAILED) {
+        if (s_net_url_mux && xSemaphoreTake(s_net_url_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+            s_board_ip[0] = '\0';
+            xSemaphoreGive(s_net_url_mux);
+        }
+        orb_meeting_live_set_base_url("");
+        push_web_state_to_ui(false);
+    }
+}
 
 void app_main(void)
 {
     ESP_LOGI(TAG, "moss-orb-badge firmware booting (ESP32-S3-Touch-AMOLED-1.75C)");
+
+    s_net_url_mux = xSemaphoreCreateMutex();
 
     esp_err_t err = orb_hal_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "orb_hal_init failed: %s", esp_err_to_name(err));
         return;
     }
+
+    if (orb_platform_fs_init()) {
+        (void)mkdir("/media/notes", 0755);
+    } else {
+        ESP_LOGW(TAG, "orb_platform_fs_init failed; /media unavailable");
+    }
+
+    orb_live_set_lvgl_lock(orb_hal_display_lock, orb_hal_display_unlock);
 
     if (orb_net_init() != ORB_NET_OK) {
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
@@ -25,10 +149,25 @@ void app_main(void)
     if (orb_hal_display_lock(UINT32_MAX)) {
         if (!orb_ui_init()) {
             ESP_LOGE(TAG, "orb_ui_init failed");
+        } else {
+#ifdef ORB_USE_FAKE_BACKENDS
+            ESP_LOGW(TAG, "ORB_USE_FAKE_BACKENDS enabled: using fake app backends");
+            orb_live_use_fake_all();
+#else
+            orb_live_register_all();
+            ESP_LOGI(TAG, "Real cloud backends registered (MOSS / Meeting / Frame)");
+#endif
         }
         orb_hal_display_unlock();
     } else {
         ESP_LOGE(TAG, "Failed to acquire LVGL display lock");
+    }
+
+    orb_net_set_status_cb(on_net_status_changed, NULL);
+    orb_net_status_t net_st;
+    orb_net_get_status(&net_st);
+    if (net_st.state == ORB_WIFI_CONNECTED && net_st.ip[0] != '\0') {
+        on_net_status_changed(&net_st, NULL);
     }
 
     ESP_LOGI(TAG, "Free internal RAM: %u KB, Free PSRAM: %u KB",

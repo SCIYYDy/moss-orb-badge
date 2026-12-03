@@ -34,13 +34,13 @@ static bool sse_handle_line(sse_parser_t *p, const char *line, size_t len)
         len--;
     }
     if (len == 0) return true;
-    if (len < 6 || strncmp(line, "data: ", 6) != 0) {
+    if (len < 5 || strncmp(line, "data:", 5) != 0) {
         /* Ignore SSE comments, event:, id:, retry: */
         return true;
     }
 
-    const char *raw = line + 6;
-    size_t raw_len = len - 6;
+    const char *raw = line + 5;
+    size_t raw_len = len - 5;
     while (raw_len > 0 && (*raw == ' ' || *raw == '\t')) {
         raw++;
         raw_len--;

@@ -25,6 +25,10 @@ set(ORB_UI_SRCS
     "apps/frame/orb_frame_fx.c"
     "apps/frame/orb_frame_fake.c"
     "sys/orb_sys_prov.c"
+    "apps/orb_live_async.c"
+    "apps/moss/orb_moss_live.c"
+    "apps/meeting/orb_meeting_live.c"
+    "apps/frame/orb_frame_live.c"
 )
 
 if(ESP_PLATFORM)
@@ -32,9 +36,11 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
+        PRIV_REQUIRES svc
     )
 else()
     add_library(orb_ui STATIC ${ORB_UI_SRCS})
     target_include_directories(orb_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_include_directories(orb_ui PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../svc")
     target_link_libraries(orb_ui PUBLIC lvgl)
 endif()

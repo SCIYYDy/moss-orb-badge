@@ -577,6 +577,7 @@ static void apply_ui_state(orb_meeting_state_t next)
     if (!s_mt.active) return;
     orb_meeting_state_t prev = s_mt.state;
     s_mt.state = next;
+    orb_app_set_back_gesture_enabled(next != ORB_MEETING_STATE_SUMMARY);
 
     lv_obj_add_flag(s_mt.page_idle, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_mt.page_live, LV_OBJ_FLAG_HIDDEN);
@@ -771,7 +772,7 @@ static void on_summary_pointer_event(lv_event_t *e)
     lv_event_code_t code = lv_event_get_code(e);
 
     if (code == LV_EVENT_PRESSED) {
-        s_mt.sum_swiping = (pt.x > ORB_GESTURE_BACK_EDGE_X);
+        s_mt.sum_swiping = true;
         s_mt.sum_swipe_x0 = pt.x;
         s_mt.sum_swipe_y0 = pt.y;
     } else if (code == LV_EVENT_RELEASED && s_mt.sum_swiping) {
@@ -1487,7 +1488,14 @@ static void meeting_on_enter(lv_obj_t *parent)
 
 static void meeting_on_exit(void)
 {
-    orb_meeting_fake_reset();
+    const orb_meeting_backend_t *be = orb_meeting_get_backend();
+    if (be == &orb_meeting_fake_backend) {
+        orb_meeting_fake_reset();
+    } else if (be && be->stop &&
+               (s_mt.state == ORB_MEETING_STATE_RECORDING ||
+                s_mt.state == ORB_MEETING_STATE_RECONNECTING)) {
+        be->stop(be->ctx);
+    }
     lv_memzero(&s_mt, sizeof(s_mt));
 }
 

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static const char *TAG = "orb_web";
 
@@ -537,6 +538,7 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
              (s_web.cfg.media_dir && s_web.cfg.media_dir[0]) ? s_web.cfg.media_dir : "/media");
     snprintf(s_web.notes_dir, sizeof(s_web.notes_dir), "%s",
              (s_web.cfg.notes_dir && s_web.cfg.notes_dir[0]) ? s_web.cfg.notes_dir : "/media/notes");
+    (void)mkdir(s_web.notes_dir, 0755);
 
     s_web.updated_cb  = s_web.cfg.on_media_updated;
     s_web.updated_ctx = s_web.cfg.user_ctx;
@@ -551,10 +553,12 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     generate_token_locked(s_web.token, sizeof(s_web.token));
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
-    hcfg.server_port      = s_web.cfg.port;
-    hcfg.uri_match_fn     = httpd_uri_match_wildcard;
-    hcfg.stack_size       = 8192;
-    hcfg.max_uri_handlers = 8;
+    hcfg.server_port       = s_web.cfg.port;
+    hcfg.uri_match_fn      = httpd_uri_match_wildcard;
+    hcfg.core_id           = 0;
+    hcfg.task_priority     = 4;
+    hcfg.stack_size        = 8192;
+    hcfg.max_uri_handlers  = 8;
     hcfg.recv_wait_timeout = 15;
     hcfg.send_wait_timeout = 15;
 

@@ -278,6 +278,7 @@ static void enter_state(frame_state_t st)
     s_f.state = st;
     s_f.drawing_stroke = false;
     s_f.cur_stroke.count = 0;
+    orb_app_set_back_gesture_enabled(st != FRAME_STATE_DRAW_RIBBON && st != FRAME_STATE_PREVIEW);
 
     set_obj_visible(s_f.info_layer,    st == FRAME_STATE_INFO);
     set_obj_visible(s_f.qr_layer,      st == FRAME_STATE_QR);

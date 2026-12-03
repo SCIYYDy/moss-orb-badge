@@ -273,7 +273,13 @@ void svc_asr_rt_destroy(svc_asr_rt_t *asr)
 {
     if (!asr) return;
     if (asr->ws) {
-        orb_ws_close(asr->ws, 1000, "done");
+        if (orb_ws_is_connected(asr->ws)) {
+            orb_ws_close(asr->ws, 1000, "done");
+            uint64_t wait_end = orb_net_now_ms() + 120;
+            while (orb_ws_is_connected(asr->ws) && orb_net_now_ms() < wait_end) {
+                orb_net_sleep_ms(10);
+            }
+        }
         orb_ws_destroy(asr->ws);
         asr->ws = NULL;
     }

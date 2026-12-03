@@ -6,6 +6,13 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#else
+#include <pthread.h>
+#endif
+
 #define LIVE_MAX_RUNS         8
 #define LIVE_MAX_HANDLED_CALL 16
 #define LIVE_MAX_PEND_CALL    8
@@ -81,7 +88,33 @@ struct svc_live {
     bool     reconnect_pending;
     uint32_t backoff_ms;
     uint64_t reconnect_at_ms;
+
+#ifdef ESP_PLATFORM
+    SemaphoreHandle_t mu;
+#else
+    pthread_mutex_t   mu;
+#endif
 };
+
+static void live_lock(svc_live_t *live)
+{
+    if (!live) return;
+#ifdef ESP_PLATFORM
+    if (live->mu) xSemaphoreTakeRecursive(live->mu, portMAX_DELAY);
+#else
+    pthread_mutex_lock(&live->mu);
+#endif
+}
+
+static void live_unlock(svc_live_t *live)
+{
+    if (!live) return;
+#ifdef ESP_PLATFORM
+    if (live->mu) xSemaphoreGiveRecursive(live->mu);
+#else
+    pthread_mutex_unlock(&live->mu);
+#endif
+}
 
 svc_live_emotion_t svc_live_parse_emotion(const char *str)
 {
@@ -112,20 +145,27 @@ const char *svc_live_emotion_name(svc_live_emotion_t emo)
 
 static void set_state(svc_live_t *live, svc_live_state_t st)
 {
-    if (live->state != st) {
-        live->state = st;
-        if (live->cbs.on_state) {
-            live->cbs.on_state(st, live->user_data);
-        }
+    live_lock(live);
+    bool changed = (live->state != st);
+    live->state = st;
+    void (*cb)(svc_live_state_t, void *) = changed ? live->cbs.on_state : NULL;
+    void *ud = live->user_data;
+    live_unlock(live);
+    if (cb) {
+        cb(st, ud);
     }
 }
 
 static int send_cjson(svc_live_t *live, cJSON *obj)
 {
-    if (!live || !live->ws || !obj) return ORB_NET_ERR_INVALID;
+    if (!live || !obj) return ORB_NET_ERR_INVALID;
+    live_lock(live);
+    orb_ws_t *ws = live->ws;
+    live_unlock(live);
+    if (!ws) return ORB_NET_ERR_CLOSED;
     char *s = cJSON_PrintUnformatted(obj);
     if (!s) return ORB_NET_ERR_NOMEM;
-    int rc = orb_ws_send_text(live->ws, s, strlen(s));
+    int rc = orb_ws_send_text(ws, s, strlen(s));
     free(s);
     return rc;
 }
@@ -540,9 +580,15 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
 static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_data)
 {
-    (void)ws;
     svc_live_t *live = (svc_live_t *)user_data;
     if (!live || !evt) return;
+
+    live_lock(live);
+    /* Ignore trailing events from a detached/closing socket */
+    if (live->ws != ws) {
+        live_unlock(live);
+        return;
+    }
 
     switch (evt->type) {
         case ORB_WS_EVT_CONNECTED:
@@ -617,12 +663,28 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
             }
             break;
     }
+
+    live_unlock(live);
 }
 
 svc_live_t *svc_live_create(const svc_live_config_t *cfg)
 {
     svc_live_t *live = (svc_live_t *)orb_net_calloc(1, sizeof(svc_live_t));
     if (!live) return NULL;
+
+#ifdef ESP_PLATFORM
+    live->mu = xSemaphoreCreateRecursiveMutex();
+    if (!live->mu) {
+        orb_net_free(live);
+        return NULL;
+    }
+#else
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&live->mu, &attr);
+    pthread_mutexattr_destroy(&attr);
+#endif
 
     snprintf(live->url, sizeof(live->url), "%s",
              (cfg && cfg->url) ? cfg->url : SVC_LIVE_DEFAULT_URL);
@@ -651,12 +713,32 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
     return live;
 }
 
+static void live_close_and_destroy_ws(orb_ws_t *ws, bool graceful)
+{
+    if (!ws) return;
+    if (graceful && orb_ws_is_connected(ws)) {
+        orb_ws_close(ws, 1000, "idle disconnect");
+        uint64_t wait_end = orb_net_now_ms() + 120;
+        while (orb_ws_is_connected(ws) && orb_net_now_ms() < wait_end) {
+            orb_net_sleep_ms(10);
+        }
+    }
+    orb_ws_destroy(ws);
+}
+
 static int live_open_ws(svc_live_t *live)
 {
-    if (live->ws) {
-        orb_ws_destroy(live->ws);
-        live->ws = NULL;
-    }
+    live_lock(live);
+    orb_ws_t *old_ws = live->ws;
+    live->ws = NULL;
+    memset(live->runs, 0, sizeof(live->runs));
+    live->active_run_id[0] = '\0';
+    live->active_turn_id[0] = '\0';
+    memset(&live->pending_ctx, 0, sizeof(live->pending_ctx));
+    live->watchdog_armed = false;
+    live_unlock(live);
+
+    live_close_and_destroy_ws(old_ws, false);
 
     char key_buf[256] = {0};
     const char *key = live->api_key_override[0] ? live->api_key_override : NULL;
@@ -684,11 +766,14 @@ static int live_open_ws(svc_live_t *live)
     wcfg.user_data = live;
 
     set_state(live, SVC_LIVE_STATE_CONNECTING);
+    live_lock(live);
     live->ws = orb_ws_connect(&wcfg);
+    bool ok = (live->ws != NULL);
+    live_unlock(live);
     memset(key_buf, 0, sizeof(key_buf));
     memset(auth_val, 0, sizeof(auth_val));
 
-    if (!live->ws) {
+    if (!ok) {
         set_state(live, SVC_LIVE_STATE_DISCONNECTED);
         return ORB_NET_ERR_IO;
     }
@@ -698,23 +783,26 @@ static int live_open_ws(svc_live_t *live)
 int svc_live_connect(svc_live_t *live)
 {
     if (!live) return ORB_NET_ERR_INVALID;
+    live_lock(live);
     live->manual_disconnect = false;
     live->reconnect_pending = false;
     live->backoff_ms = 1000;
+    live_unlock(live);
     return live_open_ws(live);
 }
 
 void svc_live_disconnect(svc_live_t *live)
 {
     if (!live) return;
+    live_lock(live);
     live->manual_disconnect = true;
     live->reconnect_pending = false;
     live->watchdog_armed = false;
-    if (live->ws) {
-        orb_ws_close(live->ws, 1000, "idle disconnect");
-        orb_ws_destroy(live->ws);
-        live->ws = NULL;
-    }
+    orb_ws_t *old_ws = live->ws;
+    live->ws = NULL;
+    live_unlock(live);
+
+    live_close_and_destroy_ws(old_ws, true);
     set_state(live, SVC_LIVE_STATE_DISCONNECTED);
 }
 
@@ -723,6 +811,14 @@ void svc_live_destroy(svc_live_t *live)
     if (!live) return;
     svc_live_disconnect(live);
     memset(live->api_key_override, 0, sizeof(live->api_key_override));
+#ifdef ESP_PLATFORM
+    if (live->mu) {
+        vSemaphoreDelete(live->mu);
+        live->mu = NULL;
+    }
+#else
+    pthread_mutex_destroy(&live->mu);
+#endif
     orb_net_free(live);
 }
 
@@ -732,50 +828,92 @@ void svc_live_poll(svc_live_t *live)
     uint64_t now = orb_net_now_ms();
 
     /* 1. 10-second reply watchdog (guards post-barge-in silent server) */
+    bool fire_wd = false;
+    bool state_to_ready = false;
+    void (*wd_cb)(void *) = NULL;
+    void *ud = NULL;
+
+    live_lock(live);
     if (live->watchdog_armed && now >= live->watchdog_deadline_ms) {
         live->watchdog_armed = false;
+        fire_wd = true;
         if (live->state == SVC_LIVE_STATE_SPEAKING) {
-            set_state(live, SVC_LIVE_STATE_READY);
+            state_to_ready = true;
         }
-        if (live->cbs.on_watchdog_timeout) {
-            live->cbs.on_watchdog_timeout(live->user_data);
-        }
+        wd_cb = live->cbs.on_watchdog_timeout;
+        ud = live->user_data;
     }
 
     /* 2. Keepalive ping */
+    bool send_ping = false;
     if ((live->state == SVC_LIVE_STATE_READY || live->state == SVC_LIVE_STATE_SPEAKING) &&
         live->ws && orb_ws_is_connected(live->ws) &&
         live->ping_interval_ms > 0 &&
         (now - live->last_ping_ms) >= live->ping_interval_ms) {
         live->last_ping_ms = now;
+        send_ping = true;
+    }
+
+    /* 3. Exponential backoff reconnect */
+    bool do_reconnect = false;
+    if (live->reconnect_pending && !live->manual_disconnect && now >= live->reconnect_at_ms) {
+        live->reconnect_pending = false;
+        do_reconnect = true;
+    }
+    live_unlock(live);
+
+    if (state_to_ready) {
+        set_state(live, SVC_LIVE_STATE_READY);
+    }
+    if (fire_wd && wd_cb) {
+        wd_cb(ud);
+    }
+    if (send_ping) {
         cJSON *ping = cJSON_CreateObject();
         cJSON_AddStringToObject(ping, "action", "ping");
         cJSON_AddNumberToObject(ping, "timestamp", (double)now);
         send_cjson(live, ping);
         cJSON_Delete(ping);
     }
-
-    /* 3. Exponential backoff reconnect */
-    if (live->reconnect_pending && !live->manual_disconnect && now >= live->reconnect_at_ms) {
-        live->reconnect_pending = false;
-        live_open_ws(live);
+    if (do_reconnect) {
+        if (live_open_ws(live) != ORB_NET_OK) {
+            live_lock(live);
+            if (live->auto_reconnect && !live->manual_disconnect) {
+                uint32_t delay = live->backoff_ms ? live->backoff_ms : 1000;
+                live->reconnect_pending = true;
+                live->reconnect_at_ms = orb_net_now_ms() + delay;
+                live->backoff_ms = (delay < 30000) ? (delay * 2) : 30000;
+                if (live->backoff_ms > 30000) live->backoff_ms = 30000;
+                live_unlock(live);
+                set_state(live, SVC_LIVE_STATE_RECONNECT_WAIT);
+            } else {
+                live_unlock(live);
+            }
+        }
     }
 }
 
 int svc_live_send_pcm(svc_live_t *live, const uint8_t *pcm, size_t len)
 {
     if (!live || !pcm || len == 0) return ORB_NET_ERR_INVALID;
-    if (!live->ws || (live->state != SVC_LIVE_STATE_READY && live->state != SVC_LIVE_STATE_SPEAKING)) {
+    live_lock(live);
+    orb_ws_t *ws = live->ws;
+    svc_live_state_t st = live->state;
+    live_unlock(live);
+    if (!ws || (st != SVC_LIVE_STATE_READY && st != SVC_LIVE_STATE_SPEAKING)) {
         return ORB_NET_ERR_CLOSED;
     }
-    return orb_ws_send_binary(live->ws, pcm, len);
+    return orb_ws_send_binary(ws, pcm, len);
 }
 
 int svc_live_set_mic(svc_live_t *live, bool enabled)
 {
     if (!live) return ORB_NET_ERR_INVALID;
+    live_lock(live);
     live->mic_enabled = enabled;
-    if (!live->ws || !orb_ws_is_connected(live->ws)) {
+    orb_ws_t *ws = live->ws;
+    live_unlock(live);
+    if (!ws || !orb_ws_is_connected(ws)) {
         return ORB_NET_OK;
     }
     cJSON *msg = cJSON_CreateObject();
@@ -789,28 +927,53 @@ int svc_live_set_mic(svc_live_t *live, bool enabled)
 int svc_live_chunk_played(svc_live_t *live, const char *run_id,
                           const char *turn_id, const char *chunk_id)
 {
-    if (!live || !live->ws || !chunk_id || !chunk_id[0]) return ORB_NET_ERR_INVALID;
+    if (!live || !chunk_id || !chunk_id[0]) return ORB_NET_ERR_INVALID;
+
+    char rid_buf[80];
+    char tid_buf[32];
+    live_lock(live);
+    if (!live->ws) {
+        live_unlock(live);
+        return ORB_NET_ERR_CLOSED;
+    }
     const char *rid = (run_id && run_id[0]) ? run_id : live->active_run_id;
     const char *tid = (turn_id && turn_id[0]) ? turn_id : live->active_turn_id;
-    if (!rid || !rid[0]) return ORB_NET_ERR_INVALID;
+    if (!rid || !rid[0]) {
+        live_unlock(live);
+        return ORB_NET_ERR_INVALID;
+    }
+    snprintf(rid_buf, sizeof(rid_buf), "%s", rid);
+    snprintf(tid_buf, sizeof(tid_buf), "%s", tid ? tid : "");
+    live_unlock(live);
 
     cJSON *msg = cJSON_CreateObject();
     cJSON_AddStringToObject(msg, "action", "playback.chunk.completed");
-    cJSON_AddStringToObject(msg, "run_id", rid);
-    cJSON_AddStringToObject(msg, "turn_id", tid ? tid : "");
+    cJSON_AddStringToObject(msg, "run_id", rid_buf);
+    cJSON_AddStringToObject(msg, "turn_id", tid_buf);
     cJSON_AddStringToObject(msg, "chunk_id", chunk_id);
     int rc = send_cjson(live, msg);
     cJSON_Delete(msg);
 
-    live_run_t *r = find_or_create_run(live, rid, tid);
+    bool emit_done = false;
+    bool to_ready = false;
+    live_lock(live);
+    live_run_t *r = find_or_create_run(live, rid_buf, tid_buf);
     if (r && !r->stopped) {
         r->chunks_played++;
         if (r->audio_done && !r->completed_sent && r->chunks_played >= r->chunks_received) {
             r->completed_sent = true;
-            send_playback_completed(live, r->run_id, r->turn_id);
+            emit_done = true;
             if (live->state == SVC_LIVE_STATE_SPEAKING) {
-                set_state(live, SVC_LIVE_STATE_READY);
+                to_ready = true;
             }
+        }
+    }
+    live_unlock(live);
+
+    if (emit_done) {
+        send_playback_completed(live, rid_buf, tid_buf);
+        if (to_ready) {
+            set_state(live, SVC_LIVE_STATE_READY);
         }
     }
     return rc;
@@ -819,18 +982,31 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
 int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
                               const char *turn_id, uint32_t played_audio_ms)
 {
-    if (!live || !live->ws) return ORB_NET_ERR_INVALID;
+    if (!live) return ORB_NET_ERR_INVALID;
+
+    char rid_buf[80];
+    char tid_buf[32];
+    live_lock(live);
+    if (!live->ws) {
+        live_unlock(live);
+        return ORB_NET_ERR_CLOSED;
+    }
     const char *rid = (run_id && run_id[0]) ? run_id : live->active_run_id;
     const char *tid = (turn_id && turn_id[0]) ? turn_id : live->active_turn_id;
-    if (!rid || !rid[0]) return ORB_NET_ERR_INVALID;
-
-    live_run_t *r = find_or_create_run(live, rid, tid);
+    if (!rid || !rid[0]) {
+        live_unlock(live);
+        return ORB_NET_ERR_INVALID;
+    }
+    snprintf(rid_buf, sizeof(rid_buf), "%s", rid);
+    snprintf(tid_buf, sizeof(tid_buf), "%s", tid ? tid : "");
+    live_run_t *r = find_or_create_run(live, rid_buf, tid_buf);
     if (r) r->stopped = true;
+    live_unlock(live);
 
     cJSON *msg = cJSON_CreateObject();
     cJSON_AddStringToObject(msg, "action", "playback.stopped");
-    cJSON_AddStringToObject(msg, "run_id", rid);
-    cJSON_AddStringToObject(msg, "turn_id", tid ? tid : "");
+    cJSON_AddStringToObject(msg, "run_id", rid_buf);
+    cJSON_AddStringToObject(msg, "turn_id", tid_buf);
     cJSON_AddNumberToObject(msg, "played_audio_ms", (double)played_audio_ms);
     int rc = send_cjson(live, msg);
     cJSON_Delete(msg);
@@ -839,7 +1015,12 @@ int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
 
 svc_live_state_t svc_live_get_state(const svc_live_t *live)
 {
-    return live ? live->state : SVC_LIVE_STATE_DISCONNECTED;
+    if (!live) return SVC_LIVE_STATE_DISCONNECTED;
+    svc_live_t *m = (svc_live_t *)live;
+    live_lock(m);
+    svc_live_state_t st = m->state;
+    live_unlock(m);
+    return st;
 }
 
 const char *svc_live_get_session_id(const svc_live_t *live)

@@ -6,6 +6,7 @@
 #include "sim_audio.h"
 #include "sim_png.h"
 #include "sim_net_cli.h"
+#include "sim_live_cli.h"
 
 #include <SDL.h>
 #include <ctype.h>
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 
 #define SIM_W ORB_SCREEN_W
 #define SIM_H ORB_SCREEN_H
@@ -33,6 +35,7 @@ static bool     s_fb_dirty = true;
 static int32_t s_ptr_x = SIM_W / 2;
 static int32_t s_ptr_y = SIM_H / 2;
 static bool    s_ptr_pressed = false;
+static bool    s_headless_realtime = false;
 
 static void disp_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
@@ -64,9 +67,11 @@ static void pointer_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
     data->state = s_ptr_pressed ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
-static void init_lvgl_common(void)
+static void init_lvgl_common(bool live_mode, uint16_t web_port)
 {
     memset(s_panel_fb, 0, sizeof(s_panel_fb));
+
+    sim_live_lvgl_lock(UINT32_MAX);
 
     lv_init();
     lv_tick_set_cb(orb_platform_uptime_ms);
@@ -82,9 +87,13 @@ static void init_lvgl_common(void)
     lv_indev_set_read_cb(indev, pointer_read_cb);
 
     if (!orb_ui_init()) {
+        sim_live_lvgl_unlock();
         fprintf(stderr, "orb_sim: orb_ui_init() failed\n");
         exit(1);
     }
+
+    sim_live_init(live_mode, web_port);
+    sim_live_lvgl_unlock();
 }
 
 /* ---- Headless Script Runner ---- */
@@ -107,22 +116,39 @@ static void mkdir_p(const char *path)
     mkdir(tmp, 0755);
 }
 
+static void sleep_ms_monotonic(uint32_t ms)
+{
+    struct timespec req = {
+        .tv_sec  = (time_t)(ms / 1000U),
+        .tv_nsec = (long)((ms % 1000U) * 1000000UL),
+    };
+    nanosleep(&req, NULL);
+}
+
 static void headless_step_ms(uint32_t total_ms)
 {
     uint32_t remain = total_ms;
     if (remain == 0) {
+        sim_live_lvgl_lock(UINT32_MAX);
         lv_timer_handler();
+        sim_live_lvgl_unlock();
         return;
     }
     while (remain > 0) {
         uint32_t step = remain > SIM_STEP_MS ? SIM_STEP_MS : remain;
+        if (s_headless_realtime) {
+            sleep_ms_monotonic(step);
+        }
         sim_platform_advance_ms(step);
+        sim_live_lvgl_lock(UINT32_MAX);
         lv_timer_handler();
+        sim_live_lvgl_unlock();
         remain -= step;
     }
 }
 
-static int run_headless_script(const char *script_path, const char *out_dir)
+static int run_headless_script(const char *script_path, const char *out_dir,
+                               bool live_mode, uint16_t web_port)
 {
     FILE *fp = fopen(script_path, "r");
     if (!fp) {
@@ -131,8 +157,9 @@ static int run_headless_script(const char *script_path, const char *out_dir)
     }
 
     mkdir_p(out_dir);
+    s_headless_realtime = live_mode;
     sim_platform_init(true);
-    init_lvgl_common();
+    init_lvgl_common(live_mode, web_port);
 
     /* Initial frame render */
     headless_step_ms(32);
@@ -223,7 +250,9 @@ static int run_headless_script(const char *script_path, const char *out_dir)
             char fname[256] = {0};
             if (sscanf(p, "%*s %255s", fname) == 1) {
                 /* Ensure pending LVGL refr completes before snapshot */
+                sim_live_lvgl_lock(UINT32_MAX);
                 lv_refr_now(NULL);
+                sim_live_lvgl_unlock();
                 char full_path[768];
                 snprintf(full_path, sizeof(full_path), "%s/%s", out_dir, fname);
                 if (!sim_save_png_masked(full_path, s_panel_fb, SIM_W, SIM_H)) {
@@ -233,7 +262,12 @@ static int run_headless_script(const char *script_path, const char *out_dir)
                 shots_saved++;
                 printf("[orb_sim] saved %s (t=%ums)\n", full_path, orb_platform_uptime_ms());
             }
+        } else if (sim_live_cli_handle_script(cmd, p, headless_step_ms)) {
+            /* handled */
         } else if (sim_net_cli_handle_script(cmd, p)) {
+            sim_live_lvgl_lock(UINT32_MAX);
+            lv_timer_handler();
+            sim_live_lvgl_unlock();
             headless_step_ms(SIM_STEP_MS);
         } else {
             fprintf(stderr, "orb_sim: line %d unknown command '%s'\n", line_no, cmd);
@@ -247,7 +281,7 @@ static int run_headless_script(const char *script_path, const char *out_dir)
 
 /* ---- Interactive SDL2 Mode ---- */
 
-static int run_interactive_sdl(void)
+static int run_interactive_sdl(bool live_mode, uint16_t web_port)
 {
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_AUDIO) != 0) {
         fprintf(stderr, "orb_sim: SDL_Init failed: %s\n", SDL_GetError());
@@ -255,7 +289,8 @@ static int run_interactive_sdl(void)
     }
 
     SDL_Window *win = SDL_CreateWindow(
-        "moss-orb-badge Simulator (466x466)",
+        live_mode ? "moss-orb-badge Simulator [LIVE] (466x466)"
+                  : "moss-orb-badge Simulator [FAKE] (466x466)",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         SIM_W, SIM_H,
         SDL_WINDOW_SHOWN
@@ -274,7 +309,7 @@ static int run_interactive_sdl(void)
                                          SDL_TEXTUREACCESS_STREAMING, SIM_W, SIM_H);
 
     sim_platform_init(false);
-    init_lvgl_common();
+    init_lvgl_common(live_mode, web_port);
 
     printf("moss-orb-badge macOS simulator ready (466x466).\n"
            "Controls:\n"
@@ -333,7 +368,9 @@ static int run_interactive_sdl(void)
                         printf("Saved sim_shot.png\n");
                         break;
                     default:
+                        sim_live_lvgl_lock(UINT32_MAX);
                         (void)sim_net_cli_handle_key((int)ev.key.keysym.sym);
+                        sim_live_lvgl_unlock();
                         break;
                 }
             }
@@ -353,7 +390,9 @@ static int run_interactive_sdl(void)
         last_ms = now;
         sim_platform_tick(dt);
 
+        sim_live_lvgl_lock(UINT32_MAX);
         lv_timer_handler();
+        sim_live_lvgl_unlock();
 
         if (s_fb_dirty) {
             s_fb_dirty = false;
@@ -367,6 +406,7 @@ static int run_interactive_sdl(void)
         SDL_Delay(5);
     }
 
+    sim_live_shutdown();
     sim_platform_shutdown();
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);
@@ -378,8 +418,9 @@ static int run_interactive_sdl(void)
 static void print_usage(const char *argv0)
 {
     printf("Usage:\n"
-           "  %s [--mic-file <wav>]                        # Interactive 466x466 SDL2 window\n"
-           "  %s --script <file> --out <dir> [--mic-file <wav>] # Headless deterministic PNG capture\n"
+           "  %s [--fake|--live] [--web-port <port>] [--mic-file <wav>] # Interactive 466x466 SDL2 window (default: live)\n"
+           "  %s --script <file> --out <dir> [--fake|--live] [--web-port <port>] [--mic-file <wav>]\n"
+           "                                                            # Headless capture (default: fake; --live for real cloud)\n"
            "  %s --audio-selftest [--audio-out <wav>] [--mic-file <wav>] # 3s record + WAV + playback test\n",
            argv0, argv0, argv0);
 }
@@ -391,6 +432,8 @@ int main(int argc, char **argv)
     const char *mic_file = NULL;
     const char *audio_out_wav = NULL;
     bool run_audio_selftest = false;
+    int  mode_override = 0; /* 0=auto, 1=live, -1=fake */
+    uint16_t web_port = 8787;
 
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
@@ -399,6 +442,13 @@ int main(int argc, char **argv)
             out_dir = argv[++i];
         } else if (strcmp(argv[i], "--mic-file") == 0 && i + 1 < argc) {
             mic_file = argv[++i];
+        } else if (strcmp(argv[i], "--fake") == 0) {
+            mode_override = -1;
+        } else if (strcmp(argv[i], "--live") == 0) {
+            mode_override = 1;
+        } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
+            int p = atoi(argv[++i]);
+            if (p >= 0 && p <= 65535) web_port = (uint16_t)p;
         } else if (strcmp(argv[i], "--audio-selftest") == 0) {
             run_audio_selftest = true;
         } else if (strcmp(argv[i], "--audio-out") == 0 && i + 1 < argc) {
@@ -430,9 +480,13 @@ int main(int argc, char **argv)
     }
 
     if (script_path) {
-        int rc = run_headless_script(script_path, out_dir);
+        bool live_mode = (mode_override == 1);
+        int rc = run_headless_script(script_path, out_dir, live_mode, web_port);
+        sim_live_shutdown();
         sim_platform_shutdown();
         return rc;
     }
-    return run_interactive_sdl();
+
+    bool live_mode = (mode_override != -1);
+    return run_interactive_sdl(live_mode, web_port);
 }

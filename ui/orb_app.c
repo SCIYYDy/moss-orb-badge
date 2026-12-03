@@ -31,6 +31,7 @@ typedef struct {
     uint32_t   last_tick_ms;
 
     /* Global right-swipe back state */
+    bool     back_gesture_disabled;
     bool     ptr_was_pressed;
     bool     back_dragging;
     bool     back_from_edge;
@@ -76,6 +77,29 @@ const orb_app_desc_t *orb_app_get(uint32_t index)
 const orb_imu_state_t *orb_app_get_imu_state(void)
 {
     return &s_ui.imu;
+}
+
+void orb_app_set_back_gesture_enabled(bool enabled)
+{
+    s_ui.back_gesture_disabled = !enabled;
+    if (!enabled && s_ui.back_dragging) {
+        s_ui.back_dragging = false;
+        s_ui.back_offset_x = 0;
+        if (s_ui.app_host) {
+            lv_obj_set_x(s_ui.app_host, 0);
+        }
+        if (s_ui.home_layer && s_ui.state == UI_STATE_APP) {
+            lv_obj_add_flag(s_ui.home_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_ui.back_edge_pill) {
+            lv_obj_add_flag(s_ui.back_edge_pill, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+bool orb_app_is_back_gesture_enabled(void)
+{
+    return !s_ui.back_gesture_disabled;
 }
 
 /* ---- IMU Gesture Filtering ---- */
@@ -182,6 +206,7 @@ static void finish_exit_to_home(void)
 
     s_ui.active_idx = -1;
     s_ui.state = UI_STATE_HOME;
+    s_ui.back_gesture_disabled = false;
     s_ui.back_dragging = false;
     s_ui.back_offset_x = 0;
 }
@@ -251,6 +276,7 @@ bool orb_ui_enter_app(uint32_t index, bool animated)
 
     const orb_app_desc_t *app = s_ui.apps[index];
     s_ui.active_idx = (int32_t)index;
+    s_ui.back_gesture_disabled = false;
     orb_launcher_set_index(index, false);
 
     lv_obj_clean(s_ui.app_host);
@@ -362,6 +388,12 @@ static void process_pointer(uint32_t now_ms)
 
     if (s_ui.state != UI_STATE_APP) {
         s_ui.ptr_was_pressed = pressed;
+        return;
+    }
+
+    if (s_ui.back_gesture_disabled) {
+        s_ui.ptr_was_pressed = pressed;
+        s_ui.back_dragging = false;
         return;
     }
 
