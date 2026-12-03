@@ -19,6 +19,11 @@ set(ORB_UI_SRCS
     "fonts/orb_font_ui_26.c"
     "fonts/orb_font_ui_36.c"
     "fonts/orb_font_display_76.c"
+    "media/orb_media.c"
+    "apps/frame/orb_frame_jpeg.c"
+    "apps/frame/orb_frame_player.c"
+    "apps/frame/orb_frame_fx.c"
+    "apps/frame/orb_frame_fake.c"
 )
 
 if(ESP_PLATFORM)

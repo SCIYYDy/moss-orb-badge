@@ -1,0 +1,113 @@
+# moss-orb-badge Task C (Electronic Frame) Deterministic Screenshot Script
+# Run from repo root:
+#   ./sim/build/orb_sim --script sim/scripts/frame_capture.txt --out docs/screenshots/p1/frame
+
+# 1. Boot on Home (pos 0: MOSS), swipe left to pos 1 (电子挂画), tap to enter
+wait 64
+down 360 233
+drag_to 110 233 140
+up
+wait 420
+tap 233 233 64
+wait 420
+
+# 2. 10-frame motion sequence (every 100ms, 10 frames) with auto-sheen sweep + wind + ribbons + fog + particles
+# Note: auto-sheen sweeps during t in [0.0s .. 1.6s] of every 6s cycle!
+shot seq_00.png
+wait 100
+shot seq_01.png
+wait 100
+shot seq_02.png
+wait 100
+shot seq_03.png
+wait 100
+shot seq_04.png
+wait 100
+shot seq_05.png
+wait 100
+shot seq_06.png
+wait 100
+shot seq_07.png
+wait 100
+shot seq_08.png
+wait 100
+shot seq_09.png
+
+# 3. Static art with all FX: default view + tilted gyro parallax & holo sheen
+shot 01_view_fx_default.png
+tilt 0.70 -0.35
+wait 480
+shot 02_view_fx_tilted_sheen.png
+tilt 0.0 0.0
+wait 200
+
+# 4. Tap -> 3-second Info Overlay (3 circular buttons only)
+tap 233 233 64
+wait 96
+shot 03_info_overlay.png
+
+# 5. Tap Upload QR button (right button at 342, 324) -> placeholder QR sheet
+tap 342 324 64
+wait 96
+shot 04_qr_placeholder.png
+# Tap to dismiss QR back to View
+tap 233 233 64
+wait 96
+
+# 6. Open Info Overlay again -> tap Draw Ribbon (center button at 233, 316)
+tap 233 233 64
+wait 64
+tap 233 316 64
+wait 96
+shot 05_ribbon_draw_existing.png
+
+# Draw a new ribbon stroke live (curve diagonally downward-left to avoid global right-swipe back)
+down 310 250
+wait 32
+drag_to 265 275 80
+drag_to 215 292 80
+drag_to 160 280 80
+wait 32
+shot 06_ribbon_draw_live.png
+up
+wait 96
+# Tap Done (298, 395) to commit strokes to current.orbm metadata & return to pure View
+tap 298 395 64
+wait 128
+
+# 7. Long-press screen -> Voice Recording (mic halo + volume)
+down 233 233
+wait 960
+shot 07_voice_recording.png
+# Release -> short ASR delay (~350ms) -> Preset Picker (国风仙侠)
+up
+wait 520
+shot 08_preset_xianxia.png
+
+# 8. Swipe left to select Preset 2 (赛博霓虹)
+down 350 233
+drag_to 120 233 140
+up
+wait 200
+shot 09_preset_cyber.png
+
+# 9. Tap Generate button (233, 398) -> ~10s Waiting Animation
+tap 233 398 64
+wait 2400
+shot 10_generating_early.png
+wait 4800
+shot 11_generating_late.png
+
+# 10. Wait for fake backend to complete (~9.6s total) -> Live-FX Preview
+wait 3200
+tilt 0.45 -0.20
+wait 320
+shot 12_preview_generated.png
+
+# 11. Tap Keep button (233, 374) -> atomic write to current.orbm & return to pure View
+tap 233 374 64
+wait 320
+shot 13_saved_new_art.png
+# Press PWR (H) to cleanly exit Frame and print FX CPU stats
+key H
+wait 320

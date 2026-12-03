@@ -44,6 +44,7 @@ add_executable(orb_sim
     src/main.c
     src/sim_platform.c
     src/sim_png.c
+    src/sim_fs.c
 )
 
 target_include_directories(orb_sim PRIVATE
@@ -62,4 +63,18 @@ target_link_libraries(orb_sim PRIVATE
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(orb_sim PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_compile_options(orb_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# Unit tests for ORBM media format & platform FS (Task C)
+add_executable(test_orb_media
+    tests/test_orb_media.c
+    src/sim_fs.c
+    ../ui/media/orb_media.c
+)
+target_include_directories(test_orb_media PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_orb_media PRIVATE m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_orb_media PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()

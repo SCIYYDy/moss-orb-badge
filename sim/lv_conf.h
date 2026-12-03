@@ -32,6 +32,8 @@
 #define LV_USE_LABEL              1
 #define LV_USE_LINE               1
 #define LV_USE_FLEX               1
+#define LV_USE_CANVAS             1
+#define LV_USE_TJPGD              1
 #define LV_USE_QRCODE             1
 
 /* Logging */

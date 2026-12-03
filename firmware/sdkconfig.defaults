@@ -48,3 +48,7 @@ CONFIG_BSP_SPIFFS_MOUNT_POINT="/assets"
 
 # Default build target; avoids falling back to esp32 on a fresh clone
 CONFIG_IDF_TARGET="esp32s3"
+# Frame Media & Decoders (Task C)
+CONFIG_LV_USE_CANVAS=y
+CONFIG_LV_USE_TJPGD=y
+CONFIG_FATFS_LFN_HEAP=y
