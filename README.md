@@ -30,7 +30,7 @@
 
 ## 硬件规格
 
-基于官方开源硬件 [waveshareteam/ESP32-S3-Touch-AMOLED-1.75C](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C)（圆形吧唧造型，带 CNC 铝壳，可装锂电池）。
+官方资料见 [waveshareteam/ESP32-S3-Touch-AMOLED-1.75C](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C)（圆形吧唧造型，带 CNC 铝壳，可装锂电池）。
 
 | 模块 | 规格说明 |
 | :--- | :--- |
@@ -45,14 +45,14 @@
 
 ## 系统架构
 
-板子直连云端接口，**无需自建后端**；API Key 在蓝牙配网时写入板端 NVS，不写进固件。界面层 `ui/` 由 ESP32-S3 固件与 macOS SDL 模拟器共用。
+板子直连云端接口，**无需自建后端**；API Key 在配网时写入板端 NVS，不写进固件。界面层 `ui/` 由 ESP32-S3 固件与 macOS SDL 模拟器共用。
 
 ```mermaid
 flowchart LR
     subgraph Device["ESP32-S3 固件 / macOS SDL 模拟器"]
         UI["ui/ (LVGL 9 共享界面)"]
         BSP["BSP (waveshare/esp32_s3_touch_amoled_1_75c) & ESP-IDF v5.5.5"]
-        NVS["NVS (蓝牙配网写入 API Key)"]
+        NVS["NVS (配网时写入 API Key)"]
         UI <--> BSP
         BSP <--> NVS
     end
