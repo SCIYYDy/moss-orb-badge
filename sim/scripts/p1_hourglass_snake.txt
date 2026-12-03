@@ -1,0 +1,81 @@
+# Wave-2 Task B (Hourglass + Motion Snake) Automated Screenshot Script
+# Run with: ./sim/build/orb_sim --script sim/scripts/p1_hourglass_snake.txt --out docs/screenshots/p1/hourglass-snake
+
+wait 64
+
+# Navigate Home carousel: 0:MOSS -> 1:Frame -> 2:Hourglass
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+# Enter Hourglass
+tap 233 233 64
+wait 460
+
+# 1. Hourglass: Setting duration via rim crown dial (25 min -> 1 min counter-clockwise, 15 deg/min)
+down 415 233
+drag_to 364 102 120
+drag_to 233 48 120
+drag_to 102 102 120
+drag_to 48 233 120
+drag_to 102 364 120
+drag_to 233 418 120
+drag_to 364 364 120
+drag_to 415 233 120
+drag_to 392 142 120
+shot hg_01_setting.png
+up
+wait 160
+
+# 2. Hourglass: Flip (F) to start countdown, run 12s -> flowing state
+key F
+wait 12000
+shot hg_02_flowing.png
+
+# 3. Hourglass: Tilt strongly right -> sand sloshes & stream deflects
+tilt 0.88 0.12
+wait 4500
+shot hg_03_tilted.png
+tilt 0.0 0.0
+
+# 4. Hourglass: Wait for 1-minute countdown to complete -> time-up glow pulse
+wait 44000
+shot hg_04_done.png
+
+# Return simulator IMU face-up and return Home via PWR (H), swipe to 3:Snake, and enter
+key F
+wait 100
+key H
+wait 460
+
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+tap 233 233 64
+wait 460
+
+# 5. Snake: Opening / Ready state
+shot snake_01_start.png
+
+# 6. Snake: Tap to start, steer via continuous tilt, eat food & slither
+tap 233 233 64
+tilt -0.85 -0.45
+wait 1550
+tilt 0.70 -0.55
+wait 750
+shot snake_02_playing.png
+
+# 7. Snake: Steer into circular boundary -> Game Over screen
+tilt 0.95 0.15
+wait 2800
+tilt 0.0 0.0
+wait 260
+shot snake_03_gameover.png
