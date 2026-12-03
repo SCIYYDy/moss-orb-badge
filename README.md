@@ -1,9 +1,120 @@
 # orb-badge
 
-Waveshare ESP32-S3-Touch-AMOLED-1.75C 圆屏小玩意固件：MOSS Live 情绪 agent、电子挂画、电子沙漏、体感小游戏、会议纪要。
+![ESP-IDF v5.5.5](https://img.shields.io/badge/ESP--IDF-v5.5.5-blue)
+![LVGL 9](https://img.shields.io/badge/LVGL-9-brightgreen)
+![Status WIP](https://img.shields.io/badge/Status-WIP-orange)
 
-- `firmware/`：ESP-IDF 工程（esp32s3）
-- `ui/`：与平台无关的 LVGL 9 界面代码，固件与模拟器共用
+基于 Waveshare ESP32-S3-Touch-AMOLED-1.75C 的圆形吧唧造型交互终端固件，集全双工语音伙伴、电子吧唧、物理沙漏、体感小游戏与会议纪要于一体。
+
+> **orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription. The project is currently in Phase 1 (pre-hardware bring-up on simulator and cloud API verification).
+
+---
+
+## 功能与交互
+
+| 应用 | 核心功能 | 交互方式 |
+| :--- | :--- | :--- |
+| **MOSS Live 情绪伙伴** | 接入 MOSS Live 全双工语音模型，实时对话、问答与随时打断；屏幕显示简笔画脸，支持约 8 种由模型函数工具实时驱动的情绪（独立配色与动画） | 轻点脸部开始说话或打断；摇一摇会晕，倾斜时眼睛随动，扣过来静音睡觉 |
+| **电子挂画 / 电子吧唧** | 手机与板子同一 Wi-Fi（或连手机热点）下扫码打开网页，从相册选图片、GIF 或视频上传；手机浏览器负责裁剪与转码，支持「自适应 / 最高画质」两档及可选圆形取景框与花纹边框；板端仅保存 1 个文件，蓝牙仅用于配网 | 扫码上传替换展示内容 |
+| **电子沙漏** | 沙粒实时物理模拟，随机身倾斜按重力流动 | 翻转开始计时；手指沿屏幕边缘画圈设定时长（类表冠交互） |
+| **体感小游戏** | 首发体感贪吃蛇，在圆形场地中运行 | 倾斜机身控制转向 |
+| **会议纪要** | 基于 `moss-transcribe-diarize-flash` 实时转写并区分说话人，屏幕滚动显示字幕；结束后由 `Nex-N2.6` 生成纪要 | 同 Wi-Fi 下扫码在线查看或下载 Markdown |
+
+### 设计语言与全局规则
+
+- **视觉风格**：纯黑底色，每个应用拥有一个主光色，大号细字，界面布局顺应圆形屏幕。
+- **全局交互**：右滑返回，电源键回主页。
+- **反馈机制**：机身无振动马达，需要触感反馈时以很短的“哒”声配合屏幕微动效代替。
+
+---
+
+## 硬件规格
+
+基于官方开源硬件 [waveshareteam/ESP32-S3-Touch-AMOLED-1.75C](https://github.com/waveshareteam/ESP32-S3-Touch-AMOLED-1.75C)（圆形吧唧造型，带 CNC 铝壳，可装锂电池）。
+
+| 模块 | 规格说明 |
+| :--- | :--- |
+| **主控与存储** | ESP32-S3R8，8MB PSRAM；Flash 官方资料写有 16MB 与 32MB 两种，待实板确认 |
+| **屏幕** | 1.75 英寸圆形 AMOLED，466×466 分辨率，CO5300 驱动（QSPI） |
+| **触控** | CST9217 电容触控 |
+| **音频** | ES8311 + 板载喇叭；ES7210 双麦克风，另有一路回采用于回声消除 |
+| **传感器与电源** | QMI8658 六轴 IMU、AXP2101 电源管理 |
+| **未配备外设** | 无 microSD 卡槽、无独立 RTC、无振动马达 |
+
+---
+
+## 系统架构
+
+板子直连云端接口，**无需自建后端**；API Key 在蓝牙配网时写入板端 NVS，不写进固件。界面层 `ui/` 由 ESP32-S3 固件与 macOS SDL 模拟器共用。
+
+```mermaid
+flowchart LR
+    subgraph Device["ESP32-S3 固件 / macOS SDL 模拟器"]
+        UI["ui/ (LVGL 9 共享界面)"]
+        BSP["BSP (waveshare/esp32_s3_touch_amoled_1_75c) & ESP-IDF v5.5.5"]
+        NVS["NVS (蓝牙配网写入 API Key)"]
+        UI <--> BSP
+        BSP <--> NVS
+    end
+
+    subgraph Cloud["云端直连服务 (无自建后端)"]
+        MOSS["MOSS Live (全双工语音 + 情绪工具)"]
+        ASR["moss-transcribe-diarize-flash (实时转写)"]
+        SUM["Nex-N2.6 (会议纪要生成)"]
+    end
+
+    Phone["手机浏览器 (BLE 配网 / 同 Wi-Fi 扫码传图与看纪要)"]
+
+    Phone -.->|"BLE 配网"| NVS
+    Phone <-->|"同 Wi-Fi / 热点 HTTP"| BSP
+    BSP <-->|"直连"| MOSS
+    BSP <-->|"直连"| ASR
+    BSP <-->|"直连"| SUM
+```
+
+---
+
+## 目录说明
+
+> [!NOTE]
+> 目前项目处于早期开发阶段，以下部分目录尚未合入主干。
+
+- `firmware/`：ESP-IDF v5.5.5 固件工程（目标芯片 `esp32s3`，基于官方 BSP `waveshare/esp32_s3_touch_amoled_1_75c`）
+- `ui/`：与平台无关的 LVGL 9 界面代码，固件与 macOS 模拟器共用
 - `sim/`：macOS SDL 模拟器
-- `tools/`：接口验证脚本
+- `tools/`：接口验证与辅助脚本
 - `docs/`：设计与联调记录
+
+---
+
+## 快速开始
+
+> [!NOTE]
+> 具体构建参数与运行命令以 `docs/architecture.md` 为准（当前分支尚未包含该文件，以下为概要步骤，随骨架合入后更新）。
+
+1. **克隆仓库**
+
+   ```sh
+   git clone https://github.com/SCIYYDy/orb-badge.git
+   cd orb-badge
+   ```
+
+2. **构建固件（ESP-IDF v5.5.5）**
+
+   安装并激活 ESP-IDF v5.5.5 环境后，在固件工程目录执行：
+
+   ```sh
+   idf.py set-target esp32s3 build
+   ```
+
+3. **构建 macOS 模拟器**
+
+   使用 CMake 构建 `sim/` 目录（macOS SDL 环境）。
+
+---
+
+## 路线图
+
+- **第一阶段（无实板，当前阶段）**：固件骨架搭建、Mac 模拟器、5 个应用 UI、云接口验证（硬件尚未到货）
+- **第二阶段（到货后）**：外设逐项验证、应用逐个上板
+- **第三阶段**：功耗优化、OTA 与整体打磨
