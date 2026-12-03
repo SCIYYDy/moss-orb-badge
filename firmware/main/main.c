@@ -3,6 +3,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "orb_hal.h"
+#include "orb_platform_net.h"
 #include "orb_ui.h"
 
 static const char *TAG = "orb_main";
@@ -15,6 +16,10 @@ void app_main(void)
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "orb_hal_init failed: %s", esp_err_to_name(err));
         return;
+    }
+
+    if (orb_net_init() != ORB_NET_OK) {
+        ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
 
     if (orb_hal_display_lock(UINT32_MAX)) {

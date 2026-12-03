@@ -1,0 +1,120 @@
+# 任务 F：网络平台层、BLE 配网与云端 C 客户端说明
+
+本文档记录任务 F（`ui/orb_platform_net.h`、固件/模拟器实现、`svc/` 纯 C 云客户端、`ui/sys/orb_sys_prov.*` 最小配网系统页）的依赖、设计与实测结果。
+
+---
+
+## 1. macOS 模拟器构建依赖（Homebrew）
+
+模拟器通过 `libwebsockets`（WSS/WS）和系统 `libcurl`（HTTPS/SSE/multipart）真实连接 `api.mosi.cn` 与 `img.mosi.cn`，并通过 `libpng` + `jpeg-turbo` 完成 512×512 PNG→JPEG 转码：
+
+```sh
+brew install sdl2 libpng libwebsockets cjson jpeg-turbo pkg-config
+```
+
+构建与运行：
+
+```sh
+cmake -G Ninja -B sim/build sim
+cmake --build sim/build -j
+
+# 运行 5 条真实云端链路冒烟测试（默认从 ~/.config/orb-badge/secrets.env 读取 MOSS_API_KEY）
+./sim/build/svc_smoke --out-json docs/probe-logs/svc_smoke_summary.json
+
+# 生成配网系统页无界面截图
+./sim/build/orb_sim --script sim/scripts/p1_net_capture.txt --out docs/screenshots/p1/net
+```
+
+### 新增模拟器键位与脚本命令
+
+全部封装在 `sim/src/sim_net_cli.c`（不与已有键位 `H/B/Space/F/M/P/WASD/Esc` 冲突）：
+
+- 交互快捷键：`N` 键切换 BLE 配网 / 网络状态系统覆盖页。
+- 无界面脚本命令：
+  - `net_prov`：显示 BLE 配网二维码页
+  - `net_connecting <ssid>`：切换为连接中状态
+  - `net_connected <ssid> <ip>`：切换为已连接状态（显示 Wi-Fi 名与 IP）
+  - `net_hide`：关闭系统覆盖页
+
+---
+
+## 2. PNG 解码与 512×512 基线 JPEG 编码评估
+
+| 方案 | 固件 Flash 增量 | PSRAM 峰值占用（512×512 PNG） | 结论 |
+| --- | --- | --- | --- |
+| **`espressif/libpng` + `espressif/esp_new_jpeg`（已采用）** | **0 KB 额外组件**（Waveshare BSP 的 `esp_lv_decoder` 已默认拉入并链接两者） | ~768 KB RGB888（16 字节对齐 PSRAM）+ ~770 KB 原始 PNG + ≤256 KB JPEG 输出（总计 < 1.9 MB / 8 MB PSRAM） | 通过 `png_create_read_struct_2` 自定义 PSRAM 分配器，零额外 Flash 体积；`esp_new_jpeg` 使用 ESP32-S3 SIMD 加速编码 4:2:0 基线 JPEG，并自动在 >256 KB 时步进降质 |
+| LVGL 自带 `lodepng` | ~50 KB Flash | 解码内部同时持有压缩流 + 完整 RGBA 缓冲（~2.5 MB），仍需额外引入 JPEG 编码器 | 冗余引入第二套 PNG 解码器，未选用 |
+| `pngle` | ~18 KB Flash | 流式逐行解码峰值略低，但仍需额外引入依赖组件与 JPEG 编码器 | 仓库已有 `espressif/libpng`，无必要新增外部依赖 |
+
+模拟器端对应使用 `libpng` + `libjpeg-turbo`（强制 4:2:0 基线 JPEG、禁用渐进式），与固件行为完全一致。
+
+---
+
+## 3. BLE 配网与凭据存储
+
+- **统一凭据接口**：`orb_net_get_api_key` / `orb_net_set_api_key` / `orb_net_has_api_key`。
+  - 固件：存放在 NVS `"orb"` 命名空间键 `"moss_api_key"`（经 `orb_platform_kv_*`）。
+  - 模拟器：优先读 KV 存储，其次环境变量 `MOSS_API_KEY`，最后回退读取 `~/.config/orb-badge/secrets.env`（可用 `ORB_SECRETS_PATH` 覆盖）。全程不打印、不提交密钥。
+- **BLE 配网（ESP32-S3 仅支持 BLE）**：
+  - 使用 ESP-IDF 官方 `wifi_provisioning` + `wifi_prov_scheme_ble`（NimBLE 栈，配网完成后经 `WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM` 释放蓝牙控制器内存）。
+  - 安全模式 `WIFI_PROV_SECURITY_1`，PoP 默认 `orb2026`，蓝牙广播名 `ORB_<MAC后3字节>`，二维码 JSON 遵循乐鑫官方 ESP BLE Provisioning App 格式。
+  - 自定义 endpoint `"orb-config"` 接收 MOSS API Key（兼容 `{"api_key":"..."}`、`{"moss_api_key":"..."}` 或纯文本 Key）并写入 NVS。
+  - Wi-Fi 为标准 STA 模式，兼容路由器与手机热点；连上拿到 IP 后自动启动 SNTP（`ntp.aliyun.com` / `cn.pool.ntp.org` / `pool.ntp.org`），所有 HTTPS/WSS 建连前调用 `orb_net_sntp_sync()` 确保 TLS 证书有效期校验通过。
+- **配网系统页（`ui/sys/orb_sys_prov.c`）**：
+  - 位于主页 5 应用之外（渲染在 `lv_layer_top()`），使用 LVGL 9.5 内置 `lv_qrcode` 生成二维码；右滑关闭，无返回按钮。
+  - 备注：内置 20px 字库为 GB2312 一级汉字子集，不含二级字“鑫”，因此配网提示文案采用 `"用 ESP BLE App 扫码配网"` 以避免缺字方块；若后续集成需要显示“乐鑫”，可将“鑫”加入 `tools/fonts/charset_cjk_common.txt` 并重新生成字库。
+
+---
+
+## 4. 真实云端冒烟测试与 Python 探针时延对比
+
+原始脱敏汇总见 `docs/probe-logs/svc_smoke_summary.json`（全部 5 项 `all_passed: true`，Live 总时长 `50.8 s` < 5 分钟上限，生图 `1` 张 ≤ 2 张上限）。
+
+| 接口 / 指标 | C 客户端实测 (`svc_smoke`) | Python 探针基线 (`docs/api-notes.md`) | 说明 |
+| --- | --- | --- | --- |
+| **MOSS Live (`svc_live`)** | | | |
+| 建连 + 握手就绪 (`session_attached → media.configured`) | **468 ms** | 477 ms | 基本一致，C 客户端略快 |
+| Turn 1 说完 → 首个音频帧 | **1,296 ms** | 1,318.0 ms | 16kHz PCM16 下行 257 帧，最大 3,200 B |
+| Turn 1 说完 → `set_emotion` 工具回调 | **1,643 ms** | 1,567.0 ms | 实测收到 `love (0.60)` 与 `happy (0.70)`，并异步回传 `function_call_output` + `response.create` |
+| Turn 1 说完 → 首个回复文本 | **1,534 ms** | 1,661.7 ms | 略快于 Python 探针 |
+| 打断 (`barge-in`) + 10s 看门狗 | **全部命中** | 实测存在打断后静默 | 正确收到 `response.audio.stop` → 回传 `playback.stopped` → `response.interrupted`，随后 10s 看门狗干净复位 |
+| **实时转写 (`svc_asr_rt`, 22s 会议片段)** | | | |
+| `session.created` | **415 ms** | ~250–400 ms | 含 `keyterms` 参数 |
+| 首包音频 → 首个 `partial` | **1,118 ms** | 1,087.8 ms | 50 ms (1600 B) Base64 分块 |
+| 首包音频 → 首个 `done` | **6,423 ms** | 6,323.4 ms | 识别出 `S01, S02` 双说话人，共 4 段 done / 29 条 partial |
+| `session.stop` → `session.completed` | **914 ms**（关闭码 `1000`） | 536.2–809.4 ms | 发送纯 `{"type":"session.stop"}`（无 `event_id`），无 `1002` 报错 |
+| **短句文件转写 (`svc_asr_file`, 4.16s)** | | | |
+| PCM 封装 WAV + multipart 上传总耗时 | **495 ms**（HTTP 200） | 419.8–422.0 ms | 文本完全准确：“等一下先别讲了，换个话题，用一句话夸夸我吧。” |
+| **会议纪要 (`svc_llm`, `nex-n2.6` 流式 SSE)** | | | |
+| 流式首块延迟 (TTFT, 含思考) | **745 ms** | 629.1 ms | 模型快照 `nex-n2.6-2026-11-05` |
+| 流式正文首字延迟 (`delta.content`) | **9,659 ms** | 19,928.8 ms | 跳过 `3,516` 字符 `reasoning_content`，仅回调正文 `1,754` 字符 |
+| 流式总耗时 | **11,640 ms** | 23,935.0 ms | 421 chunks，usage `271 / 1446 / 1717`（输入较短 22s 片段） |
+| **文生图 (`svc_imagegen`, 512×512, `xianxia`, 1 张)** | | | |
+| API 生图耗时（关闭水印，`enhance=false`） | **8,345 ms** | 8,820 ms | HTTP 200，512×512 |
+| PNG 立即下载耗时 | **819 ms** (`787,976 B`) | 562.4 ms (`787,976 B`) | 字节数与探针完全一致 |
+| PNG → 512² 基线 4:2:0 JPEG + ORBM v1 写入 | **9 ms** (`JPEG 104,604 B`, `ORBM 105,277 B`) | 1.25 ms（仅 PIL 解码） | 远低于 256 KB 单帧上限；ORBM 头部、JPEG SOI/EOI 与 IEEE CRC32 校验全部通过 |
+
+---
+
+## 5. ESP32-S3 固件体积增量 (`idf.py size`)
+
+对比基准 `68dd06f`（ESP32-S3 目标）与任务 F 合入后（含 Wi-Fi STA、NimBLE BLE 配网、`espressif/esp_websocket_client` 1.8.0、`esp_http_client`、`mbedtls` + `esp_crt_bundle`、`orb_net`、`svc`、`lv_qrcode`）：
+
+| 指标 | 基线 (`68dd06f`) | 任务 F 构建结果 | 增量 |
+| --- | ---: | ---: | ---: |
+| `orb_badge.bin` | 1,517,712 B (`0x172890`, 59% free) | 2,071,568 B (`0x1f9c10`, 44% free) | **+553,856 B (+540.9 KB)** |
+| Flash Code (`.text`) | 449,736 B | 903,648 B | **+453,912 B (+443.3 KB)** |
+| Flash Data (`.rodata` + `.appdesc`) | 867,260 B | 930,388 B | **+63,128 B (+61.6 KB)** |
+| DIRAM (`.text` + `.data` + `.bss` + `.vectors`) | 204,499 B (59.84%) | 256,419 B (75.03%, 85 KB free) | **+51,920 B (+50.7 KB)** |
+
+3.5 MB OTA 分区仍剩余 **44%（1.52 MB）** 空间；配网完成后自动释放 BLE 控制器内存。
+
+---
+
+## 6. 实板确认 TODO
+
+1. **手机 BLE 配网端到端实测**：使用乐鑫官方 iOS/Android **ESP BLE Provisioning** App 扫描 `ui/sys/orb_sys_prov` 二维码，验证 Security 1（PoP `orb2026`）、路由器与手机热点连接、以及通过自定义 endpoint `"orb-config"` 写入 MOSS API Key 到 NVS。
+2. **实板 SNTP 与 TLS 证书链校验**：首次冷启动连网后确认 `ntp.aliyun.com` 校时延迟，以及 `esp_crt_bundle_attach` 对 `api.mosi.cn` 与 `img.mosi.cn` 的 TLS 握手内存峰值（内部 SRAM 剩余裕量）。
+3. **ESP32-S3 上 PNG→JPEG 转码实测耗时与 PSRAM 峰值**：在实板 240 MHz + 80 MHz Octal PSRAM 上测量 `orb_net_png_to_jpeg()`（`espressif/libpng` + `espressif/esp_new_jpeg`）处理 770 KB 512×512 PNG 的真实耗时与并发 Wi-Fi/LVGL 时的帧率表现。
+4. **BLE 释放后内部 SRAM 回收确认**：确认 `WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM` 在配网完成后正确释放 BLE 控制器 SRAM，保证后续 WSS + TLS + I2S 音频并发运行不发生内存碎片或分配失败。
+5. **“鑫”字形补齐（可选）**：若产品要求配网提示必须显示“用乐鑫 App 扫码配网”，需在集成阶段向 `tools/fonts/charset_cjk_common.txt` 补充“鑫”字并重跑 `./tools/fonts/generate_fonts.sh`。

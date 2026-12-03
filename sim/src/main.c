@@ -5,6 +5,7 @@
 #include "sim_platform.h"
 #include "sim_audio.h"
 #include "sim_png.h"
+#include "sim_net_cli.h"
 
 #include <SDL.h>
 #include <ctype.h>
@@ -232,6 +233,8 @@ static int run_headless_script(const char *script_path, const char *out_dir)
                 shots_saved++;
                 printf("[orb_sim] saved %s (t=%ums)\n", full_path, orb_platform_uptime_ms());
             }
+        } else if (sim_net_cli_handle_script(cmd, p)) {
+            headless_step_ms(SIM_STEP_MS);
         } else {
             fprintf(stderr, "orb_sim: line %d unknown command '%s'\n", line_no, cmd);
         }
@@ -330,6 +333,7 @@ static int run_interactive_sdl(void)
                         printf("Saved sim_shot.png\n");
                         break;
                     default:
+                        (void)sim_net_cli_handle_key((int)ev.key.keysym.sym);
                         break;
                 }
             }

@@ -24,6 +24,7 @@ set(ORB_UI_SRCS
     "apps/frame/orb_frame_player.c"
     "apps/frame/orb_frame_fx.c"
     "apps/frame/orb_frame_fake.c"
+    "sys/orb_sys_prov.c"
 )
 
 if(ESP_PLATFORM)

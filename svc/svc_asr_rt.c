@@ -1,0 +1,291 @@
+#include "svc_asr_rt.h"
+#include "svc_base64.h"
+#include "orb_platform_net.h"
+
+#include "cJSON.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+struct svc_asr_rt {
+    orb_ws_t              *ws;
+    svc_asr_rt_callbacks_t cbs;
+    void                  *user_data;
+
+    bool     ready;
+    bool     completed;
+    bool     stop_sent;
+    uint32_t event_seq;
+
+    char   session_id[96];
+    char   task_id[96];
+    int    done_seg_count;
+    double done_duration_s;
+
+    /* 50ms PCM staging buffer */
+    uint8_t pcm_buf[SVC_ASR_RT_CHUNK_BYTES];
+    size_t  pcm_len;
+};
+
+static int send_audio_chunk(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
+{
+    if (!asr || !asr->ws || len == 0) return ORB_NET_ERR_INVALID;
+
+    size_t b64_cap = svc_base64_encoded_size(len);
+    size_t json_cap = b64_cap + 128;
+    char *b64 = (char *)orb_net_malloc(b64_cap);
+    char *json = (char *)orb_net_malloc(json_cap);
+    if (!b64 || !json) {
+        orb_net_free(b64);
+        orb_net_free(json);
+        return ORB_NET_ERR_NOMEM;
+    }
+
+    svc_base64_encode(pcm, len, b64, b64_cap);
+    asr->event_seq++;
+    int n = snprintf(json, json_cap,
+                     "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_%06u\",\"audio\":\"%s\"}",
+                     (unsigned)asr->event_seq, b64);
+    int rc = ORB_NET_ERR_IO;
+    if (n > 0 && (size_t)n < json_cap) {
+        rc = orb_ws_send_text(asr->ws, json, (size_t)n);
+    }
+
+    orb_net_free(b64);
+    orb_net_free(json);
+    return rc;
+}
+
+static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_data)
+{
+    (void)ws;
+    svc_asr_rt_t *asr = (svc_asr_rt_t *)user_data;
+    if (!asr || !evt) return;
+
+    switch (evt->type) {
+        case ORB_WS_EVT_TEXT: {
+            if (!evt->data || evt->len == 0) break;
+            cJSON *root = cJSON_ParseWithLength((const char *)evt->data, evt->len);
+            if (!root) break;
+
+            const cJSON *jtype = cJSON_GetObjectItemCaseSensitive(root, "type");
+            const char *kind = (cJSON_IsString(jtype) && jtype->valuestring) ? jtype->valuestring : "";
+
+            if (strcmp(kind, "session.created") == 0) {
+                const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+                const cJSON *jtid = cJSON_GetObjectItemCaseSensitive(root, "task_id");
+                if (cJSON_IsString(jsid) && jsid->valuestring) {
+                    snprintf(asr->session_id, sizeof(asr->session_id), "%s", jsid->valuestring);
+                }
+                if (cJSON_IsString(jtid) && jtid->valuestring) {
+                    snprintf(asr->task_id, sizeof(asr->task_id), "%s", jtid->valuestring);
+                }
+                asr->ready = true;
+                if (asr->cbs.on_ready) {
+                    asr->cbs.on_ready(asr->session_id, asr->task_id, asr->user_data);
+                }
+            } else if (strcmp(kind, "transcript.segment.partial") == 0 ||
+                       strcmp(kind, "transcript.segment.done") == 0) {
+                svc_asr_segment_t seg;
+                memset(&seg, 0, sizeof(seg));
+                seg.is_final = (strcmp(kind, "transcript.segment.done") == 0);
+
+                const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "segment_id");
+                const cJSON *jrev = cJSON_GetObjectItemCaseSensitive(root, "revision");
+                const cJSON *jstart = cJSON_GetObjectItemCaseSensitive(root, "start");
+                const cJSON *jend = cJSON_GetObjectItemCaseSensitive(root, "end");
+                const cJSON *jspk = cJSON_GetObjectItemCaseSensitive(root, "speaker");
+                const cJSON *jspk_st = cJSON_GetObjectItemCaseSensitive(root, "speaker_status");
+                const cJSON *jtxt = cJSON_GetObjectItemCaseSensitive(root, "text");
+
+                if (cJSON_IsString(jsid) && jsid->valuestring) {
+                    snprintf(seg.segment_id, sizeof(seg.segment_id), "%s", jsid->valuestring);
+                }
+                if (cJSON_IsNumber(jrev)) seg.revision = jrev->valueint;
+                if (cJSON_IsNumber(jstart)) seg.start_s = jstart->valuedouble;
+                if (cJSON_IsNumber(jend)) seg.end_s = jend->valuedouble;
+                if (cJSON_IsString(jspk) && jspk->valuestring) {
+                    snprintf(seg.speaker, sizeof(seg.speaker), "%s", jspk->valuestring);
+                }
+                if (cJSON_IsString(jspk_st) && jspk_st->valuestring) {
+                    snprintf(seg.speaker_status, sizeof(seg.speaker_status), "%s", jspk_st->valuestring);
+                }
+                seg.text = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+
+                if (asr->cbs.on_segment) {
+                    asr->cbs.on_segment(&seg, asr->user_data);
+                }
+            } else if (strcmp(kind, "transcript.done") == 0) {
+                const cJSON *jcnt = cJSON_GetObjectItemCaseSensitive(root, "segment_count");
+                const cJSON *jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_seconds");
+                if (cJSON_IsNumber(jcnt)) asr->done_seg_count = jcnt->valueint;
+                if (cJSON_IsNumber(jdur)) asr->done_duration_s = jdur->valuedouble;
+            } else if (strcmp(kind, "session.completed") == 0) {
+                asr->completed = true;
+                if (asr->cbs.on_completed) {
+                    asr->cbs.on_completed(asr->done_seg_count, asr->done_duration_s, asr->user_data);
+                }
+            } else if (strcmp(kind, "error") == 0) {
+                const cJSON *jcode = cJSON_GetObjectItemCaseSensitive(root, "code");
+                const cJSON *jmsg = cJSON_GetObjectItemCaseSensitive(root, "message");
+                const char *code = (cJSON_IsString(jcode) && jcode->valuestring) ? jcode->valuestring : "error";
+                const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
+                if (asr->cbs.on_error) {
+                    asr->cbs.on_error(code, msg, asr->user_data);
+                }
+            }
+            cJSON_Delete(root);
+            break;
+        }
+
+        case ORB_WS_EVT_ERROR:
+            if (asr->cbs.on_error) {
+                asr->cbs.on_error("ws_error", evt->err_msg ? evt->err_msg : "websocket error", asr->user_data);
+            }
+            break;
+
+        case ORB_WS_EVT_CLOSED:
+            asr->ready = false;
+            if (asr->cbs.on_closed) {
+                asr->cbs.on_closed(evt->close_code, evt->close_reason ? evt->close_reason : "", asr->user_data);
+            }
+            break;
+
+        default:
+            break;
+    }
+}
+
+svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
+{
+    const char *base = (cfg && cfg->base_url) ? cfg->base_url : SVC_ASR_RT_DEFAULT_BASE;
+    const char *model = (cfg && cfg->model) ? cfg->model : SVC_ASR_RT_DEFAULT_MODEL;
+
+    char key_buf[256] = {0};
+    const char *key = (cfg && cfg->api_key && cfg->api_key[0]) ? cfg->api_key : NULL;
+    if (!key) {
+        if (!orb_net_get_api_key(key_buf, sizeof(key_buf))) {
+            return NULL;
+        }
+        key = key_buf;
+    }
+
+    char url[1024];
+    char model_enc[160];
+    svc_url_encode(model, model_enc, sizeof(model_enc));
+
+    if (cfg && cfg->keyterms && cfg->keyterm_count > 0) {
+        cJSON *arr = cJSON_CreateArray();
+        for (size_t i = 0; i < cfg->keyterm_count; i++) {
+            if (cfg->keyterms[i]) {
+                cJSON_AddItemToArray(arr, cJSON_CreateString(cfg->keyterms[i]));
+            }
+        }
+        char *kt_json = cJSON_PrintUnformatted(arr);
+        cJSON_Delete(arr);
+        char kt_enc[512] = {0};
+        if (kt_json) {
+            svc_url_encode(kt_json, kt_enc, sizeof(kt_enc));
+            free(kt_json);
+        }
+        snprintf(url, sizeof(url), "%s?model=%s&keyterms=%s", base, model_enc, kt_enc);
+    } else {
+        snprintf(url, sizeof(url), "%s?model=%s", base, model_enc);
+    }
+
+    svc_asr_rt_t *asr = (svc_asr_rt_t *)orb_net_calloc(1, sizeof(svc_asr_rt_t));
+    if (!asr) {
+        memset(key_buf, 0, sizeof(key_buf));
+        return NULL;
+    }
+    if (cfg) {
+        asr->cbs = cfg->cbs;
+        asr->user_data = cfg->user_data;
+    }
+
+    char auth_val[300];
+    snprintf(auth_val, sizeof(auth_val), "Bearer %s", key);
+    orb_http_header_t hdrs[1] = {
+        {.name = "Authorization", .value = auth_val},
+    };
+
+    orb_ws_config_t wcfg;
+    memset(&wcfg, 0, sizeof(wcfg));
+    wcfg.url = url;
+    wcfg.headers = hdrs;
+    wcfg.header_count = 1;
+    wcfg.connect_timeout_ms = (cfg && cfg->connect_timeout_ms) ? cfg->connect_timeout_ms : 10000;
+    wcfg.rx_buf_size = 32 * 1024;
+    wcfg.on_event = asr_ws_event_cb;
+    wcfg.user_data = asr;
+
+    asr->ws = orb_ws_connect(&wcfg);
+    memset(key_buf, 0, sizeof(key_buf));
+    memset(auth_val, 0, sizeof(auth_val));
+
+    if (!asr->ws) {
+        orb_net_free(asr);
+        return NULL;
+    }
+    return asr;
+}
+
+int svc_asr_rt_feed_pcm(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
+{
+    if (!asr || !pcm) return ORB_NET_ERR_INVALID;
+    if (asr->stop_sent || !asr->ws) return ORB_NET_ERR_CLOSED;
+
+    size_t off = 0;
+    while (off < len) {
+        size_t take = SVC_ASR_RT_CHUNK_BYTES - asr->pcm_len;
+        if (take > len - off) take = len - off;
+        memcpy(asr->pcm_buf + asr->pcm_len, pcm + off, take);
+        asr->pcm_len += take;
+        off += take;
+
+        if (asr->pcm_len == SVC_ASR_RT_CHUNK_BYTES) {
+            int rc = send_audio_chunk(asr, asr->pcm_buf, SVC_ASR_RT_CHUNK_BYTES);
+            asr->pcm_len = 0;
+            if (rc != ORB_NET_OK) return rc;
+        }
+    }
+    return ORB_NET_OK;
+}
+
+int svc_asr_rt_stop(svc_asr_rt_t *asr)
+{
+    if (!asr || !asr->ws) return ORB_NET_ERR_INVALID;
+    if (asr->stop_sent) return ORB_NET_OK;
+    asr->stop_sent = true;
+
+    if (asr->pcm_len > 0) {
+        int rc = send_audio_chunk(asr, asr->pcm_buf, asr->pcm_len);
+        asr->pcm_len = 0;
+        if (rc != ORB_NET_OK) return rc;
+    }
+
+    /* CRITICAL (docs/api-notes.md §2.2): session.stop MUST NOT include event_id! */
+    static const char *stop_msg = "{\"type\":\"session.stop\"}";
+    return orb_ws_send_text(asr->ws, stop_msg, strlen(stop_msg));
+}
+
+void svc_asr_rt_destroy(svc_asr_rt_t *asr)
+{
+    if (!asr) return;
+    if (asr->ws) {
+        orb_ws_close(asr->ws, 1000, "done");
+        orb_ws_destroy(asr->ws);
+        asr->ws = NULL;
+    }
+    orb_net_free(asr);
+}
+
+bool svc_asr_rt_is_ready(const svc_asr_rt_t *asr)
+{
+    return asr && asr->ready && orb_ws_is_connected(asr->ws);
+}
+
+bool svc_asr_rt_is_completed(const svc_asr_rt_t *asr)
+{
+    return asr && asr->completed;
+}

@@ -1,0 +1,69 @@
+{
+	"runner":	"svc_smoke (C client via orb_platform_net + libwebsockets/libcurl)",
+	"audio_source":	"redacted_local_probe_audio",
+	"live":	{
+		"ok":	true,
+		"handshake_ready_ms":	468,
+		"total_duration_ms":	50760,
+		"turn1_speech_end_to_first_audio_ms":	1296,
+		"turn1_speech_end_to_emotion_ms":	1643,
+		"turn1_speech_end_to_first_text_ms":	1534,
+		"emotion_events":	2,
+		"last_emotion":	"happy",
+		"last_intensity":	0.699999988079071,
+		"barge_in_stop_observed":	true,
+		"barge_in_interrupted_observed":	true,
+		"watchdog_triggered":	true,
+		"downlink_chunks":	257,
+		"downlink_bytes":	722320,
+		"downlink_min_bytes":	1040,
+		"downlink_max_bytes":	3200
+	},
+	"asr_rt":	{
+		"ok":	true,
+		"audio_duration_s":	22,
+		"session_created_ms":	415,
+		"first_audio_to_first_partial_ms":	1118,
+		"first_audio_to_first_done_ms":	6423,
+		"stop_to_session_completed_ms":	914,
+		"partial_events":	29,
+		"done_segments":	4,
+		"speakers":	"S01, S02",
+		"close_code":	1000
+	},
+	"asr_file":	{
+		"ok":	true,
+		"http_status":	200,
+		"elapsed_ms":	495,
+		"duration_s":	4.16,
+		"text":	"等一下先别讲了，换个话题，用一句话夸夸我吧。"
+	},
+	"llm":	{
+		"ok":	true,
+		"http_status":	200,
+		"model":	"nex-n2.6-2026-11-05",
+		"ttft_any_ms":	745,
+		"ttft_content_ms":	9659,
+		"elapsed_ms":	11640,
+		"chunk_count":	421,
+		"reasoning_chars_skipped":	3516,
+		"content_chars":	1754,
+		"prompt_tokens":	271,
+		"completion_tokens":	1446,
+		"total_tokens":	1717
+	},
+	"imagegen":	{
+		"ok":	true,
+		"http_status":	200,
+		"preset":	"xianxia",
+		"size":	"512x512",
+		"api_ms":	8345,
+		"download_ms":	819,
+		"transcode_ms":	9,
+		"png_bytes":	787976,
+		"jpeg_bytes":	104604,
+		"orbm_bytes":	105277,
+		"orbm_crc32_and_jpeg_valid":	true
+	},
+	"all_passed":	true
+}

@@ -1,0 +1,496 @@
+#include "orb_platform_net.h"
+#include "orb_platform.h"
+
+#include "cJSON.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_sntp.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include "wifi_provisioning/manager.h"
+#include "wifi_provisioning/scheme_ble.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static const char *TAG = "orb_net_wifi";
+static const char *ORB_API_KEY_KV = "moss_api_key";
+static const char *ORB_PROV_POP = "orb2026";
+static const char *ORB_CUSTOM_EP = "orb-config";
+
+/* ---- PSRAM-Aware Memory & Time Helpers ---- */
+
+void *orb_net_malloc(size_t size)
+{
+    size_t n = size ? size : 1;
+    void *p = heap_caps_malloc(n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = malloc(n);
+    return p;
+}
+
+void *orb_net_calloc(size_t nmemb, size_t size)
+{
+    size_t n = nmemb ? nmemb : 1;
+    size_t s = size ? size : 1;
+    void *p = heap_caps_calloc(n, s, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = calloc(n, s);
+    return p;
+}
+
+void *orb_net_realloc(void *ptr, size_t size)
+{
+    size_t n = size ? size : 1;
+    void *p = heap_caps_realloc(ptr, n, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) p = realloc(ptr, n);
+    return p;
+}
+
+void orb_net_free(void *ptr)
+{
+    free(ptr);
+}
+
+uint64_t orb_net_now_ms(void)
+{
+    return (uint64_t)(esp_timer_get_time() / 1000ULL);
+}
+
+void orb_net_sleep_ms(uint32_t ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+
+/* ---- State & Mutex ---- */
+
+static SemaphoreHandle_t   s_mu = NULL;
+static bool                s_inited = false;
+static bool                s_sntp_started = false;
+static bool                s_prov_mgr_inited = false;
+static orb_net_status_t    s_status;
+static orb_net_prov_info_t s_prov;
+static orb_net_status_cb_t s_status_cb = NULL;
+static void               *s_status_cb_ud = NULL;
+
+static void lock_state(void)
+{
+    if (s_mu) xSemaphoreTake(s_mu, portMAX_DELAY);
+}
+
+static void unlock_state(void)
+{
+    if (s_mu) xSemaphoreGive(s_mu);
+}
+
+static void emit_status(void)
+{
+    lock_state();
+    orb_net_status_t snap = s_status;
+    orb_net_status_cb_t cb = s_status_cb;
+    void *ud = s_status_cb_ud;
+    unlock_state();
+    if (cb) cb(&snap, ud);
+}
+
+static void sntp_sync_cb(struct timeval *tv)
+{
+    (void)tv;
+    lock_state();
+    s_status.sntp_synced = true;
+    unlock_state();
+    ESP_LOGI(TAG, "SNTP time synchronized");
+    emit_status();
+}
+
+static void ensure_sntp_started(void)
+{
+    if (s_sntp_started) return;
+    s_sntp_started = true;
+    setenv("TZ", "CST-8", 1);
+    tzset();
+    esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
+    esp_sntp_setservername(0, "ntp.aliyun.com");
+    esp_sntp_setservername(1, "cn.pool.ntp.org");
+    esp_sntp_setservername(2, "pool.ntp.org");
+    esp_sntp_set_time_sync_notification_cb(sntp_sync_cb);
+    esp_sntp_init();
+}
+
+/* ---- Unified Credentials Storage (NVS via orb_platform KV) ---- */
+
+bool orb_net_get_api_key(char *buf, size_t buf_size)
+{
+    if (!buf || buf_size < 2) return false;
+    buf[0] = '\0';
+    return orb_platform_kv_get_str(ORB_API_KEY_KV, buf, buf_size) && buf[0] != '\0';
+}
+
+bool orb_net_set_api_key(const char *api_key)
+{
+    if (!api_key || api_key[0] == '\0') return false;
+    bool ok = orb_platform_kv_set_str(ORB_API_KEY_KV, api_key);
+    lock_state();
+    s_status.has_api_key = ok || orb_net_has_api_key();
+    unlock_state();
+    emit_status();
+    return ok;
+}
+
+bool orb_net_has_api_key(void)
+{
+    char tmp[256];
+    bool ok = orb_net_get_api_key(tmp, sizeof(tmp));
+    memset(tmp, 0, sizeof(tmp));
+    return ok;
+}
+
+/* ---- Custom BLE Provisioning Endpoint ("orb-config") for API Key ---- */
+
+static esp_err_t prov_custom_api_key_handler(uint32_t session_id,
+                                             const uint8_t *inbuf, ssize_t inlen,
+                                             uint8_t **outbuf, ssize_t *outlen,
+                                             void *priv_data)
+{
+    (void)session_id;
+    (void)priv_data;
+    const char *resp_json = "{\"status\":\"error\"}";
+
+    if (inbuf && inlen > 0 && inlen < 512) {
+        char *tmp = (char *)calloc(1, (size_t)inlen + 1);
+        if (tmp) {
+            memcpy(tmp, inbuf, (size_t)inlen);
+            bool saved = false;
+            cJSON *root = cJSON_Parse(tmp);
+            if (root) {
+                const cJSON *jk = cJSON_GetObjectItemCaseSensitive(root, "api_key");
+                if (!cJSON_IsString(jk)) {
+                    jk = cJSON_GetObjectItemCaseSensitive(root, "moss_api_key");
+                }
+                if (cJSON_IsString(jk) && jk->valuestring && jk->valuestring[0] != '\0') {
+                    saved = orb_net_set_api_key(jk->valuestring);
+                }
+                cJSON_Delete(root);
+            } else {
+                /* Accept raw trimmed API key string as fallback */
+                char *p = tmp;
+                while (*p && isspace((unsigned char)*p)) p++;
+                size_t len = strlen(p);
+                while (len > 0 && isspace((unsigned char)p[len - 1])) p[--len] = '\0';
+                if (len >= 8) {
+                    saved = orb_net_set_api_key(p);
+                }
+            }
+            memset(tmp, 0, (size_t)inlen + 1);
+            free(tmp);
+            if (saved) {
+                ESP_LOGI(TAG, "Received MOSS API key via BLE custom endpoint '%s'", ORB_CUSTOM_EP);
+                resp_json = "{\"status\":\"ok\"}";
+            }
+        }
+    }
+
+    size_t rlen = strlen(resp_json);
+    *outbuf = (uint8_t *)malloc(rlen + 1);
+    if (*outbuf) {
+        memcpy(*outbuf, resp_json, rlen + 1);
+        *outlen = (ssize_t)rlen;
+    } else {
+        *outlen = 0;
+    }
+    return ESP_OK;
+}
+
+/* ---- Wi-Fi & Provisioning Event Handlers ---- */
+
+static void net_event_handler(void *arg, esp_event_base_t base,
+                              int32_t event_id, void *event_data)
+{
+    (void)arg;
+    if (base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            lock_state();
+            if (!s_prov.active) {
+                s_status.state = ORB_WIFI_CONNECTING;
+            }
+            unlock_state();
+            esp_wifi_connect();
+            emit_status();
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            lock_state();
+            s_status.ip[0] = '\0';
+            s_status.rssi = 0;
+            bool prov = s_prov.active;
+            if (!prov) {
+                s_status.state = ORB_WIFI_CONNECTING;
+            }
+            unlock_state();
+            if (!prov) {
+                esp_wifi_connect();
+            }
+            emit_status();
+        }
+    } else if (base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
+        wifi_ap_record_t ap = {0};
+        esp_wifi_sta_get_ap_info(&ap);
+
+        lock_state();
+        s_status.state = ORB_WIFI_CONNECTED;
+        snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)ap.ssid);
+        snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ev->ip_info.ip));
+        s_status.rssi = ap.rssi;
+        s_status.has_api_key = orb_net_has_api_key();
+        unlock_state();
+
+        ESP_LOGI(TAG, "Wi-Fi connected: SSID=%s IP=%s RSSI=%d", s_status.ssid, s_status.ip, s_status.rssi);
+        ensure_sntp_started();
+        emit_status();
+    } else if (base == WIFI_PROV_EVENT) {
+        switch (event_id) {
+            case WIFI_PROV_START:
+                lock_state();
+                s_prov.active = true;
+                s_status.state = ORB_WIFI_PROVISIONING;
+                unlock_state();
+                emit_status();
+                break;
+            case WIFI_PROV_CRED_RECV: {
+                const wifi_sta_config_t *sta = (const wifi_sta_config_t *)event_data;
+                lock_state();
+                snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)sta->ssid);
+                s_status.state = ORB_WIFI_CONNECTING;
+                unlock_state();
+                ESP_LOGI(TAG, "Provisioning received Wi-Fi credentials for SSID=%s", s_status.ssid);
+                emit_status();
+                break;
+            }
+            case WIFI_PROV_CRED_FAIL:
+                lock_state();
+                s_status.state = ORB_WIFI_FAILED;
+                unlock_state();
+                ESP_LOGW(TAG, "Provisioning STA connect failed; waiting for retry");
+                wifi_prov_mgr_reset_sm_state_on_failure();
+                emit_status();
+                break;
+            case WIFI_PROV_CRED_SUCCESS:
+                ESP_LOGI(TAG, "Provisioning succeeded");
+                break;
+            case WIFI_PROV_END:
+                lock_state();
+                s_prov.active = false;
+                unlock_state();
+                if (s_prov_mgr_inited) {
+                    wifi_prov_mgr_deinit();
+                    s_prov_mgr_inited = false;
+                }
+                emit_status();
+                break;
+            default:
+                break;
+        }
+    }
+}
+
+static void build_prov_identity(void)
+{
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    snprintf(s_prov.device_name, sizeof(s_prov.device_name),
+             "ORB_%02X%02X%02X", mac[3], mac[4], mac[5]);
+    snprintf(s_prov.pop, sizeof(s_prov.pop), "%s", ORB_PROV_POP);
+    snprintf(s_prov.transport, sizeof(s_prov.transport), "ble");
+    snprintf(s_prov.qr_payload, sizeof(s_prov.qr_payload),
+             "{\"ver\":\"v1\",\"name\":\"%s\",\"pop\":\"%s\",\"transport\":\"ble\"}",
+             s_prov.device_name, s_prov.pop);
+}
+
+int orb_net_init(void)
+{
+    if (s_inited) return ORB_NET_OK;
+
+    if (!s_mu) {
+        s_mu = xSemaphoreCreateMutex();
+    }
+    memset(&s_status, 0, sizeof(s_status));
+    memset(&s_prov, 0, sizeof(s_prov));
+    s_status.state = ORB_WIFI_DISCONNECTED;
+    s_status.has_api_key = orb_net_has_api_key();
+    build_prov_identity();
+
+    esp_err_t err = esp_netif_init();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return ORB_NET_ERR_IO;
+
+    err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) return ORB_NET_ERR_IO;
+
+    esp_netif_create_default_wifi_sta();
+
+    wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wcfg));
+
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, &net_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, &net_event_handler, NULL));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_PROV_EVENT, ESP_EVENT_ANY_ID, &net_event_handler, NULL));
+
+    /* Standard STA mode (compatible with home routers & phone hotspots) */
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+    wifi_config_t stored = {0};
+    if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK && stored.sta.ssid[0] != '\0') {
+        snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)stored.sta.ssid);
+        ESP_ERROR_CHECK(esp_wifi_start());
+    }
+
+    s_inited = true;
+    return ORB_NET_OK;
+}
+
+void orb_net_deinit(void)
+{
+    if (!s_inited) return;
+    orb_net_stop_provisioning();
+    if (s_sntp_started) {
+        esp_sntp_stop();
+        s_sntp_started = false;
+    }
+    esp_wifi_stop();
+    s_inited = false;
+}
+
+void orb_net_get_status(orb_net_status_t *out)
+{
+    if (!out) return;
+    lock_state();
+    s_status.has_api_key = orb_net_has_api_key();
+    if (!s_status.sntp_synced && time(NULL) >= 1735689600) {
+        s_status.sntp_synced = true;
+    }
+    *out = s_status;
+    unlock_state();
+}
+
+bool orb_net_get_prov_info(orb_net_prov_info_t *out)
+{
+    if (!out) return false;
+    lock_state();
+    *out = s_prov;
+    bool active = s_prov.active;
+    unlock_state();
+    return active;
+}
+
+int orb_net_start_provisioning(bool force_reset)
+{
+    if (!s_inited) {
+        int rc = orb_net_init();
+        if (rc != ORB_NET_OK) return rc;
+    }
+
+    if (s_prov_mgr_inited) {
+        wifi_prov_mgr_stop_provisioning();
+        wifi_prov_mgr_deinit();
+        s_prov_mgr_inited = false;
+    }
+
+    wifi_prov_mgr_config_t cfg = {
+        .scheme = wifi_prov_scheme_ble,
+        .scheme_event_handler = WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM,
+    };
+    esp_err_t err = wifi_prov_mgr_init(cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_prov_mgr_init failed: %s", esp_err_to_name(err));
+        return ORB_NET_ERR_IO;
+    }
+    s_prov_mgr_inited = true;
+
+    if (force_reset) {
+        wifi_prov_mgr_reset_provisioning();
+    }
+
+    bool provisioned = false;
+    wifi_prov_mgr_is_provisioned(&provisioned);
+    if (provisioned && !force_reset) {
+        wifi_prov_mgr_deinit();
+        s_prov_mgr_inited = false;
+        esp_wifi_start();
+        return ORB_NET_OK;
+    }
+
+    /* Register custom BLE endpoint for MOSS API key before starting provisioning */
+    wifi_prov_mgr_endpoint_create(ORB_CUSTOM_EP);
+
+    err = wifi_prov_mgr_start_provisioning(
+        WIFI_PROV_SECURITY_1,
+        (const void *)s_prov.pop,
+        s_prov.device_name,
+        NULL
+    );
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "wifi_prov_mgr_start_provisioning failed: %s", esp_err_to_name(err));
+        wifi_prov_mgr_deinit();
+        s_prov_mgr_inited = false;
+        return ORB_NET_ERR_IO;
+    }
+
+    wifi_prov_mgr_endpoint_register(ORB_CUSTOM_EP, prov_custom_api_key_handler, NULL);
+
+    lock_state();
+    s_prov.active = true;
+    s_status.state = ORB_WIFI_PROVISIONING;
+    unlock_state();
+    ESP_LOGI(TAG, "BLE Provisioning started: %s", s_prov.qr_payload);
+    emit_status();
+    return ORB_NET_OK;
+}
+
+void orb_net_stop_provisioning(void)
+{
+    if (s_prov_mgr_inited) {
+        wifi_prov_mgr_stop_provisioning();
+        wifi_prov_mgr_deinit();
+        s_prov_mgr_inited = false;
+    }
+    lock_state();
+    s_prov.active = false;
+    unlock_state();
+}
+
+bool orb_net_sntp_sync(uint32_t timeout_ms)
+{
+    if (time(NULL) >= 1735689600) {
+        lock_state();
+        s_status.sntp_synced = true;
+        unlock_state();
+        return true;
+    }
+    ensure_sntp_started();
+    uint64_t deadline = orb_net_now_ms() + (timeout_ms ? timeout_ms : 10000);
+    while (orb_net_now_ms() < deadline) {
+        if (time(NULL) >= 1735689600) {
+            lock_state();
+            s_status.sntp_synced = true;
+            unlock_state();
+            return true;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    return time(NULL) >= 1735689600;
+}
+
+void orb_net_set_status_cb(orb_net_status_cb_t cb, void *user_data)
+{
+    lock_state();
+    s_status_cb = cb;
+    s_status_cb_ud = user_data;
+    unlock_state();
+}

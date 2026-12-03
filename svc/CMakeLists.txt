@@ -1,0 +1,31 @@
+set(ORB_SVC_SRCS
+    "svc_base64.c"
+    "svc_live.c"
+    "svc_asr_rt.c"
+    "svc_asr_file.c"
+    "svc_llm.c"
+    "svc_imagegen.c"
+)
+
+if(ESP_PLATFORM)
+    idf_component_register(
+        SRCS ${ORB_SVC_SRCS}
+        INCLUDE_DIRS "."
+        REQUIRES ui json
+    )
+else()
+    add_library(orb_svc STATIC ${ORB_SVC_SRCS})
+    target_include_directories(orb_svc PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    )
+    if(CJSON_INCLUDE_DIRS)
+        target_include_directories(orb_svc PUBLIC ${CJSON_INCLUDE_DIRS})
+    endif()
+    if(CJSON_LIBRARIES)
+        target_link_libraries(orb_svc PUBLIC ${CJSON_LIBRARIES})
+    endif()
+    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+        target_compile_options(orb_svc PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    endif()
+endif()

@@ -1,0 +1,24 @@
+idf_component_register(
+    SRCS
+        "orb_net_wifi.c"
+        "orb_net_http.c"
+        "orb_net_ws.c"
+        "orb_net_img.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        ui
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        espressif__esp_websocket_client
+        wifi_provisioning
+        protocomm
+        mbedtls
+        lwip
+        nvs_flash
+        json
+        esp_timer
+        espressif__libpng
+        espressif__esp_new_jpeg
+)

@@ -1,0 +1,171 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @file svc_live.h
+ * @brief MOSS Live 1.0 full-duplex realtime voice + emotion tool + barge-in client
+ *        (wss://api.mosi.cn/v1/realtime?model=moss-live-1.0).
+ *
+ * Implements all protocol details verified in docs/api-notes.md §2.1 & §7:
+ *  - attach_session -> session.update (persona, instructions, set_emotion tool)
+ *    -> media.configure (16kHz pcm16 uplink & downlink, client playback) -> mic_state
+ *  - Binary PCM uplink; downlink binary frames paired with response.audio.context
+ *  - Playback ACKs: chunk_played() -> playback.chunk.completed / playback.completed
+ *    and playback_stopped() -> playback.stopped
+ *  - Asynchronous set_emotion tool output + response.create without blocking audio
+ *  - 10s reply watchdog after input.transcript.done (guards silent post-barge-in)
+ *  - Ping keepalive (15s default), exponential backoff reconnect (1s..30s cap),
+ *    and caller-controlled idle disconnect.
+ */
+
+#define SVC_LIVE_DEFAULT_URL          "wss://api.mosi.cn/v1/realtime?model=moss-live-1.0"
+#define SVC_LIVE_DEFAULT_PING_MS      15000
+#define SVC_LIVE_DEFAULT_WATCHDOG_MS  10000
+
+typedef struct svc_live svc_live_t;
+
+typedef enum {
+    SVC_LIVE_STATE_DISCONNECTED = 0,
+    SVC_LIVE_STATE_CONNECTING,
+    SVC_LIVE_STATE_ATTACHING,
+    SVC_LIVE_STATE_CONFIGURING,
+    SVC_LIVE_STATE_READY,
+    SVC_LIVE_STATE_SPEAKING,
+    SVC_LIVE_STATE_RECONNECT_WAIT,
+} svc_live_state_t;
+
+typedef enum {
+    SVC_EMO_NEUTRAL = 0,
+    SVC_EMO_HAPPY,
+    SVC_EMO_SAD,
+    SVC_EMO_ANGRY,
+    SVC_EMO_SURPRISED,
+    SVC_EMO_THINKING,
+    SVC_EMO_SLEEPY,
+    SVC_EMO_LOVE,
+} svc_live_emotion_t;
+
+typedef enum {
+    SVC_LIVE_ROLE_USER = 0,
+    SVC_LIVE_ROLE_BOT,
+} svc_live_role_t;
+
+typedef struct {
+    char     run_id[80];
+    char     turn_id[32];
+    char     chunk_id[32];
+    uint32_t duration_ms;
+    uint32_t sample_rate;
+    uint16_t channels;
+    const uint8_t *pcm;
+    size_t         pcm_len;
+} svc_live_audio_chunk_t;
+
+typedef struct {
+    void (*on_state)(svc_live_state_t state, void *user_data);
+
+    void (*on_audio_started)(const char *run_id, const char *turn_id,
+                             const char *kind, void *user_data);
+
+    void (*on_audio_chunk)(const svc_live_audio_chunk_t *chunk, void *user_data);
+
+    void (*on_audio_done)(const char *run_id, const char *turn_id, void *user_data);
+
+    /**
+     * Called on `response.audio.stop` (barge-in).
+     * Return >= 0 (played_audio_ms) to let svc_live immediately send `playback.stopped`;
+     * return < 0 if the audio engine will call svc_live_playback_stopped() asynchronously.
+     */
+    int32_t (*on_audio_stop)(const char *run_id, const char *turn_id,
+                             const char *reason, void *user_data);
+
+    void (*on_interrupted)(const char *run_id, const char *turn_id,
+                           const char *reason, const char *partial_text, void *user_data);
+
+    void (*on_transcript)(svc_live_role_t role, const char *text,
+                          const char *stable_text, bool is_final, void *user_data);
+
+    void (*on_emotion)(svc_live_emotion_t emotion, const char *emotion_str,
+                       float intensity, void *user_data);
+
+    void (*on_watchdog_timeout)(void *user_data);
+
+    void (*on_error)(const char *code, const char *message, void *user_data);
+} svc_live_callbacks_t;
+
+typedef struct {
+    const char          *url;                /**< NULL -> SVC_LIVE_DEFAULT_URL */
+    const char          *api_key;            /**< NULL -> read via orb_net_get_api_key() */
+    const char          *persona_name;       /**< NULL -> "小圆" */
+    const char          *persona_prompt;     /**< NULL -> default cute desktop companion */
+    const char          *instructions;       /**< NULL -> default short reply + set_emotion */
+    bool                 auto_reconnect;     /**< Exponential backoff 1s..30s */
+    bool                 mic_enabled_on_open;/**< Send mic_state=true after media.configured */
+    uint32_t             connect_timeout_ms; /**< Default 10000 */
+    uint32_t             ping_interval_ms;   /**< Default 15000 */
+    uint32_t             reply_watchdog_ms;  /**< Default 10000 */
+    svc_live_callbacks_t cbs;
+    void                *user_data;
+} svc_live_config_t;
+
+/** Create MOSS Live client instance (does not connect until svc_live_connect). */
+svc_live_t *svc_live_create(const svc_live_config_t *cfg);
+
+/** Initiate asynchronous WebSocket connection & handshake. */
+int svc_live_connect(svc_live_t *live);
+
+/**
+ * Cleanly disconnect (close code 1000) and suppress auto-reconnect.
+ * Use this for idle timeout or leaving the MOSS screen to control billing.
+ */
+void svc_live_disconnect(svc_live_t *live);
+
+/** Disconnect and free all resources. */
+void svc_live_destroy(svc_live_t *live);
+
+/**
+ * Periodic housekeeping (call every 50-200ms from caller loop):
+ *  - 10s reply watchdog check
+ *  - 15s ping keepalive
+ *  - exponential backoff reconnect scheduling
+ */
+void svc_live_poll(svc_live_t *live);
+
+/** Send raw 16kHz mono s16le PCM uplink frame (recommended 40ms=1280B or 50ms=1600B). */
+int svc_live_send_pcm(svc_live_t *live, const uint8_t *pcm, size_t len);
+
+/** Toggle uplink microphone state (`mic_state`). */
+int svc_live_set_mic(svc_live_t *live, bool enabled);
+
+/**
+ * Report that a downlink audio chunk has finished playing out of DAC/speaker.
+ * Automatically sends `playback.completed` once `response.audio.done` has arrived
+ * and all received chunks for that `(run_id, turn_id)` have been acknowledged.
+ * `run_id` / `turn_id` may be NULL to reference the current active run.
+ */
+int svc_live_chunk_played(svc_live_t *live, const char *run_id,
+                          const char *turn_id, const char *chunk_id);
+
+/**
+ * Report that playback of `(run_id, turn_id)` was stopped (e.g. on barge-in)
+ * after `played_audio_ms` milliseconds of the in-flight chunk reached the speaker.
+ */
+int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
+                              const char *turn_id, uint32_t played_audio_ms);
+
+/** Query current state and active session ID. */
+svc_live_state_t svc_live_get_state(const svc_live_t *live);
+const char      *svc_live_get_session_id(const svc_live_t *live);
+svc_live_emotion_t svc_live_parse_emotion(const char *str);
+const char      *svc_live_emotion_name(svc_live_emotion_t emo);
+
+#ifdef __cplusplus
+}
+#endif

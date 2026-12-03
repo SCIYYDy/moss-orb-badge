@@ -5,10 +5,22 @@ set(CMAKE_C_STANDARD 11)
 set(CMAKE_C_STANDARD_REQUIRED ON)
 
 # Allow Homebrew prefix discovery on Apple Silicon macOS
-list(APPEND CMAKE_PREFIX_PATH "/opt/homebrew")
+list(APPEND CMAKE_PREFIX_PATH
+    "/opt/homebrew"
+    "/opt/homebrew/opt/libwebsockets"
+    "/opt/homebrew/opt/cjson"
+    "/opt/homebrew/opt/jpeg-turbo"
+)
 
 find_package(SDL2 REQUIRED)
 find_package(PNG REQUIRED)
+find_package(CURL REQUIRED)
+find_package(JPEG REQUIRED)
+find_package(Threads REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LWS REQUIRED libwebsockets)
+pkg_check_modules(CJSON REQUIRED libcjson)
+set(CJSON_INCLUDE_DIRS "${CJSON_INCLUDE_DIRS}" "/opt/homebrew/opt/cjson/include/cjson")
 
 # Pin LVGL version strictly to 9.5.0 (matches firmware/main/idf_component.yml).
 # Reuse firmware's managed component if already fetched; otherwise FetchContent v9.5.0.
@@ -39,30 +51,80 @@ endif()
 
 # Shared platform-independent UI library (no code duplication!)
 add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../ui" "${CMAKE_BINARY_DIR}/ui_build")
+add_subdirectory("${CMAKE_CURRENT_SOURCE_DIR}/../svc" "${CMAKE_BINARY_DIR}/svc_build")
 
 add_executable(orb_sim
     src/main.c
     src/sim_platform.c
     src/sim_png.c
     src/sim_audio.c
+    src/sim_net_cli.c
 )
 
 target_include_directories(orb_sim PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    ${LWS_INCLUDE_DIRS}
+    ${CJSON_INCLUDE_DIRS}
+    ${JPEG_INCLUDE_DIRS}
+)
+
+target_link_directories(orb_sim PRIVATE
+    ${LWS_LIBRARY_DIRS}
+    ${CJSON_LIBRARY_DIRS}
 )
 
 target_link_libraries(orb_sim PRIVATE
     orb_ui
+    orb_svc
     lvgl
     SDL2::SDL2
     PNG::PNG
+    CURL::libcurl
+    JPEG::JPEG
+    ${LWS_LIBRARIES}
+    ${CJSON_LIBRARIES}
+    Threads::Threads
+    m
+)
+
+add_executable(svc_smoke
+    tools/svc_smoke.c
+    src/sim_net.c
+    src/sim_platform.c
+)
+
+target_include_directories(svc_smoke PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    ${LWS_INCLUDE_DIRS}
+    ${CJSON_INCLUDE_DIRS}
+    ${JPEG_INCLUDE_DIRS}
+)
+
+target_link_directories(svc_smoke PRIVATE
+    ${LWS_LIBRARY_DIRS}
+    ${CJSON_LIBRARY_DIRS}
+)
+
+target_link_libraries(svc_smoke PRIVATE
+    orb_svc
+    SDL2::SDL2
+    PNG::PNG
+    CURL::libcurl
+    JPEG::JPEG
+    ${LWS_LIBRARIES}
+    ${CJSON_LIBRARIES}
+    Threads::Threads
     m
 )
 
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(orb_sim PRIVATE -Wall -Wextra -Wno-unused-parameter)
     target_compile_options(orb_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_compile_options(svc_smoke PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 
 # Unit tests for ORBM media format & platform FS (Task C)
