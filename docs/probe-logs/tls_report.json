@@ -1,0 +1,49 @@
+{
+  "host": "api.mosi.cn",
+  "idf_bundle_url": "https://raw.githubusercontent.com/espressif/esp-idf/v5.5/components/mbedtls/esp_crt_bundle/cacrt_all.pem",
+  "idf_bundle_cert_count": 150,
+  "server_chain": [
+    {
+      "subject": "/C=CN/ST=\\xE4\\xB8\\x8A\\xE6\\xB5\\xB7\\xE5\\xB8\\x82/O=\\xE4\\xB8\\x8A\\xE6\\xB5\\xB7\\xE6\\xA8\\xA1\\xE6\\x80\\x9D\\xE6\\x99\\xBA\\xE8\\x83\\xBD\\xE7\\xA7\\x91\\xE6\\x8A\\x80\\xE6\\x9C\\x89\\xE9\\x99\\x90\\xE5\\x85\\xAC\\xE5\\x8F\\xB8/CN=mosi.cn",
+      "issuer": "/C=US/O=DigiCert, Inc./CN=DigiCert Secure Site OV G2 TLS CN RSA4096 SHA256 2022 CA1",
+      "not_before": "Jan  5 00:00:00 2026 GMT",
+      "not_after": "Dec 26 23:59:59 2026 GMT",
+      "sha256_fingerprint": "57:BC:A0:4E:DE:C9:13:79:8B:D2:10:8F:CB:2A:EC:11:16:89:47:53:91:CC:76:C5:90:EB:3A:5B:7F:BA:4D:0B",
+      "san": "DNS:mosi.cn, DNS:cdn.mosi.cn, DNS:*.mosi.cn, DNS:www.mosi.cn"
+    },
+    {
+      "subject": "/C=US/O=DigiCert, Inc./CN=DigiCert Secure Site OV G2 TLS CN RSA4096 SHA256 2022 CA1",
+      "issuer": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G2",
+      "not_before": "Dec 15 00:00:00 2022 GMT",
+      "not_after": "Dec 14 23:59:59 2032 GMT",
+      "sha256_fingerprint": "7C:D6:CD:D2:5E:EE:25:12:AA:F1:41:9A:FD:44:C1:46:C4:3A:A1:09:3D:5A:60:D4:ED:39:EF:BD:DA:81:5A:D4"
+    },
+    {
+      "subject": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G2",
+      "issuer": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root CA",
+      "not_before": "Jan 18 00:00:00 2024 GMT",
+      "not_after": "Nov  9 23:59:59 2031 GMT",
+      "sha256_fingerprint": "79:D5:7B:15:DF:A6:5C:28:70:EA:FE:11:B6:37:76:59:09:CF:E9:37:B4:9C:15:CE:7F:19:40:30:CA:B3:95:AD"
+    }
+  ],
+  "exact_fingerprint_matches_in_idf_v55": [],
+  "digicert_global_roots_in_idf_v55": [
+    {
+      "subject": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root CA",
+      "sha256_fingerprint": "43:48:A0:E9:44:4C:78:CB:26:5E:05:8D:5E:89:44:B4:D8:4F:96:62:BD:26:DB:25:7F:89:34:A4:43:C7:01:61",
+      "not_after": "Nov 10 00:00:00 2031 GMT"
+    },
+    {
+      "subject": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G2",
+      "sha256_fingerprint": "CB:3C:CB:B7:60:31:E5:E0:13:8F:8D:D3:9A:23:F9:DE:47:FF:C3:5E:43:C1:14:4C:EA:27:D4:6A:5A:B1:CB:5F",
+      "not_after": "Jan 15 12:00:00 2038 GMT"
+    },
+    {
+      "subject": "/C=US/O=DigiCert Inc/OU=www.digicert.com/CN=DigiCert Global Root G3",
+      "sha256_fingerprint": "31:AD:66:48:F8:10:41:38:C7:38:F3:9E:A4:32:01:33:39:3E:3A:18:CC:02:29:6E:F9:7C:2A:C9:EF:67:31:D0",
+      "not_after": "Jan 15 12:00:00 2038 GMT"
+    }
+  ],
+  "openssl_verify_against_idf_v55_ok": true,
+  "openssl_verify_output": "/var/folders/bz/c61lbhbd3l19pc4xhrd_g2z40000gn/T/tmpzhwxuuy8/leaf.pem: OK"
+}

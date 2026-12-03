@@ -1,0 +1,230 @@
+# moss-orb-badge 云端接口实测与固件接入备忘
+
+本文档记录在 macOS 上使用 `tools/probe/` 对 MOSS 三条云端接口与 `moss-tts-1.5-flash` 合成接口的实测结果、真实报文（已脱敏）、时延基线、TLS 证书链核对及 ESP32-S3 固件建议参数。
+
+> 实测日期：2026-12-03  
+> 原始脱敏日志目录：`docs/probe-logs/`
+
+---
+
+## 1. 接口连通性总览
+
+| 能力 | 模型 / 接口 | 实测结果 | 备注 |
+| --- | --- | --- | --- |
+| 实时语音对话 (WSS) | `moss-live-1.0` (`wss://api.mosi.cn/v1/realtime?model=moss-live-1.0`) | **可连通并正常工作** | 虽然 `GET /v1/models` 列表未返回 `moss-live-1.0`，但该 Key 实际有权限直连并完成多轮语音对话、函数工具调用与打断停播。 |
+| 实时会议转写 (WSS) | `moss-transcribe-diarize-flash-2026-09-02` (`wss://api.mosi.cn/v1/audio/transcriptions/realtime`) | **可连通并正常工作** | 支持说话人分离与 `partial`/`done` 增量更新；`session.stop` 不得携带 `event_id`。 |
+| 会议纪要总结 (HTTPS) | `nex-n2.6` (`https://api.mosi.cn/v1/chat/completions`) | **可连通并正常工作** | 实际解析快照为 `nex-n2.6-2026-11-05`；默认启用推理（`reasoning_content` 先于 `content` 输出）。 |
+| 语音合成辅助 (HTTPS) | `moss-tts-1.5-flash` (`GET /v1/audio/voices`, `POST /v1/audio/voices/warmup`, `POST /v1/audio/speech`) | **可连通并正常工作** | 预热与流式 PCM 合成均成功；流式 PCM 头返回采样率/声道/位深。 |
+
+---
+
+## 2. 实测协议细节与文档差异（以实测为准）
+
+### 2.1 MOSS Live (`wss://api.mosi.cn/v1/realtime?model=moss-live-1.0`)
+
+1. **`GET /v1/models` 未列出但可直接连接**：当前 Key 的 `/v1/models` 返回 15 个模型（含 `nex-n2.6`、`moss-transcribe-diarize-flash-2026-09-02`、`moss-tts-1.5-flash`），不包含 `moss-live-1.0`，但 WSS 握手与 `attach_session` 直接成功。
+2. **下行 16kHz PCM 配置与响应**：
+   - 发送 `media.configure` 请求下行 `pcm16 / 16000Hz` 后，`media.configured` 实测返回：
+     - `profile`: `"custom"`
+     - `output_audio`: `{"channels": 1, "format": "pcm16", "framing": "s16le", "sample_rate": 16000}`
+     - `input_audio`: `{"channels": 1, "format": "pcm16", "framing": "s16le", "sample_rate": 16000}`
+     - `playback`: `"client"`
+     - 即使请求未开启视频，服务端仍会附带默认 `video` 抽帧参数（`interval_ms: 1000, jpeg_quality: 0.75, max_long_side: 512`）。
+3. **工具调用 (`set_emotion`) 并不阻塞语音启动**：
+   - 在指令中要求“每次回复前先调用 `set_emotion`”时，服务端先发出 `response.audio.started` 和前几包音频，约 250ms 后才在同一个 `run_id` 上下发 `response.function_call_arguments.done` 与 `response.done`（`output[].type == "function_call"`）。
+   - 客户端回传 `conversation.item.create`（`function_call_output`）→ 收到 `conversation.item.created` → 发送 `response.create` 后，**原 `run_id` 继续顺畅播完后续音频直至 `response.audio.done` 和 `response.ended`**，未新建第二条 `run_id`，也没有明显卡顿语音流。
+   - 因此 ESP32 固件应当把 `set_emotion` 当作**异步并行的 UI 表情驱动信号**：收到 `response.function_call_arguments.done` 时立即更新屏幕表情，同时尽快回传 `function_call_output` 与 `response.create`，不要阻塞音频播放队列。
+4. **未在公开文档中详细列出的 `kind` 字段与 `backchannel`**：
+   - `response.audio.started` 的 `data` 实测携带 `kind` 字段，例如 `"kind": "speech"`，以及短停顿附和时的 `"kind": "backchannel"`（实测对应文本 `"嗯"`）。
+   - `input.transcript.updated` 的 `data` 实测同时携带 `"stable_text"`、`"text"` 和 `"turn"`。
+5. **打断 (`barge-in`) 实测现象与风险**：
+   - 模型说话期间继续上传用户语音，服务端正确触发 `input.speech.started` → `response.audio.stop`（`reason: "barge-in"`）→ 客户端清空队列并回复 `playback.stopped`（带 `played_audio_ms`）→ 服务端返回 `response.interrupted`（`reason: "barge-in"`）并正常完成新语音的 `input.transcript.done`。
+   - **重要实测问题**：在两次测试中，打断触发后新语音的 `input.transcript.done` 虽正常到达，但随后 27 秒内服务端未再主动下发新一轮 `response.audio.started`（无任何 `error` 帧）。固件在收到打断后新语句的 `input.transcript.done` 时，必须设置**回复等待看门狗（如 8–10s）**，超时无响应则恢复空闲或提示用户重试，切勿死等。
+
+#### MOSS Live 实测报文样例（已脱敏）
+
+```json
+// 1) 握手头（脱敏）
+// Authorization: Bearer <REDACTED>
+
+// 2) Client -> Server: attach_session
+{"action": "attach_session", "session_id": null}
+
+// 3) Server -> Client: session_attached
+{"action": "session_attached", "data": {"delegation": "none", "memory_scope": "session", "session_id": "d575916b-db46-4bd6-a083-0c049620d598"}}
+
+// 4) Client -> Server: session.update (节选)
+{"action": "session.update", "session": {"persona": {"name": "小圆", "prompt": "..."}, "instructions": "...", "tools": [{"type": "function", "name": "set_emotion", "parameters": {"type": "object", "properties": {"emotion": {"type": "string", "enum": ["happy", "sad", "angry", "surprised", "thinking", "sleepy", "love", "neutral"]}, "intensity": {"type": "number", "minimum": 0.0, "maximum": 1.0}}, "required": ["emotion", "intensity"]}, "execution_mode": "sync"}]}}
+
+// 5) Server -> Client: session.updated
+{"action": "session.updated", "data": {"error": "", "tools": ["set_emotion"]}}
+
+// 6) Client -> Server: media.configure (下行 16kHz PCM16)
+{"action": "media.configure", "output_audio": {"format": "pcm16", "sample_rate": 16000}, "input_audio": {"format": "pcm16"}, "playback": "client"}
+
+// 7) Server -> Client: media.configured
+{"action": "media.configured", "data": {"available": {"input_audio": ["pcm16", "opus"], "output_audio": ["pcm16", "opus", "mp3"], "profiles": ["low", "standard"], "video_codecs": ["vp9", "vp8", "h264"]}, "error": "", "input_audio": {"channels": 1, "format": "pcm16", "framing": "s16le", "sample_rate": 16000}, "output_audio": {"channels": 1, "format": "pcm16", "framing": "s16le", "sample_rate": 16000}, "playback": "client", "profile": "custom", "video": {"interval_ms": 1000, "jpeg_quality": 0.75, "max_long_side": 512}}}
+
+// 8) Server -> Client: 音频块前置上下文（紧跟一条 Binary PCM 帧）
+{"action": "response.audio.context", "data": {"chunk_id": "1", "duration_ms": 100, "run_id": "run-c4f96e43-fd48-43c9-9af5-3bcaf28fee2d", "turn_id": "2"}}
+// [Binary Frame: 3200 bytes = 100ms 16kHz mono s16le PCM]
+
+// 9) Server -> Client: 工具调用 + Client 回执
+{"action": "response.function_call_arguments.done", "data": {"arguments": "{\"emotion\": \"happy\", \"intensity\": 0.7}", "call_id": "call_f8e81391376f4d399e28e835", "item_id": "item_call_f8e81391376f4d399e28e835", "name": "set_emotion", "output_index": 0, "response_id": "run-c4f96e43-fd48-43c9-9af5-3bcaf28fee2d", "type": "response.function_call_arguments.done"}}
+{"action": "conversation.item.create", "item": {"type": "function_call_output", "call_id": "call_f8e81391376f4d399e28e835", "output": "{\"status\": \"applied\", \"emotion\": \"happy\", \"intensity\": 0.7}"}}
+{"action": "conversation.item.created", "data": {"item": {"call_id": "call_f8e81391376f4d399e28e835", "id": "item_call_f8e81391376f4d399e28e835", "type": "function_call_output"}, "type": "conversation.item.created"}}
+{"action": "response.create", "response": {"call_ids": ["call_f8e81391376f4d399e28e835"]}}
+
+// 10) Client 播放回执
+{"action": "playback.chunk.completed", "run_id": "run-c4f96e43-fd48-43c9-9af5-3bcaf28fee2d", "turn_id": "2", "chunk_id": "1"}
+{"action": "playback.completed", "run_id": "run-c4f96e43-fd48-43c9-9af5-3bcaf28fee2d", "turn_id": "2"}
+
+// 11) 打断停播
+{"action": "response.audio.stop", "data": {"reason": "barge-in", "run_id": "run-03f4951d-606b-4cfe-822f-4591decb7ef8", "turn_id": "4"}}
+{"action": "playback.stopped", "run_id": "run-03f4951d-606b-4cfe-822f-4591decb7ef8", "turn_id": "4", "played_audio_ms": 60}
+{"action": "response.interrupted", "data": {"reason": "barge-in", "run_id": "run-03f4951d-606b-4cfe-822f-4591decb7ef8", "text": "那我再", "turn_id": "4"}}
+```
+
+---
+
+### 2.2 实时转写 (`moss-transcribe-diarize-flash-2026-09-02`)
+
+1. **`session.stop` 严格禁止多余字段**：
+   - 文档第 3 节（旧 playground 文档）写的 `{"type":"session.stop","event_id":"client-stop-1"}` 在第 5 节的 `moss-transcribe-diarize-flash-2026-09-02` 上会直接触发服务端关闭：`code=1002, reason="invalid client event"`，导致末尾约 8 秒音频丢失且收不到 `session.completed`。
+   - 必须发送纯 `{"type":"session.stop"}`（不带 `event_id`），此时服务端补发完末尾分段的 `done`，再返回 `transcript.done` 与 `session.completed` 并以 `1000` 正常关闭。
+2. **说话人标签与 `speaker_status` 实测行为**：
+   - 每个分段的 `partial` 前 1–2 个 `revision` 通常不含 `speaker` 字段，到 `revision >= 3` 时才开始给出临时 `speaker`，且中途可能变化（本次实测观测到 `seg_0004`、`seg_0009` 从 `S03` 修正为 `S01`）。
+   - `transcript.segment.done` 可能**同时包含 `speaker` 和 `"speaker_status": "unresolved"`**（例如短句 `seg_0007`），不能假设 `speaker_status == "unresolved"` 时就一定没有 `speaker` 字段；两人对话在短插句处也可能出现临时 `S03`。
+
+#### 实时转写实测报文样例
+
+```json
+// session.created
+{"type": "session.created", "session_id": "session_b2bb4b0a-a592-46b3-acd5-c78983976732", "task_id": "b2bb4b0a-a592-46b3-acd5-c78983976732", "model": "moss-transcribe-diarize-flash-2026-09-02", "input_audio_format": {"encoding": "pcm16", "sample_rate": 16000, "channels": 1, "byte_order": "little_endian"}}
+
+// transcript.segment.partial (早期 revision 无 speaker)
+{"type": "transcript.segment.partial", "segment_id": "seg_0001", "revision": 1, "start": 0, "end": 0.96, "text": "大家好。"}
+
+// transcript.segment.done
+{"type": "transcript.segment.done", "segment_id": "seg_0001", "start": 0, "end": 5.36, "text": "大家好，今天同步一下Orb Badge桌面小圆屏项目第一阶段的进展。", "speaker": "S01"}
+
+// transcript.segment.done (带 unresolved 标记但仍有 speaker)
+{"type": "transcript.segment.done", "segment_id": "seg_0007", "start": 30.7700625, "end": 35.9700625, "text": "本地只保留最近五场季奥MarkDown，通过热点网页扫码", "speaker": "S03", "speaker_status": "unresolved"}
+
+// Client -> Server: session.stop (不可带 event_id)
+{"type": "session.stop"}
+
+// transcript.done & session.completed
+{"type": "transcript.done", "segment_count": 15, "duration_seconds": 65.88, "usage": {"billable_audio_seconds": 65.88, "inference_audio_seconds": 806.6059375, "invocation_count": 148}}
+{"type": "session.completed", "session_id": "session_b2bb4b0a-a592-46b3-acd5-c78983976732", "task_id": "b2bb4b0a-a592-46b3-acd5-c78983976732"}
+```
+
+---
+
+### 2.3 文本总结 (`nex-n2.6`)
+
+- 实际模型快照：`nex-n2.6-2026-11-05`。
+- 即使设置 `reasoning_effort: "low"`，模型仍会先输出较长的 `reasoning_content`（本次流式测试中约占 19.9 秒才开始吐出正文 `delta.content`）。
+- 流式模式下必须设置 `stream_options: {"include_usage": true}`，末尾在 `[DONE]` 前会出现一条 `choices: []` 的独立 `usage` 分片。
+
+---
+
+## 3. MOSS Live 下行音频分块字节分布
+
+以 `output_audio: {"format": "pcm16", "sample_rate": 16000}`（16kHz 单声道 s16le，32,000 bytes/s，即 32 bytes/ms）实测两次，第二次完整三轮（总计 201 个二进制帧、564,384 bytes、17.637 秒音频）分布如下：
+
+| 指标 | 实测值 |
+| --- | --- |
+| 总帧数 | 201 帧 |
+| 最小字节数 | 116 bytes（首次探测最小 72 bytes） |
+| 最大字节数 | **3,200 bytes**（对应 100.0 ms） |
+| 均值 | 2,807.9 bytes（约 87.7 ms） |
+| 中位数 | **3,200 bytes**（100.0 ms） |
+| 3,200 bytes 占比 | **166 / 201（82.6%）** |
+| 尾包 / 非整百毫秒包 | 35 帧（分布在 116–2,616 bytes，均为偶数） |
+
+> 规律：服务端将稳态分块封顶在 **100 ms（3,200 bytes @ 16kHz PCM16）**，并在句首/句尾或打断边界产生小分片；每帧前必有一条 `response.audio.context` 携带 `chunk_id` 与 `duration_ms`。
+
+---
+
+## 4. 实测时延数据表
+
+| 接口 / 指标 | 实测数值 | 说明 |
+| --- | --- | --- |
+| **MOSS Live (`moss-live-1.0`)** | | |
+| WSS 建连 → `session_attached` | 477 ms | 含 TLS 握手 + `attach_session` RTT |
+| Turn 1 用户说完 → 首个音频帧 | **1,318.0 ms** | 首次探测为 1,421.5 ms（含云端 VAD 尾静音判停约 480–570 ms） |
+| Turn 1 用户说完 → `set_emotion` 工具调用 | **1,567.0 ms** | 首次探测为 1,761.9 ms |
+| Turn 1 用户说完 → 首个文本输出 | **1,661.7 ms** | 首次探测为 1,903.5 ms |
+| **实时转写 (`moss-transcribe-diarize-flash-2026-09-02`)** | | |
+| 首包音频 → 首个 `partial` | **1,087.8 ms** | 50 ms 分片实时发送 |
+| 首包音频 → 首个 `done` | **6,323.4 ms** | 首句结束约 5.36s + 约 0.96s 判停 |
+| `session.stop` → `session.completed` | **536.2 ms** | 含末尾片段 flush |
+| 65.88s 音频端到端总耗时 | **66.659 s** | 几乎零积压 |
+| **会议纪要 (`nex-n2.6`)** | | |
+| 非流式总耗时 | **27,579.8 ms** | `prompt=565`, `completion=2802` (`reasoning=2096`), `total=3367` |
+| 流式首块延迟 (TTFT, 含思考) | **629.1 ms** | 首个 `delta.reasoning_content` |
+| 流式正文首字延迟 (TTFT, `content`) | **19,928.8 ms** | 思考完成后才出正文 |
+| 流式总耗时 | **23,935.0 ms** | 561 chunks; `prompt=565`, `completion=1971` (`reasoning=1265`), `total=2536` |
+| **TTS (`moss-tts-1.5-flash`, 48kHz stereo PCM)** | | |
+| 首字节延迟 (TTFB) | 约 400–800 ms | 详见 `docs/probe-logs/tts_gen.jsonl` |
+
+---
+
+## 5. 错误与关闭码记录
+
+| 接口 | 触发条件 / 实测场景 | 观测到的错误 / 关闭码 |
+| --- | --- | --- |
+| 实时转写 WSS | `session.stop` 携带了 `"event_id": "client-stop-1"` | WebSocket Close **`1002`** (`invalid client event`)，未收到 `transcript.done` / `session.completed`。 |
+| 实时转写 WSS | 正常发送 `{"type":"session.stop"}` 并等待收尾 | 收到 `transcript.done` → `session.completed` → WebSocket 正常关闭。 |
+| 实时转写 WSS | 单帧超过 64 KiB 或非法 JSON/PCM | 文档规定：`1009`（消息过大）、`1002`（格式非法）、`1011`（服务端失败 + `error` 事件）。 |
+| MOSS Live WSS | 正常结束调用 `ws.close(1000)` | 正常关闭；文档规定：首包非 `attach_session` 返回 `error(invalid_request)` 并 `1008` 关闭；并发满/维护返回 `1013`（`Session limit` / `Server draining`）。 |
+
+---
+
+## 6. TLS 证书链与 ESP-IDF v5.5 兼容性结论
+
+使用 `openssl s_client -showcerts -connect api.mosi.cn:443 -servername api.mosi.cn` 实测抓链并与 ESP-IDF v5.5 官方根证书包（`components/mbedtls/esp_crt_bundle/cacrt_all.pem`，共 150 张根证书）比对：
+
+1. **服务端下发链（共 3 级）**：
+   - Depth 0：`CN=mosi.cn`，SAN 覆盖 `mosi.cn, *.mosi.cn, cdn.mosi.cn, www.mosi.cn`，有效期 `2026-01-05` 至 `2026-12-26`。
+   - Depth 1：`CN=DigiCert Secure Site OV G2 TLS CN RSA4096 SHA256 2022 CA1`，由 `DigiCert Global Root G2` 签发，有效期至 `2032-12-14`。
+   - Depth 2：`CN=DigiCert Global Root G2`（由 `DigiCert Global Root CA` 交叉签名的过渡证书，SHA256 `79:D5:7B:...`，有效期至 `2031-11-09`）。
+2. **ESP-IDF v5.5 默认 `esp_crt_bundle` 核对结论**：
+   - IDF v5.5 `Kconfig` 默认开启 `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y` 与 `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y`（打包 `cacrt_all.pem`）。
+   - `cacrt_all.pem` 中**同时包含**自签名根证书 **`DigiCert Global Root G2`**（SHA256 `CB:3C:CB:B7:...`，有效期至 `2038-01-15`）以及 **`DigiCert Global Root CA`**（SHA256 `43:48:A0:E9:...`，有效期至 `2031-11-10`）。
+   - 使用 `openssl verify -CAfile cacrt_all.pem` 验证服务端链返回 **`OK`**。
+   - **结论**：ESP32-S3 固件保持默认的 `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y` + `esp_crt_bundle_attach` 即可直接通过 `api.mosi.cn` 的 TLS 校验，**无需**硬编码或额外内置自定义 PEM（但务必在固件连接云端前通过 SNTP 校时，否则证书有效期校验会失败）。
+
+---
+
+## 7. 给 ESP32-S3 固件的建议参数
+
+1. **音频分块大小（上行 / 下行）**：
+   - 上行（Live & ASR）：固定 **16kHz / 单声道 / s16le**。推荐 **40 ms/帧（1,280 bytes PCM）** 或 **50 ms/帧（1,600 bytes PCM）**。
+     - Live 直接发 Binary 帧（1,280 bytes）；
+     - ASR 需 Base64 后包装 JSON 文本帧（1,600 bytes PCM → ~2,136 字符 Base64 → JSON 约 2.2 KiB，远低于 64 KiB 限制，适合 ESP32 WebSocket 客户端分片缓冲）。
+   - 下行（Live）：配置 `output_audio: {"format": "pcm16", "sample_rate": 16000}`，服务端主流块为 **3,200 bytes（100 ms）**，单包最大按 **4,096 bytes** 预留接收缓冲区。
+2. **环形缓冲 / 播放队列大小（PSRAM / DMA）**：
+   - 下行每块最多 100 ms（3.2 KB），服务端会突发连续推送 4–10 块（实测首次突推 4 块 = 400 ms，后续一次突发可达 10–30 块）。
+   - 建议下行播放队列至少预留 **64–128 KB**（约 2–4 秒 16kHz PCM16），按 `chunk_id` 与字节数绑定环形缓冲区偏移，播完一块（精确消耗完对应字节）立即发 `playback.chunk.completed`；I2S DMA 缓冲用 8×512B（~4 KB）即可。
+   - 上行采集环形缓冲建议 **16 KB**（500 ms），防止 Wi-Fi 短暂抖动丢帧。
+3. **超时设置**：
+   - TLS/WS 建连超时：`10 s`。
+   - Live 空闲/保活：发送 `{"action": "ping", "timestamp": ...}`，周期 **15–20 s**；`input.transcript.done` 后若超过 **10 s** 无 `response.audio.started`（含打断后异常静默场景），重置语音状态机为 Idle。
+   - `nex-n2.6` 纪要 HTTP 请求：**务必开启 `stream: true`**，单块读取超时（`timeout_ms`）设为 **30 s**，总超时 **90–120 s**（因为模型会先进行约 15–20 s 的推理思考再输出正文；非流式同样需要至少 60 s 以上超时）。
+4. **重连策略**：
+   - Live：保存 `session_attached.data.session_id`；遇到非主动断线（或 `1013`）时采用指数退避（1s → 2s → 4s → 8s，上限 30s），重连后先尝试 `{"action": "attach_session", "session_id": "<saved>"}`，若返回失效错误再以 `session_id: null` 新建会话；**重连后必须重新发送 `session.update`（如需要）和 `media.configure` + `mic_state`**。
+   - ASR：服务端明确不承诺断线续传；重连视为新会话，本地用递增 `segment_id` 偏移拼接已确认文本，避免覆盖旧会议内容。
+   - 注意 Live 单连接最长 60 分钟且按连接时长计费（¥0.15/分钟）：固件仅在用户进入语音对话页/按住或开启对话模式时建立连接，退回表盘/待机或超过空闲阈值（例如 60s 无交互）应主动 `ws.close(1000)` 省钱。
+5. **打断处理（Barge-in）**：
+   - 收到 `response.audio.stop`（匹配当前 `run_id`/`turn_id`）时：
+     1. 立即停止当前 I2S/播放队列并丢弃该 `run_id` 未播音频；
+     2. 若当前队首 chunk 正在播放中，计算已送入 DAC 播放完的毫秒数 `played_audio_ms`（未开始填 `0`）；已完整播完的 chunk 需先发过 `playback.chunk.completed`；
+     3. 立即发送 `playback.stopped`；
+     4. 收到 `response.interrupted` 后清理本轮状态，继续保持上行麦克风流，等待下一轮回复（配合 10s 看门狗防静默）。
+6. **情绪事件处理 (`set_emotion`)**：
+   - 收到 `response.function_call_arguments.done`（按 `call_id` 去重，忽略 `response.done` 中的重复项）：
+     1. 立刻解析 `arguments` 中的 `emotion`（8 选 1）与 `intensity`（0–1），向 LVGL UI 任务投递表情切换事件（不阻塞 WS 收包线程）；
+     2. 立即回传 `conversation.item.create`（`type: "function_call_output"`）；
+     3. 收到 `conversation.item.created` 后立即回传 `response.create`（`call_ids: [call_id]`）。

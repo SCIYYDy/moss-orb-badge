@@ -7,3 +7,8 @@ tools/fonts/.cache/
 __pycache__/
 *.pyc
 .env
+tools/probe/.venv/
+tools/probe/audio/
+*.wav
+*.pcm
+*.mp3

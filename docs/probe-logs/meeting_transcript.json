@@ -1,0 +1,189 @@
+{
+  "session_id": "session_b2bb4b0a-a592-46b3-acd5-c78983976732",
+  "task_id": "b2bb4b0a-a592-46b3-acd5-c78983976732",
+  "audio_duration_s": 65.88,
+  "speakers": [
+    "S01",
+    "S02",
+    "S03"
+  ],
+  "segments_count": 15,
+  "segments": [
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0001",
+      "start": 0,
+      "end": 5.36,
+      "text": "大家好，今天同步一下Orb Badge桌面小圆屏项目第一阶段的进展。",
+      "speaker": "S01",
+      "_rx_t_rel_s": 6.5952
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0002",
+      "start": 6.0300625,
+      "end": 11.9800625,
+      "text": "王威Sherry ESP32-S3原品版，预计周五到货",
+      "speaker": "S02",
+      "_rx_t_rel_s": 12.664
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0003",
+      "start": 12.2300625,
+      "end": 15.6500625,
+      "text": "到货后我第一时间焊接调试麦克风和功放。",
+      "speaker": "S02",
+      "_rx_t_rel_s": 17.4442
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0004",
+      "start": 16.3300625,
+      "end": 21.9500625,
+      "text": "设备端存储有限，需要定一下本地缓存策略，同时确定接口",
+      "speaker": "S01",
+      "_rx_t_rel_s": 22.6492
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0005",
+      "start": 21.9500625,
+      "end": 23.3100625,
+      "text": "验证的格式标准。",
+      "speaker": "S01",
+      "_rx_t_rel_s": 25.8993
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0006",
+      "start": 23.9700625,
+      "end": 29.9700625,
+      "text": "音频固定用十六千赫兹单声道十六位小端PCM",
+      "speaker": "S02",
+      "_rx_t_rel_s": 30.9388
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0007",
+      "start": 30.7700625,
+      "end": 35.9700625,
+      "text": "本地只保留最近五场季奥MarkDown，通过热点网页扫码",
+      "speaker": "S03",
+      "speaker_status": "unresolved",
+      "_rx_t_rel_s": 36.5944
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0008",
+      "start": 36.0400625,
+      "end": 36.5000625,
+      "text": "下载",
+      "speaker": "S01",
+      "speaker_status": "unresolved",
+      "_rx_t_rel_s": 43.1068
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0009",
+      "start": 37.1600625,
+      "end": 42.4600625,
+      "text": "那就正式定下来，按最近五场滚动保留。下周三前我确认表情和原",
+      "speaker": "S01",
+      "_rx_t_rel_s": 43.1066
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0010",
+      "start": 42.4600625,
+      "end": 45.7800625,
+      "text": "全屏UI，你下周一前提交接口实测文档。",
+      "speaker": "S01",
+      "_rx_t_rel_s": 48.0636
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0011",
+      "start": 46.3800625,
+      "end": 51.5000625,
+      "text": "没问题，下周一中午前提交仓库，咱们下周三再碰一次联调。",
+      "speaker": "S02",
+      "_rx_t_rel_s": 52.2232
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0012",
+      "start": 51.5000625,
+      "end": 51.8200625,
+      "text": "细节。",
+      "speaker": "S03",
+      "speaker_status": "unresolved",
+      "_rx_t_rel_s": 59.2159
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0013",
+      "start": 52.5300625,
+      "end": 58.5300625,
+      "text": "另外记得把TOS跟证书和断线重连策略也写进文档，方便后面写故事",
+      "speaker": "S03",
+      "speaker_status": "unresolved",
+      "_rx_t_rel_s": 59.2155
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0014",
+      "start": 58.5300625,
+      "end": 60.3700625,
+      "text": "附件代码时，直接参考",
+      "speaker": "S01",
+      "_rx_t_rel_s": 65.6514
+    },
+    {
+      "type": "transcript.segment.done",
+      "segment_id": "seg_0015",
+      "start": 61.0300625,
+      "end": 65.8600625,
+      "text": "好的，今天下午就把证书链核对清楚，没别的问题就先散会吧。",
+      "speaker": "S03",
+      "speaker_status": "unresolved",
+      "_rx_t_rel_s": 66.3929
+    }
+  ],
+  "transcript_lines": [
+    "[S01 0.00-5.36s] 大家好，今天同步一下Orb Badge桌面小圆屏项目第一阶段的进展。",
+    "[S02 6.03-11.98s] 王威Sherry ESP32-S3原品版，预计周五到货",
+    "[S02 12.23-15.65s] 到货后我第一时间焊接调试麦克风和功放。",
+    "[S01 16.33-21.95s] 设备端存储有限，需要定一下本地缓存策略，同时确定接口",
+    "[S01 21.95-23.31s] 验证的格式标准。",
+    "[S02 23.97-29.97s] 音频固定用十六千赫兹单声道十六位小端PCM",
+    "[S03 30.77-35.97s] 本地只保留最近五场季奥MarkDown，通过热点网页扫码",
+    "[S01 36.04-36.50s] 下载",
+    "[S01 37.16-42.46s] 那就正式定下来，按最近五场滚动保留。下周三前我确认表情和原",
+    "[S01 42.46-45.78s] 全屏UI，你下周一前提交接口实测文档。",
+    "[S02 46.38-51.50s] 没问题，下周一中午前提交仓库，咱们下周三再碰一次联调。",
+    "[S03 51.50-51.82s] 细节。",
+    "[S03 52.53-58.53s] 另外记得把TOS跟证书和断线重连策略也写进文档，方便后面写故事",
+    "[S01 58.53-60.37s] 附件代码时，直接参考",
+    "[S03 61.03-65.86s] 好的，今天下午就把证书链核对清楚，没别的问题就先散会吧。"
+  ],
+  "transcript_done": {
+    "type": "transcript.done",
+    "segment_count": 15,
+    "duration_seconds": 65.88,
+    "usage": {
+      "billable_audio_seconds": 65.88,
+      "inference_audio_seconds": 806.6059375,
+      "invocation_count": 148
+    }
+  },
+  "latencies": {
+    "first_audio_to_first_partial_ms": 1087.8,
+    "first_audio_to_first_done_ms": 6323.4,
+    "stop_to_session_completed_ms": 536.2,
+    "end_to_end_total_s": 66.659
+  },
+  "errors": [],
+  "log_path": "docs/probe-logs/asr_probe.jsonl",
+  "transcript_path": "docs/probe-logs/meeting_transcript.json"
+}
