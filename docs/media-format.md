@@ -37,8 +37,8 @@
   "created": "2026-12-03T15:20:00+08:00",
   "fx": {
     "enabled": true,
-    "wind":    {"on": true, "mode": "field|row", "amp": 4, "wavelength": 150, "speed": 0.8, "anchor": 0.6},
-    "ribbons": {"on": true, "amp": 8, "radius": 28, "wavelength": 120, "speed": 1.6,
+    "wind":    {"on": false, "mode": "field|row", "amp": 4, "wavelength": 150, "speed": 0.8, "anchor": 0.6},
+    "ribbons": {"on": true, "algo": "v5", "feather": 1.5, "amp": 8, "radius": 12, "wavelength": 200, "speed": 0.5,
                 "strokes": [[[218,109],[273,127],[364,105],[452,134]]]},
     "sheen":   {"on": true, "style": "holo|gold|white", "strength": 0.26, "width": 0.45, "gyro": true, "auto": true},
     "fog":     {"on": true, "density": 0.5, "color": "#fff6ec"},
@@ -48,6 +48,7 @@
 }
 ```
 
+- 上面的数值就是唯一默认值（2026-12-03 主人定稿，不向用户开放调参）。风格预设只决定提示词、调色和粒子种类与颜色，不带飘动参数。以 `orb_media_fx_defaults()` 为准。
 - 笔画坐标是**屏幕坐标**（466×466，左上角为原点）。第一个点是根部，固定不动；最后一个点是末端，摆幅最大。
 - 缺失的字段按各项默认值处理。解析器必须忽略未知字段，以便以后扩展。
 - 修改动效参数或笔画时只重写元数据（重写整个文件即可，帧数据原样拷贝）。
