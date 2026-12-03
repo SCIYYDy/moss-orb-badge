@@ -82,7 +82,8 @@ flowchart LR
 - `firmware/`：ESP-IDF v5.5.5 固件工程（目标芯片 `esp32s3`，基于官方 BSP `waveshare/esp32_s3_touch_amoled_1_75c`）
 - `ui/`：与平台无关的 LVGL 9 界面代码，固件与 macOS 模拟器共用
 - `sim/`：macOS SDL 模拟器
-- `tools/`：接口验证与辅助脚本
+- `assets/`：合成提示音等共享素材
+- `tools/`：字体与音效生成、接口验证脚本
 - `docs/`：设计与联调记录
 
 ---

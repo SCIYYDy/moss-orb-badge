@@ -1,0 +1,69 @@
+# moss-orb-badge Phase 1 Automated Screenshot Script
+# Run with: ./sim/build/orb_sim --script sim/scripts/p1_capture.txt --out docs/screenshots/p1
+
+# Wait for initial render settle
+wait 64
+
+# 1. Home position 0: MOSS
+shot 01_home_0_moss.png
+
+# 2. Left-swipe transition (4 frames: start -> mid -> late -> settled on pos 1: 电子挂画)
+down 360 233
+wait 16
+drag_to 288 233 64
+shot 06_swipe_left_1_start.png
+drag_to 190 233 80
+shot 07_swipe_left_2_mid.png
+drag_to 96 233 80
+shot 08_swipe_left_3_late.png
+up
+wait 460
+shot 09_swipe_left_4_settled.png
+shot 02_home_1_frame.png
+
+# 3. Swipe left to Home position 2: 电子沙漏
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+shot 03_home_2_hourglass.png
+
+# 4. Enter 电子沙漏, then right-swipe back (3 frames: entered -> mid right-swipe -> returned Home)
+tap 233 233 64
+wait 460
+shot 10_app_back_1_entered.png
+
+down 36 233
+wait 16
+drag_to 216 233 128
+shot 11_app_back_2_dragging.png
+drag_to 320 233 64
+up
+wait 340
+shot 12_app_back_3_returned.png
+
+# 5. Swipe left to Home position 3: 贪吃蛇
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+shot 04_home_3_snake.png
+
+# 6. Swipe left to Home position 4: 会议纪要
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+shot 05_home_4_meeting.png
+
+# 7. Swipe left once more (cyclic wrap back to MOSS), tap to enter MOSS, then press H (PWR) to return Home
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+tap 233 233 64
+wait 460
+shot 13_app_moss_before_h.png
+key H
+wait 460
+shot 14_pwr_h_home.png

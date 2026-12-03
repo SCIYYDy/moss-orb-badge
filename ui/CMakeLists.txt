@@ -1,0 +1,29 @@
+set(ORB_UI_SRCS
+    "orb_theme.c"
+    "orb_feedback.c"
+    "orb_orb_art.c"
+    "orb_launcher.c"
+    "orb_app.c"
+    "apps/orb_apps.c"
+    "apps/orb_app_moss.c"
+    "apps/orb_app_frame.c"
+    "apps/orb_app_hourglass.c"
+    "apps/orb_app_snake.c"
+    "apps/orb_app_meeting.c"
+    "fonts/orb_font_ui_20.c"
+    "fonts/orb_font_ui_26.c"
+    "fonts/orb_font_ui_36.c"
+    "fonts/orb_font_display_76.c"
+)
+
+if(ESP_PLATFORM)
+    idf_component_register(
+        SRCS ${ORB_UI_SRCS}
+        INCLUDE_DIRS "."
+        REQUIRES lvgl
+    )
+else()
+    add_library(orb_ui STATIC ${ORB_UI_SRCS})
+    target_include_directories(orb_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(orb_ui PUBLIC lvgl)
+endif()

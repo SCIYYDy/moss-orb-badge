@@ -1,0 +1,188 @@
+#include "orb_hal.h"
+#include "orb_platform.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#include <string.h>
+#include <time.h>
+
+static const char *TAG = "orb_hal";
+static const char *ORB_NVS_NS = "orb";
+
+esp_err_t orb_hal_init(void)
+{
+    /* 1. Initialize NVS for KV storage */
+    esp_err_t ret = nvs_flash_init();
+    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ret = nvs_flash_init();
+    }
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "nvs_flash_init failed: %s", esp_err_to_name(ret));
+        return ret;
+    }
+
+    /* 2. Display + Touch (also brings up shared BSP I2C1 bus) */
+    ret = orb_hal_display_init();
+    if (ret != ESP_OK) {
+        return ret;
+    }
+
+    /* 3. Secondary peripherals (non-fatal if absent/unpowered during bring-up) */
+    if (orb_hal_power_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without AXP2101 telemetry");
+    }
+    if (orb_hal_imu_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without QMI8658 IMU");
+    }
+    if (orb_hal_buttons_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without GPIO buttons");
+    }
+    if (orb_hal_audio_init() != ESP_OK) {
+        ESP_LOGW(TAG, "Continuing without audio codecs");
+    }
+
+    return ESP_OK;
+}
+
+/* ---- Implementation of ui/orb_platform.h ---- */
+
+bool orb_platform_imu_read(orb_imu_data_t *out)
+{
+    return orb_hal_imu_read(out);
+}
+
+bool orb_platform_btn_poll(orb_btn_event_t *out)
+{
+    return orb_hal_buttons_poll(out);
+}
+
+void orb_platform_play_sound(orb_sound_id_t sound)
+{
+    /* Short 10-40ms tactile-replacement acoustic cues; Phase 2+ can stream assets/sfx/fb_wav files */
+    switch (sound) {
+        case ORB_SOUND_TICK:    orb_hal_audio_play_tone(1350, 22); break;
+        case ORB_SOUND_SUCCESS: orb_hal_audio_play_tone(1046, 38); break;
+        case ORB_SOUND_WARN:    orb_hal_audio_play_tone(330,  38); break;
+        case ORB_SOUND_BACK:    orb_hal_audio_play_tone(680,  22); break;
+        default: break;
+    }
+}
+
+void orb_platform_play_tone(uint32_t freq_hz, uint32_t duration_ms)
+{
+    (void)orb_hal_audio_play_tone(freq_hz, duration_ms);
+}
+
+uint32_t orb_platform_uptime_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+}
+
+bool orb_platform_wall_time(orb_wall_time_t *out)
+{
+    if (!out) return false;
+    time_t now = time(NULL);
+    /* No hardware RTC on 1.75C: consider valid only once synced past 2025-01-01 */
+    if (now < 1735689600) {
+        memset(out, 0, sizeof(*out));
+        out->valid = false;
+        return false;
+    }
+    struct tm tm_local;
+    localtime_r(&now, &tm_local);
+    out->year   = tm_local.tm_year + 1900;
+    out->month  = tm_local.tm_mon + 1;
+    out->day    = tm_local.tm_mday;
+    out->hour   = tm_local.tm_hour;
+    out->minute = tm_local.tm_min;
+    out->second = tm_local.tm_sec;
+    out->valid  = true;
+    return true;
+}
+
+bool orb_platform_kv_get_i32(const char *key, int32_t *out_val)
+{
+    if (!key || !out_val) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_get_i32(h, key, out_val);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_set_i32(const char *key, int32_t val)
+{
+    if (!key) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_i32(h, key, val);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_get_str(const char *key, char *buf, size_t buf_size)
+{
+    if (!key || !buf || buf_size == 0) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = buf_size;
+    esp_err_t err = nvs_get_str(h, key, buf, &len);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_set_str(const char *key, const char *val)
+{
+    if (!key || !val) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_str(h, key, val);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_get_blob(const char *key, void *buf, size_t *io_size)
+{
+    if (!key || !buf || !io_size) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_get_blob(h, key, buf, io_size);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size)
+{
+    if (!key || !data) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_set_blob(h, key, data, size);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_kv_erase(const char *key)
+{
+    if (!key) return false;
+    nvs_handle_t h;
+    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
+    esp_err_t err = nvs_erase_key(h, key);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+bool orb_platform_power_read(orb_power_status_t *out)
+{
+    return orb_hal_power_read(out);
+}
+
+void orb_platform_set_brightness(uint8_t percent)
+{
+    (void)orb_hal_display_set_brightness(percent);
+}

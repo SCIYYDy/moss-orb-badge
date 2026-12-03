@@ -1,0 +1,11 @@
+# Waveshare ESP32-S3-Touch-AMOLED-1.75C — 16MB Flash Partition Table
+# Note: Official docs conflict on 16MB vs 32MB flash; planned conservatively for 16MB.
+#
+# Name,   Type, SubType, Offset,   Size,     Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+otadata,  data, ota,     0xF000,   0x2000,
+phy_init, data, phy,     0x11000,  0x1000,
+ota_0,    app,  ota_0,   0x20000,  0x380000,
+ota_1,    app,  ota_1,   0x3A0000, 0x380000,
+assets,   data, spiffs,  0x720000, 0x200000,
+media,    data, fat,     0x920000, 0x680000,
