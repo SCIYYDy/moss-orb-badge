@@ -45,3 +45,6 @@ CONFIG_BSP_I2C_FAST_MODE=y
 CONFIG_BSP_I2S_NUM=1
 CONFIG_BSP_SPIFFS_PARTITION_LABEL="assets"
 CONFIG_BSP_SPIFFS_MOUNT_POINT="/assets"
+
+# Default build target; avoids falling back to esp32 on a fresh clone
+CONFIG_IDF_TARGET="esp32s3"
