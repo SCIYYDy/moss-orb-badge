@@ -1,3 +1,4 @@
 requests>=2.31.0,<3
 urllib3>=1.26.0,<2
 websockets>=13.0
+Pillow>=10.0.0

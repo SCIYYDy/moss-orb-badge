@@ -228,3 +228,81 @@
      1. 立刻解析 `arguments` 中的 `emotion`（8 选 1）与 `intensity`（0–1），向 LVGL UI 任务投递表情切换事件（不阻塞 WS 收包线程）；
      2. 立即回传 `conversation.item.create`（`type: "function_call_output"`）；
      3. 收到 `conversation.item.created` 后立即回传 `response.create`（`call_ids: [call_id]`）。
+
+---
+
+## 8. 挂画「说一句话生图」全链路验证（生图）
+
+本节对应 `tools/probe/image_probe.py`、`tools/probe/llm_speed_probe.py` 与 `tools/probe/short_asr_probe.py` 的实测结果（遵循需求调整：取消板端自动布局飘动框，改用全图风场 + 屏幕手动描边飘动，预设模板不预设丝巾/发带/旗帜，动效 JSON 改为全图风场参数）。
+
+### 8.1 接口规格、尺寸限制与 URL 有效期
+
+- **接口**：`POST https://api.mosi.cn/v1/images/generations`（模型 `moss-image-sft-1.0` / `moss-image-base-1.0`）
+- **`size` 约束（文档 + 实测确认）**：宽与高各自须在 `256–2048` 之间且为 **16 的倍数**，总像素 ≤ `2,097,152`。
+  - `480x480`（16×30）与 `512x512`（16×32）**均实测 HTTP 200 通过**；`466x466` 不是 16 的倍数不合法。
+- **可见水印控制**：默认开启水印；传入 `"output_watermark": {"enabled": false}` 可关闭。
+- **图片 URL 有效期**：`data[0].url` 指向 `img.mosi.cn`（阿里云 OSS 签名 URL，含 `Expires`、`OSSAccessKeyId`、`Signature`）。实测 `Expires - Last-Modified` 精确为 **86,400 秒（24 小时）**。板端拿到 URL 后应立即下载到 Flash/LittleFS 缓存，不可只保存 URL 长期回看。
+
+### 8.2 问题 1（布局生图说明）
+
+> 注：接需求调整，板端飘动方式改为「全图风场」与「屏幕手动沿元素描边」，不再依赖生图时指定矩形框。调整通知到达前已使用预算内的 3 张额度完成 `layout_1_silk` / `layout_2_hair` / `layout_3_banner` 实测（`docs/probe-logs/imagegen/layout_*_466.jpg`），结论留作参考：`moss-image-sft-1.0` 支持 `abs_centralized` + `yxyx` 布局 JSON，人物与指定元素基本落入各自矩形，但飘动丝巾/长发常与人物躯干跨框相连，固定矩形边界做纯列正弦位移会在接缝处产生撕裂感，确实不如全图风场和用户手描笔画自然。
+
+### 8.3 问题 2：6 个高饱和风格预设模板与 `prompt_enhance` 对比
+
+所有模板均遵循：高端游戏皮肤原画质感、不含任何具体游戏/IP 名称、主体居中、四角可被 466px 圆屏裁切、无圆形外框、无文字水印、且不预设丝巾/飘带/旗帜元素（完整模板与默认全图风场 JSON 见 `tools/probe/image_probe.py`）：
+
+| 预设 ID | 风格 | 正向模板核心方向 | 负向词关键补充 | 默认全图风场参数（示例） |
+| --- | --- | --- | --- | --- |
+| `xianxia` | 国风仙侠 | 青金/朱砂流光、体积光、高饱和仙侠原画 | `modern clothing, sci-fi, monochrome, dull colors` | `amp=6.0, wl=140, spd=1.1, anchor=0.85` |
+| `cyber` | 赛博霓虹 | 品红/电光青霓虹光影、金属全息反光 | `ancient, pastoral, low contrast, readable text, neon letters` | `amp=4.5, wl=110, spd=1.6, anchor=0.90` |
+| `fairytale` | 梦幻童话 | 糖果水晶色彩、暖金星辉、柔雾光斑 | `horror, dark grim, gore, grayscale` | `amp=5.5, wl=160, spd=0.9, anchor=0.80` |
+| `cosmos` | 星空宇宙 | 钴蓝/极光紫/炽金星尘、星环折射 | `daytime sky, flat cartoon, muddy brown, white margin` | `amp=3.5, wl=200, spd=0.6, anchor=0.50` |
+| `dark_epic` | 暗黑史诗 | 熔岩炽红/黑曜石/冷冽蓝焰强对比 | `cute pastel, bright daytime, flat shading, chibi` | `amp=7.0, wl=120, spd=1.4, anchor=0.92` |
+| `anime` | 日系动漫 | 剧场版赛璐璐厚涂、逆光丁达尔光斑 | `3d realistic photo, western comic, muddy, extra limbs` | `amp=5.0, wl=150, spd=1.0, anchor=0.85` |
+
+- **`prompt_enhance` 开/关同种子（`seed=42026`）对比**（`xianxia` 与 `cyber`，样图见 `docs/probe-logs/imagegen/preset_*_466.jpg`）：
+  - `prompt_enhance=false`：API 耗时 **19.24–19.28 s**（1024²）。预设模板本身已给出丰富质感与居中构图，成图主体集中、色调饱和干净。
+  - `prompt_enhance=true`：API 耗时 **33.84–35.82 s**（增加 **+14.6～+16.5 s**，额外 **+¥0.03/张**）。增强器会扩写大量背景叙事（如仙侠增加远景灯笼亭台与金色光轨、赛博改为白色机甲加全息巨像与浮空车），画面更满但耗时翻近一倍、且会改写原有配色构图。
+  - **建议**：挂画交互优先使用「用户短句 + 通用风格预设模板 + `prompt_enhance=false`」；仅在用户提供极短关键词（如“猫”“雪山”）且能接受 ~35s 等待时才可选开 `prompt_enhance=true`。
+
+### 8.4 问题 3：`Nex-N2.6` 思考控制与 3 秒内方案
+
+在 `tools/probe/llm_speed_probe.py` 中对 `nex-n2.6`（`POST /v1/chat/completions`）实测改写「一句话 + 预设 → 提示词 + 全图风场动效 JSON」：
+
+| 测试配置 | HTTP 状态 | `ttft_any` | 正文首字 (`ttft_content`) | 总耗时 | 思考 Token / 长度 | 结论 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `thinking: {"type": "disabled"}` | **400** | — | — | 166.9 ms | — | 报错：`Nex request rejected: Nex does not support disabling thinking` |
+| `reasoning_effort: "none"` (`max_tokens=512`) | 200 | 597.2 ms | 未出正文 (`length`) | 3,968.1 ms | 512 / 847 chars | 非报错但仍强思考并耗尽预算 |
+| `reasoning_effort: "minimal"` (`max_tokens=512`) | 200 | 653.3 ms | 3,513.3 ms | 3,606.4 ms | 497 / 1711 chars | 仅首字就超 3 秒且被截断 |
+| `reasoning_effort: "low"` (`max_tokens=512`) | 200 | 765.0 ms | 2,116.9 ms | 5,606.8 ms | 255 / 1093 chars | 2.1s 后出正文，5.6s 仍未写完 |
+| `reasoning_effort: "low"` (`max_tokens=1024`, `json_object`) | 200 | 783.4 ms | 1,676.2 ms | **4,374.3 ms** | 152 / 201 chars | 完整返回 wind FX JSON，但仍超过 3 秒目标 |
+
+- **结论**：`nex-n2.6` **无法关闭思考**，即使设为 `low`/`minimal` 仍需 1.68–3.51 s 思考、完整输出 JSON 需 4.37–6+ s，**无法稳定满足 3 秒内完成**。
+- **采用方案（不用 Nex）**：板端直接用 C 字符串将转写结果 `{user_text}` 拼入所选预设模板（耗时 ~0 ms），动效直接使用该预设自带的全图风场参数 JSON（`particle_type`, `particle_color`, `particle_dir`, `fog_density`, `wind_dir`, `wind_amplitude`, `wind_wavelength`, `wind_speed`, `wind_bottom_anchor`），需要更丰富画面时叠加 `prompt_enhance: true` 即可。
+
+### 8.5 问题 4：按住说话短句转写对比（4.16s `interrupt.wav`）
+
+| 方案 | 实测耗时明细 | 松手到拿到最终文本耗时 | 文本准确度 |
+| --- | --- | --- | --- |
+| 实时转写 WSS (`realtime`) | 建连 221–296 ms；首 `partial` 1,121–1,471 ms；`stop → done` **505.1–512.4 ms**；`stop → session.completed` **778.5–809.4 ms** | **~0.51 s**（会话收尾 ~0.80 s） | 完全准确 |
+| 文件转写 HTTP (`POST /v1/audio/transcriptions`) | 单次上传 130 KB WAV + 同步返回总 RTT：**419.8–422.0 ms** | **~0.42 s** | 完全准确 |
+
+- **板端选型建议**：按住说话 3–5 秒场景 **强烈建议用文件转写 HTTP (`POST /v1/audio/transcriptions`)**。松手后仅 ~420 ms 即可拿到最终文字（比实时转写 `session.stop` 收尾更快），音频仅 ~96–160 KB 易暂存 PSRAM，且固件无需维护 Base64 实时发送/接收双任务与 WS 状态机；仅当需要在按住屏幕过程中实时显示滚动字幕时再选用实时转写 WSS。
+
+### 8.6 问题 5：尺寸对比、下载解码评估与费用/时延汇总
+
+1. **实测生成与解码数据表**（共生成 13 张 ≤ 15 张上限；466px 圆裁 JPEG 共 13 张合计 `854,310 bytes` ≈ **0.815 MiB** ≤ 3 MB）：
+
+| 分组 / 尺寸 | 像素数 | API 生成耗时 | 图片下载耗时 | 原始 PNG 大小 | Mac PIL 解码耗时 | ESP32-S3 解码/下载估算（推断） | 计费参考（文档规则） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `1024x1024` (`enhance=false`, 9张均值) | 1,048,576 | **19.47 s** (18.87–20.14 s) | 1.98 s | **3,148,566 B (3.00 MiB)** | 8.1 ms (5.93–10.26 ms) | 下载 ~2–6 s；解码 ~250–600 ms；需 2.0 MB RGB565 缓冲 | 若超 100 万像素按文档阶梯；≤100万为 ¥0.12/张 |
+| `1024x1024` (`enhance=true`, 2张) | 1,048,576 | **33.84 / 35.82 s** | 1.98 / 3.02 s | 3,148,566 B (3.00 MiB) | 6.96 / 6.86 ms | 同上（端到端 ~36–42 s） | 基础价 + **¥0.03**/次 |
+| `512x512` (`enhance=false`, `xianxia`) | **262,144** | **8.82 s** | **562.4 ms** | **787,976 B (769.5 KB)** | **1.25 ms** | 下载 ~0.5–1.5 s；解码 **~40–100 ms**；仅需 512 KB RGB565 | **¥0.12/张**（明确 ≤100 万像素） |
+| `480x480` (`enhance=false`, `cyber`) | **230,400** | **8.25 s** | **509.2 ms** | **692,673 B (676.4 KB)** | **1.37 ms** | 下载 ~0.4–1.3 s；解码 **~35–90 ms**；仅需 450 KB RGB565 | **¥0.12/张**（明确 ≤100 万像素） |
+
+> 注：`img.mosi.cn` 返回的 PNG 文件字节数几乎等于 `W × H × 3`（如 `1024×1024×3 = 3,145,728`，实际 PNG `3,148,566 B`），说明服务端使用无压缩/极低压缩 PNG 存储，Mac PIL 解码极快；ESP32-S3 估算基于 240 MHz Xtensa LX7 与 PSRAM 带宽相对桌面 ARM64 的经验倍率推断。
+
+2. **最终尺寸建议**：
+   - 在 466×466 圆屏上对比 `512x512`、`480x480` 与 `1024x1024` 缩图，**清晰度肉眼几乎无差异**（`480`/`512` 无任何发糊或锯齿）。
+   - **推荐固件默认请求 `size: "512x512"`**（`prompt_enhance: false`）：相比 `1024x1024`，生成快一倍以上（**8.8s vs 19.5s**）、下载大小降为 **1/4**（770 KB vs 3.0 MB）、解码内存降为 **1/4**，且 `512` 相比屏幕直径 `466` 在四周恰好富余 **23 px** 边距，足以支撑陀螺仪视差平移（若 `480x480` 则只有 7 px 视差余量）。
+
