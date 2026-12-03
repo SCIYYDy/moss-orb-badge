@@ -38,21 +38,23 @@ static void test_crc32_ieee_vector(void)
 
 static void test_meta_json_defaults_and_unknown_fields(void)
 {
-    /* Empty object -> exact v4 defaults */
+    /* Empty object -> exact finalized v5 defaults */
     orb_media_meta_t m;
     CHECK(orb_media_parse_meta_json("{}", 2, &m) == ORB_MEDIA_OK);
     CHECK(m.fx.enabled == true);
-    CHECK(m.fx.wind.on == true);
+    CHECK(m.fx.wind.on == false);
     CHECK(m.fx.wind.mode == ORB_FX_WIND_FIELD);
     CHECK_NEAR(m.fx.wind.amp, 4.0f, 1e-3);
     CHECK_NEAR(m.fx.wind.wavelength, 150.0f, 1e-3);
     CHECK_NEAR(m.fx.wind.speed, 0.8f, 1e-3);
     CHECK_NEAR(m.fx.wind.anchor, 0.6f, 1e-3);
     CHECK(m.fx.ribbons.on == true);
+    CHECK(m.fx.ribbons.alg == ORB_FX_RIBBON_V5);
+    CHECK_NEAR(m.fx.ribbons.feather, 1.5f, 1e-3);
     CHECK_NEAR(m.fx.ribbons.amp, 8.0f, 1e-3);
-    CHECK_NEAR(m.fx.ribbons.radius, 28.0f, 1e-3);
-    CHECK_NEAR(m.fx.ribbons.wavelength, 120.0f, 1e-3);
-    CHECK_NEAR(m.fx.ribbons.speed, 1.6f, 1e-3);
+    CHECK_NEAR(m.fx.ribbons.radius, 12.0f, 1e-3);
+    CHECK_NEAR(m.fx.ribbons.wavelength, 200.0f, 1e-3);
+    CHECK_NEAR(m.fx.ribbons.speed, 0.5f, 1e-3);
     CHECK(m.fx.ribbons.stroke_count == 0);
     CHECK(m.fx.sheen.on == true);
     CHECK(m.fx.sheen.style == ORB_FX_SHEEN_HOLO);
@@ -81,7 +83,7 @@ static void test_meta_json_defaults_and_unknown_fields(void)
         "\"fx\":{"
             "\"enabled\":true,"
             "\"wind\":{\"mode\":\"row\",\"amp\":6.5,\"extra\":123},"
-            "\"ribbons\":{\"strokes\":[[[218,109],[273,127],[452,134]]]},"
+            "\"ribbons\":{\"alg\":\"v5\",\"feather\":1.25,\"strokes\":[[[218,109],[273,127],[452,134]]]},"
             "\"sheen\":{\"style\":\"gold\",\"gyro\":false},"
             "\"fog\":{\"color\":\"#112233\"},"
             "\"particles\":{\"type\":\"ember\",\"color\":\"#ff5a1f\",\"count\":24,\"dir\":\"down\"},"
@@ -95,6 +97,8 @@ static void test_meta_json_defaults_and_unknown_fields(void)
     CHECK(m.fx.wind.mode == ORB_FX_WIND_ROW);
     CHECK_NEAR(m.fx.wind.amp, 6.5f, 1e-3);
     CHECK_NEAR(m.fx.wind.wavelength, 150.0f, 1e-3); /* default preserved */
+    CHECK(m.fx.ribbons.alg == ORB_FX_RIBBON_V5);
+    CHECK_NEAR(m.fx.ribbons.feather, 1.25f, 1e-3);
     CHECK(m.fx.ribbons.stroke_count == 1);
     CHECK(m.fx.ribbons.strokes[0].count == 3);
     CHECK_NEAR(m.fx.ribbons.strokes[0].pts[0].x, 218.0f, 1e-3);
@@ -116,6 +120,8 @@ static void test_meta_json_defaults_and_unknown_fields(void)
     CHECK(orb_media_parse_meta_json(buf, n, &m2) == ORB_MEDIA_OK);
     CHECK(strcmp(m2.title, m.title) == 0);
     CHECK(strcmp(m2.preset, "xianxia") == 0);
+    CHECK(m2.fx.ribbons.alg == ORB_FX_RIBBON_V5);
+    CHECK_NEAR(m2.fx.ribbons.feather, 1.25f, 1e-3);
     CHECK(m2.fx.ribbons.stroke_count == 1);
     CHECK(m2.fx.ribbons.strokes[0].count == 3);
     CHECK(m2.fx.particles.count == 24);

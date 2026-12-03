@@ -88,10 +88,9 @@ typedef struct {
     lv_obj_t *root;
     lv_obj_t *art_img;
 
-    /* Info overlay (3 circular buttons only) */
+    /* Info overlay (3 circular icon buttons + detached bottom labels) */
     lv_obj_t *info_layer;
     lv_obj_t *btn_fx;
-    lv_obj_t *btn_fx_ring;
     lv_obj_t *btn_fx_sub;
     lv_obj_t *btn_ribbon;
     lv_obj_t *btn_qr;
@@ -170,14 +169,11 @@ static void refresh_fx_button_style(void)
     if (!s_f.btn_fx) return;
     bool on = s_f.active_meta.fx.enabled;
     lv_obj_set_style_bg_color(s_f.btn_fx,
-                              orb_color_hex(on ? 0x2A1612 : 0x16161C), 0);
+                              orb_color_hex(on ? 0x261512 : 0x15151C), 0);
     lv_obj_set_style_border_color(s_f.btn_fx,
-                                  orb_color_hex(on ? ORB_ACCENT_FRAME_1 : 0x3A3A48), 0);
+                                  orb_color_hex(on ? ORB_ACCENT_FRAME_1 : 0x444454), 0);
     lv_obj_set_style_border_opa(s_f.btn_fx, on ? LV_OPA_COVER : LV_OPA_70, 0);
-    if (s_f.btn_fx_ring) {
-        lv_obj_set_style_bg_color(s_f.btn_fx_ring,
-                                  orb_color_hex(on ? ORB_ACCENT_FRAME_2 : 0x6A6A7A), 0);
-    }
+    lv_obj_invalidate(s_f.btn_fx);
     if (s_f.btn_fx_sub) {
         lv_label_set_text(s_f.btn_fx_sub, on ? "动效开" : "动效关");
         lv_obj_set_style_text_color(s_f.btn_fx_sub,
@@ -365,7 +361,7 @@ static void art_touch_cb(lv_event_t *e)
                 s_f.active_meta.fx.ribbons.strokes[s_f.active_meta.fx.ribbons.stroke_count++] = s_f.cur_stroke;
                 s_f.active_meta.fx.ribbons.on = true;
                 s_f.active_meta.fx.enabled = true;
-                orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+                orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
                 refresh_ribbon_ui();
                 orb_feedback(ORB_FB_TICK, s_f.ribbon_hint_lbl);
             }
@@ -464,7 +460,7 @@ static void ribbon_undo_cb(lv_event_t *e)
     (void)e;
     if (s_f.active_meta.fx.ribbons.stroke_count > 0) {
         s_f.active_meta.fx.ribbons.stroke_count--;
-        orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+        orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
         refresh_ribbon_ui();
         orb_feedback(ORB_FB_TICK, s_f.ribbon_undo_btn);
     }
@@ -473,7 +469,9 @@ static void ribbon_undo_cb(lv_event_t *e)
 static void ribbon_done_cb(lv_event_t *e)
 {
     (void)e;
-    orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+    if (!orb_frame_fx_is_rebuilding(s_f.fx)) {
+        orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
+    }
     if (orb_frame_player_has_file(s_f.player)) {
         *orb_frame_player_meta(s_f.player) = s_f.active_meta;
         if (orb_media_update_current_meta(&s_f.active_meta) != ORB_MEDIA_OK) {
@@ -612,72 +610,220 @@ static lv_obj_t *make_circle_btn(lv_obj_t *parent, int32_t size, int32_t cx, int
     return btn;
 }
 
+static void draw_btn_sparkle_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    float cx = 0.5f * (float)(a.x1 + a.x2);
+    float cy = 0.5f * (float)(a.y1 + a.y2);
+
+    bool on = s_f.active_meta.fx.enabled;
+    lv_color_t main_col = orb_color_hex(on ? ORB_ACCENT_FRAME_2 : 0x7A7A8A);
+    lv_color_t sub_col  = orb_color_hex(on ? 0xFFF3D6 : 0x5A5A68);
+
+    /* Main 4-point star emblem */
+    const float r = 14.0f;
+    const float w = 4.2f;
+    lv_draw_triangle_dsc_t tri;
+    lv_draw_triangle_dsc_init(&tri);
+    tri.color = main_col;
+    tri.opa = LV_OPA_COVER;
+
+    tri.p[0].x = (lv_value_precise_t)lroundf(cx);     tri.p[0].y = (lv_value_precise_t)lroundf(cy - r);
+    tri.p[1].x = (lv_value_precise_t)lroundf(cx - w); tri.p[1].y = (lv_value_precise_t)lroundf(cy);
+    tri.p[2].x = (lv_value_precise_t)lroundf(cx + w); tri.p[2].y = (lv_value_precise_t)lroundf(cy);
+    lv_draw_triangle(layer, &tri);
+    tri.p[0].y = (lv_value_precise_t)lroundf(cy + r);
+    lv_draw_triangle(layer, &tri);
+
+    tri.p[0].x = (lv_value_precise_t)lroundf(cx - r); tri.p[0].y = (lv_value_precise_t)lroundf(cy);
+    tri.p[1].x = (lv_value_precise_t)lroundf(cx);     tri.p[1].y = (lv_value_precise_t)lroundf(cy - w);
+    tri.p[2].x = (lv_value_precise_t)lroundf(cx);     tri.p[2].y = (lv_value_precise_t)lroundf(cy + w);
+    lv_draw_triangle(layer, &tri);
+    tri.p[0].x = (lv_value_precise_t)lroundf(cx + r);
+    lv_draw_triangle(layer, &tri);
+
+    /* Companion mini glint top-right */
+    const float sx = cx + 12.0f, sy = cy - 11.0f, sr = 5.0f, sw = 1.8f;
+    tri.color = sub_col;
+    tri.p[0].x = (lv_value_precise_t)lroundf(sx);      tri.p[0].y = (lv_value_precise_t)lroundf(sy - sr);
+    tri.p[1].x = (lv_value_precise_t)lroundf(sx - sw); tri.p[1].y = (lv_value_precise_t)lroundf(sy);
+    tri.p[2].x = (lv_value_precise_t)lroundf(sx + sw); tri.p[2].y = (lv_value_precise_t)lroundf(sy);
+    lv_draw_triangle(layer, &tri);
+    tri.p[0].y = (lv_value_precise_t)lroundf(sy + sr);
+    lv_draw_triangle(layer, &tri);
+    tri.p[0].x = (lv_value_precise_t)lroundf(sx - sr); tri.p[0].y = (lv_value_precise_t)lroundf(sy);
+    tri.p[1].x = (lv_value_precise_t)lroundf(sx);      tri.p[1].y = (lv_value_precise_t)lroundf(sy - sw);
+    tri.p[2].x = (lv_value_precise_t)lroundf(sx);      tri.p[2].y = (lv_value_precise_t)lroundf(sy + sw);
+    lv_draw_triangle(layer, &tri);
+    tri.p[0].x = (lv_value_precise_t)lroundf(sx + sr);
+    lv_draw_triangle(layer, &tri);
+
+    if (!on) {
+        /* Clean diagonal off-slash */
+        lv_draw_line_dsc_t ln;
+        lv_draw_line_dsc_init(&ln);
+        ln.p1.x = (lv_value_precise_t)lroundf(cx - 14.0f);
+        ln.p1.y = (lv_value_precise_t)lroundf(cy + 14.0f);
+        ln.p2.x = (lv_value_precise_t)lroundf(cx + 14.0f);
+        ln.p2.y = (lv_value_precise_t)lroundf(cy - 14.0f);
+        ln.color = orb_color_hex(0xB8B8C4);
+        ln.width = 3;
+        ln.round_start = 1;
+        ln.round_end = 1;
+        lv_draw_line(layer, &ln);
+    }
+}
+
+static void draw_btn_ribbon_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    int32_t cx = (a.x1 + a.x2) / 2;
+    int32_t cy = (a.y1 + a.y2) / 2;
+
+    /* Smooth flowing S-wave ribbon formed by two tangent circular arcs */
+    lv_draw_arc_dsc_t arc;
+    lv_draw_arc_dsc_init(&arc);
+    arc.color = orb_color_hex(0x78DCFF);
+    arc.width = 4;
+    arc.radius = 12;
+    arc.rounded = 1;
+    arc.opa = LV_OPA_COVER;
+
+    /* Left upward arch */
+    arc.center.x = cx - 9;
+    arc.center.y = cy + 5;
+    arc.start_angle = 205;
+    arc.end_angle = 335;
+    lv_draw_arc(layer, &arc);
+
+    /* Right downward trough */
+    arc.center.x = cx + 9;
+    arc.center.y = cy - 5;
+    arc.start_angle = 25;
+    arc.end_angle = 155;
+    lv_draw_arc(layer, &arc);
+
+    /* Root (mint green) & tip (coral) endpoint dots matching ribbon drawing UI */
+    lv_draw_rect_dsc_t dot;
+    lv_draw_rect_dsc_init(&dot);
+    dot.radius = LV_RADIUS_CIRCLE;
+    dot.bg_opa = LV_OPA_COVER;
+    dot.bg_color = orb_color_hex(0x77FF88);
+    lv_area_t d1 = { cx - 21, cy - 2, cx - 15, cy + 4 };
+    lv_draw_rect(layer, &dot, &d1);
+
+    dot.bg_color = orb_color_hex(0xFF77AA);
+    lv_area_t d2 = { cx + 15, cy - 4, cx + 21, cy + 2 };
+    lv_draw_rect(layer, &dot, &d2);
+}
+
+static void draw_btn_qr_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    int32_t cx = (a.x1 + a.x2) / 2;
+    int32_t cy = (a.y1 + a.y2) / 2;
+
+    /* 3 crisp hollow finder squares + coral bottom-right accent */
+    lv_draw_rect_dsc_t box;
+    lv_draw_rect_dsc_init(&box);
+    box.bg_opa = LV_OPA_TRANSP;
+    box.border_color = orb_color_hex(0xFFFFFF);
+    box.border_width = 2;
+    box.border_opa = LV_OPA_COVER;
+    box.radius = 3;
+
+    const int32_t s = 11;
+    const int32_t g = 3;
+    lv_area_t tl = { cx - g - s, cy - g - s, cx - g, cy - g };
+    lv_area_t tr = { cx + g,     cy - g - s, cx + g + s, cy - g };
+    lv_area_t bl = { cx - g - s, cy + g,     cx - g, cy + g + s };
+    lv_draw_rect(layer, &box, &tl);
+    lv_draw_rect(layer, &box, &tr);
+    lv_draw_rect(layer, &box, &bl);
+
+    /* Center dots inside finder squares */
+    lv_draw_rect_dsc_t dot;
+    lv_draw_rect_dsc_init(&dot);
+    dot.bg_color = orb_color_hex(0xFFFFFF);
+    dot.bg_opa = LV_OPA_COVER;
+    dot.radius = 1;
+    lv_area_t c1 = { tl.x1 + 4, tl.y1 + 4, tl.x2 - 4, tl.y2 - 4 };
+    lv_area_t c2 = { tr.x1 + 4, tr.y1 + 4, tr.x2 - 4, tr.y2 - 4 };
+    lv_area_t c3 = { bl.x1 + 4, bl.y1 + 4, bl.x2 - 4, bl.y2 - 4 };
+    lv_draw_rect(layer, &dot, &c1);
+    lv_draw_rect(layer, &dot, &c2);
+    lv_draw_rect(layer, &dot, &c3);
+
+    /* Bottom-right data modules (accented in coral) */
+    dot.radius = 2;
+    dot.bg_color = orb_color_hex(ORB_ACCENT_FRAME_1);
+    lv_area_t br1 = { cx + g + 1, cy + g + 1, cx + g + 5, cy + g + 5 };
+    lv_area_t br2 = { cx + g + 7, cy + g + 7, cx + g + 11, cy + g + 11 };
+    lv_draw_rect(layer, &dot, &br1);
+    lv_draw_rect(layer, &dot, &br2);
+    dot.bg_color = orb_color_hex(0xFFFFFF);
+    lv_area_t br3 = { cx + g + 7, cy + g + 1, cx + g + 11, cy + g + 5 };
+    lv_draw_rect(layer, &dot, &br3);
+}
+
+static lv_obj_t *make_info_caption(lv_obj_t *parent, int32_t cx, int32_t cy, const char *text)
+{
+    lv_obj_t *pill = lv_obj_create(parent);
+    orb_theme_style_clean(pill);
+    lv_obj_set_size(pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(pill, 10, 0);
+    lv_obj_set_style_pad_ver(pill, 2, 0);
+    lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(pill, orb_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(pill, 0x7A, 0);
+    lv_obj_remove_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+
+    lv_obj_t *lbl = lv_label_create(pill);
+    lv_obj_set_style_text_font(lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(lbl, text);
+
+    lv_obj_align(pill, LV_ALIGN_TOP_MID, cx - ORB_SCREEN_W / 2, cy);
+    return lbl;
+}
+
 static void build_info_overlay(lv_obj_t *parent)
 {
     s_f.info_layer = lv_obj_create(parent);
     orb_theme_style_clean(s_f.info_layer);
     lv_obj_set_size(s_f.info_layer, ORB_SCREEN_W, ORB_SCREEN_H);
     lv_obj_set_style_bg_color(s_f.info_layer, orb_color_hex(0x000000), 0);
-    lv_obj_set_style_bg_opa(s_f.info_layer, 0x58, 0);
+    lv_obj_set_style_bg_opa(s_f.info_layer, 0x64, 0);
     lv_obj_add_flag(s_f.info_layer, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_f.info_layer, info_backdrop_click_cb, LV_EVENT_CLICKED, NULL);
 
-    /* Three circular buttons cleanly positioned inside R=215 safe area */
-    const int32_t cy = 324;
+    /* Three airy icon-only circular buttons + crisp captions underneath, safely inside R=215 */
+    const int32_t side_cy = 316;
+    const int32_t mid_cy  = 310;
 
     /* 1. FX Toggle (Left) */
-    s_f.btn_fx = make_circle_btn(s_f.info_layer, 82, 124, cy, 0x2A1612, ORB_ACCENT_FRAME_1, btn_fx_click_cb);
-    s_f.btn_fx_ring = lv_obj_create(s_f.btn_fx);
-    orb_theme_style_clean(s_f.btn_fx_ring);
-    lv_obj_set_size(s_f.btn_fx_ring, 20, 20);
-    lv_obj_set_style_radius(s_f.btn_fx_ring, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_f.btn_fx_ring, orb_color_hex(ORB_ACCENT_FRAME_2), 0);
-    lv_obj_set_style_bg_opa(s_f.btn_fx_ring, LV_OPA_COVER, 0);
-    lv_obj_align(s_f.btn_fx_ring, LV_ALIGN_TOP_MID, 0, 14);
-    lv_obj_remove_flag(s_f.btn_fx_ring, LV_OBJ_FLAG_CLICKABLE);
+    s_f.btn_fx = make_circle_btn(s_f.info_layer, 70, 124, side_cy, 0x261512, ORB_ACCENT_FRAME_1, btn_fx_click_cb);
+    lv_obj_add_event_cb(s_f.btn_fx, draw_btn_sparkle_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+    s_f.btn_fx_sub = make_info_caption(s_f.info_layer, 124, side_cy + 42, "动效开");
 
-    s_f.btn_fx_sub = lv_label_create(s_f.btn_fx);
-    lv_obj_set_style_text_font(s_f.btn_fx_sub, ORB_FONT_BODY, 0);
-    lv_obj_set_style_text_color(s_f.btn_fx_sub, orb_color_hex(0xFFFFFF), 0);
-    lv_label_set_text(s_f.btn_fx_sub, "动效开");
-    lv_obj_align(s_f.btn_fx_sub, LV_ALIGN_BOTTOM_MID, 0, -14);
-
-    /* 2. Draw Ribbon (Center, slightly larger primary circular button) */
-    s_f.btn_ribbon = make_circle_btn(s_f.info_layer, 90, 233, cy - 8, 0x1F1826, ORB_ACCENT_FRAME_2, btn_ribbon_click_cb);
-    /* Minimalist wave ribbon emblem (2 overlapping luminous arcs/bars) */
-    static const lv_point_precise_t rib_pts[] = { {0, 10}, {10, 2}, {20, 12}, {30, 4} };
-    lv_obj_t *rib_line = lv_line_create(s_f.btn_ribbon);
-    lv_line_set_points(rib_line, rib_pts, 4);
-    lv_obj_set_style_line_width(rib_line, 3, 0);
-    lv_obj_set_style_line_rounded(rib_line, true, 0);
-    lv_obj_set_style_line_color(rib_line, orb_color_hex(0x78DCFF), 0);
-    lv_obj_align(rib_line, LV_ALIGN_TOP_MID, 0, 18);
-    lv_obj_remove_flag(rib_line, LV_OBJ_FLAG_CLICKABLE);
-
-    lv_obj_t *rib_lbl = lv_label_create(s_f.btn_ribbon);
-    lv_obj_set_style_text_font(rib_lbl, ORB_FONT_BODY, 0);
-    lv_obj_set_style_text_color(rib_lbl, orb_color_hex(0xFFFFFF), 0);
-    lv_label_set_text(rib_lbl, "描飘带");
-    lv_obj_align(rib_lbl, LV_ALIGN_BOTTOM_MID, 0, -15);
+    /* 2. Draw Ribbon (Center, slightly larger primary button) */
+    s_f.btn_ribbon = make_circle_btn(s_f.info_layer, 76, 233, mid_cy, 0x1A1826, ORB_ACCENT_FRAME_2, btn_ribbon_click_cb);
+    lv_obj_add_event_cb(s_f.btn_ribbon, draw_btn_ribbon_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+    (void)make_info_caption(s_f.info_layer, 233, mid_cy + 46, "描飘带");
 
     /* 3. Upload QR (Right) */
-    s_f.btn_qr = make_circle_btn(s_f.info_layer, 82, 342, cy, 0x16161C, 0x5A5A6C, btn_qr_click_cb);
-    /* Minimalist 2x2 QR tile glyph */
-    for (int i = 0; i < 4; i++) {
-        lv_obj_t *sq = lv_obj_create(s_f.btn_qr);
-        orb_theme_style_clean(sq);
-        lv_obj_set_size(sq, 7, 7);
-        lv_obj_set_style_radius(sq, 2, 0);
-        lv_obj_set_style_bg_color(sq, orb_color_hex(i == 3 ? ORB_ACCENT_FRAME_1 : 0xFFFFFF), 0);
-        lv_obj_set_style_bg_opa(sq, LV_OPA_COVER, 0);
-        lv_obj_set_pos(sq, 31 + (i & 1) * 10, 15 + (i >> 1) * 10);
-        lv_obj_remove_flag(sq, LV_OBJ_FLAG_CLICKABLE);
-    }
-    lv_obj_t *qr_lbl = lv_label_create(s_f.btn_qr);
-    lv_obj_set_style_text_font(qr_lbl, ORB_FONT_BODY, 0);
-    lv_obj_set_style_text_color(qr_lbl, orb_color_hex(0xFFFFFF), 0);
-    lv_label_set_text(qr_lbl, "二维码");
-    lv_obj_align(qr_lbl, LV_ALIGN_BOTTOM_MID, 0, -14);
+    s_f.btn_qr = make_circle_btn(s_f.info_layer, 70, 342, side_cy, 0x16161C, 0x6A6A7C, btn_qr_click_cb);
+    lv_obj_add_event_cb(s_f.btn_qr, draw_btn_qr_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+    (void)make_info_caption(s_f.info_layer, 342, side_cy + 42, "二维码");
 
     lv_obj_add_flag(s_f.info_layer, LV_OBJ_FLAG_HIDDEN);
 }
@@ -1372,12 +1518,14 @@ static void frame_on_exit(void)
         orb_frame_fx_get_stats(s_f.fx, &st);
         if (st.frames_rendered > 0) {
             printf("[frame-fx] frames=%u last=%uus avg=%uus "
-                   "(wind=%u rib=%u warp=%u fog=%u part=%u sheen=%u) degrade=L%u rib_px=%u\n",
+                   "(wind=%u rib=%u warp=%u fog=%u part=%u sheen=%u) "
+                   "degrade=L%u rib_px=%u rib_rebuild=%uus(%uchunks)\n",
                    (unsigned)st.frames_rendered,
                    (unsigned)st.total_us, (unsigned)st.avg_total_us,
                    (unsigned)st.wind_us, (unsigned)st.ribbon_us, (unsigned)st.warp_us,
                    (unsigned)st.fog_us, (unsigned)st.particles_us, (unsigned)st.sheen_us,
-                   (unsigned)st.degrade_level, (unsigned)st.ribbon_pixels);
+                   (unsigned)st.degrade_level, (unsigned)st.ribbon_pixels,
+                   (unsigned)st.ribbon_rebuild_us, (unsigned)st.ribbon_rebuild_chunks);
         }
     }
 #endif
@@ -1450,6 +1598,11 @@ static void frame_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
     if (s_f.state == FRAME_STATE_GENERATING) {
         s_f.gen_spin_deg = fmodf(s_f.gen_spin_deg + (float)dt_ms * 0.24f, 360.0f);
         lv_arc_set_rotation(s_f.gen_arc, (int32_t)s_f.gen_spin_deg);
+    }
+
+    /* Step non-blocking chunked v5 ribbon influence zone rebuild (~10ms budget/tick) */
+    if (s_f.fx && orb_frame_fx_is_rebuilding(s_f.fx)) {
+        (void)orb_frame_fx_rebuild_step(s_f.fx, 10000u);
     }
 
     /* Advance multi-frame media playback & prefetch */

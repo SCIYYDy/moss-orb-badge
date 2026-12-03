@@ -10,20 +10,22 @@ extern "C" {
 
 /**
  * @file orb_frame_fx.h
- * @brief Fixed-point / LUT port of frame-motion-demo-v4 motion & FX engine (466x466 RGB565).
+ * @brief Fixed-point / LUT port of frame-motion-demo-v5 motion & FX engine (466x466 RGB565).
  *
- * Layer order (matches frame-motion-demo-v4.html):
- *   1. Parallax + Full-image Wind (field/row) + Hand-drawn Ribbons (single-pass RGB565 warp)
- *   2. Dual-layer scrolling Fog texture (screen blend)
- *   3. Floating Particles (additive blend + parallax)
- *   4. Full-screen Sheen (gyro-tracking + 6s auto sweep; holo/gold/white, additive blend)
+ * Layer order (matches frame-motion-demo-v5.html):
+ *   1. Parallax + Optional Full-image Wind (default OFF) + Hand-drawn Ribbons v5
+ *      (Chaikin smooth + smootherstep + interpolated tangent normals + 2-pass box blur
+ *       + RGB565 bilinear sampling inside ribbon zone, fast memcpy outside)
+ *   2. Dual-layer scrolling Fog texture (dithered screen blend)
+ *   3. Floating Particles (dithered additive blend + parallax)
+ *   4. Full-screen Sheen (gyro-tracking + 6s auto sweep; holo/gold/white, dithered additive blend)
  *   5. Optional ribbon stroke overlay (in ribbon-drawing edit mode)
  *
  * Auto-degradation policy (driven by EMA CPU render time):
- *   - Level 0 (full)  : field wind, full ribbons, 2-layer fog, full particles, sheen
+ *   - Level 0 (full)  : full wind (if enabled), v5 ribbons, 2-layer fog, full particles, sheen
  *   - Level 1 (>38ms) : wind field -> row mode, particle count halved
  *   - Level 2 (>46ms) : Level 1 + single-layer fog (fogA only)
- *   - Level 3 (>55ms) : Level 2 + fog disabled (keeps parallax, row wind, ribbons, sheen, 1/2 particles)
+ *   - Level 3 (>55ms) : Level 2 + fog disabled (keeps parallax, ribbons, sheen, 1/2 particles)
  */
 
 typedef struct {
@@ -35,7 +37,9 @@ typedef struct {
     uint32_t sheen_us;
     uint32_t total_us;
     uint32_t avg_total_us;
-    uint8_t  degrade_level; /**< 0=full, 1=row+half-particles, 2=1-fog, 3=no-fog */
+    uint32_t ribbon_rebuild_us;     /**< Total CPU time of last ribbon influence zone rebuild */
+    uint32_t ribbon_rebuild_chunks; /**< Number of chunked steps taken by last rebuild */
+    uint8_t  degrade_level;         /**< 0=full, 1=row+half-particles, 2=1-fog, 3=no-fog */
     uint32_t ribbon_pixels;
     uint32_t frames_rendered;
 } orb_frame_fx_stats_t;
@@ -45,8 +49,23 @@ typedef struct orb_frame_fx orb_frame_fx_t;
 orb_frame_fx_t *orb_frame_fx_create(void);
 void            orb_frame_fx_destroy(orb_frame_fx_t *fx);
 
-/** Rebuild hand-drawn ribbon influence zone (call ONLY when strokes or radius change). */
+/** Rebuild hand-drawn ribbon influence zone synchronously (e.g. on initial image load). */
 void orb_frame_fx_rebuild_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg);
+
+/**
+ * Start a non-blocking chunked v5 ribbon influence zone rebuild.
+ * Keeps the previous influence zone active until orb_frame_fx_rebuild_step() completes.
+ */
+void orb_frame_fx_rebuild_ribbons_async(orb_frame_fx_t *fx, const orb_media_fx_t *cfg);
+
+/**
+ * Advance an in-flight chunked ribbon rebuild by up to `budget_us` microseconds.
+ * Returns true if the rebuild finished and swapped in the new influence zone on this call.
+ */
+bool orb_frame_fx_rebuild_step(orb_frame_fx_t *fx, uint32_t budget_us);
+
+/** Query whether a chunked ribbon rebuild is currently in progress. */
+bool orb_frame_fx_is_rebuilding(const orb_frame_fx_t *fx);
 
 /** Reset time / tilt smoothing / particles / auto-degrade state (e.g. on new image load). */
 void orb_frame_fx_reset(orb_frame_fx_t *fx);

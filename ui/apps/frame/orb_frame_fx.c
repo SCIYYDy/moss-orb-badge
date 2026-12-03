@@ -32,11 +32,56 @@ typedef struct {
     uint16_t x;
     uint16_t y;
     uint16_t arc_q4;       /**< Arc distance from root in Q12.4 px */
-    uint16_t gain_q12;     /**< pow(s, 1.3) * smoothstep(1 - d/R) in Q4.12 */
-    int8_t   nx_q7;        /**< Unit normal X in Q1.7 (-127..127) */
-    int8_t   ny_q7;        /**< Unit normal Y in Q1.7 (-127..127) */
-    uint16_t reserved;
+    uint16_t gain_q12;     /**< pow(s, 1.3) in Q4.12 (0..4096) */
+    int16_t  wx_q10;       /**< Blurred weighted normal X in Q5.10 (1.0 = 1024) */
+    int16_t  wy_q10;       /**< Blurred weighted normal Y in Q5.10 (1.0 = 1024) */
 } ribbon_pix_t;
+
+#define V5_MAX_SMOOTH_PTS  512
+#define V5_MAX_CHAIKIN_PTS 600
+
+typedef struct {
+    float ax, ay;
+    float vx, vy;
+    float inv_l2;
+    float seg_len;
+    float c0;
+    int16_t xmin, xmax;
+    int16_t ymin, ymax;
+} v5_seg_t;
+
+typedef struct {
+    uint16_t        pt_count;
+    uint16_t        seg_count;
+    float           tot_len;
+    orb_media_pt_t *pts;
+    orb_media_pt_t *tg;
+    v5_seg_t       *segs;
+    int16_t         sx0, sy0, sx1, sy1;
+} v5_stroke_t;
+
+typedef struct {
+    bool        active;
+    uint8_t     stage;        /**< 0=rasterize strokes, 1=blur+finalize */
+    uint8_t     stroke_count;
+    uint8_t     cur_stroke;
+    int16_t     cur_y;
+    float       R;
+    float       F;
+    float       Re;
+    float       Re2;
+    int         br;
+    int16_t     ux0, uy0, ux1, uy1;
+    int         bw, bh;
+    v5_stroke_t strokes[ORB_MEDIA_MAX_STROKES];
+    int16_t    *wx;           /**< bw * bh Q12 */
+    int16_t    *wy;           /**< bw * bh Q12 */
+    uint16_t   *ll;           /**< bw * bh Q4 */
+    uint16_t   *ss;           /**< bw * bh (0=unwritten, 1..32767 -> S in [0,1]) */
+    uint16_t   *ww;           /**< bw * bh Q12 */
+    uint32_t    accum_us;
+    uint32_t    chunks;
+} v5_rebuild_job_t;
 
 typedef struct {
     float x, y;
@@ -58,14 +103,15 @@ struct orb_frame_fx {
     int16_t  row_dx[FH];
 
     /* Ribbon influence zone (PSRAM) */
-    ribbon_pix_t *r_list;
-    uint32_t      r_count;
-    uint32_t      r_cap;
-    int16_t      *rdx_map;         /**< 466*466 Q8.8 px (allocated lazily when ribbons exist) */
-    int16_t      *rdy_map;         /**< 466*466 Q8.8 px (allocated lazily when ribbons exist) */
-    int16_t       r_row_x0[FH];
-    int16_t       r_row_x1[FH];
-    bool          has_ribbons;
+    ribbon_pix_t    *r_list;
+    uint32_t         r_count;
+    uint32_t         r_cap;
+    int16_t         *rdx_map;      /**< 466*466 Q8.8 px (allocated lazily when ribbons exist) */
+    int16_t         *rdy_map;      /**< 466*466 Q8.8 px (allocated lazily when ribbons exist) */
+    int16_t          r_row_x0[FH];
+    int16_t          r_row_x1[FH];
+    bool             has_ribbons;
+    v5_rebuild_job_t rb;           /**< In-flight chunked v5 rebuild state */
 
     /* Pre-rendered tileable fog alpha maps (PSRAM, 1 byte/px) */
     uint8_t      *fog_a;
@@ -109,6 +155,69 @@ static inline int32_t rad_to_u10(float rad)
     return (int32_t)(rad * (float)(SIN_N / (2.0 * M_PI)));
 }
 
+/* 8x8 Bayer ordered dithering threshold matrix (0..63) */
+static const uint8_t s_bayer8[8][8] = {
+    {  0, 32,  8, 40,  2, 34, 10, 42 },
+    { 48, 16, 56, 24, 50, 18, 58, 26 },
+    { 12, 44,  4, 36, 14, 46,  6, 38 },
+    { 60, 28, 52, 20, 62, 30, 54, 22 },
+    {  3, 35, 11, 43,  1, 33,  9, 41 },
+    { 51, 19, 59, 27, 49, 17, 57, 25 },
+    { 15, 47,  7, 39, 13, 45,  5, 37 },
+    { 63, 31, 55, 23, 61, 29, 53, 21 },
+};
+
+static inline uint32_t div255_u32(uint32_t x)
+{
+    return ((x + 1u) + ((x + 1u) >> 8)) >> 8;
+}
+
+static inline uint16_t pack_rgb565_dither(uint32_t r8, uint32_t g8, uint32_t b8, int x, int y)
+{
+    uint32_t d = (uint32_t)s_bayer8[y & 7][x & 7] << 2; /* 0..252 */
+    uint32_t r5 = div255_u32(r8 * 31u + d);
+    uint32_t g6 = div255_u32(g8 * 63u + d);
+    uint32_t b5 = div255_u32(b8 * 31u + d);
+    return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+
+static inline uint16_t rgb565_add_dither(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t ab, int x, int y)
+{
+    uint32_t r5 = (dst >> 11) & 0x1Fu;
+    uint32_t g6 = (dst >> 5)  & 0x3Fu;
+    uint32_t b5 =  dst        & 0x1Fu;
+    uint32_t r8 = ((r5 << 3) | (r5 >> 2)) + ar;
+    uint32_t g8 = ((g6 << 2) | (g6 >> 4)) + ag;
+    uint32_t b8 = ((b5 << 3) | (b5 >> 2)) + ab;
+    if (r8 > 255u) r8 = 255u;
+    if (g8 > 255u) g8 = 255u;
+    if (b8 > 255u) b8 = 255u;
+    return pack_rgb565_dither(r8, g8, b8, x, y);
+}
+
+static inline uint16_t rgb565_screen_dither(uint16_t dst, uint8_t sr, uint8_t sg, uint8_t sb,
+                                            uint8_t alpha, int x, int y)
+{
+    uint32_t r5 = (dst >> 11) & 0x1Fu;
+    uint32_t g6 = (dst >> 5)  & 0x3Fu;
+    uint32_t b5 =  dst        & 0x1Fu;
+    uint32_t dr = (r5 << 3) | (r5 >> 2);
+    uint32_t dg = (g6 << 2) | (g6 >> 4);
+    uint32_t db = (b5 << 3) | (b5 >> 2);
+
+    uint32_t ar = div255_u32((uint32_t)sr * alpha);
+    uint32_t ag = div255_u32((uint32_t)sg * alpha);
+    uint32_t ab = div255_u32((uint32_t)sb * alpha);
+
+    uint32_t nr = dr + div255_u32(ar * (255u - dr));
+    uint32_t ng = dg + div255_u32(ag * (255u - dg));
+    uint32_t nb = db + div255_u32(ab * (255u - db));
+    if (nr > 255u) nr = 255u;
+    if (ng > 255u) ng = 255u;
+    if (nb > 255u) nb = 255u;
+    return pack_rgb565_dither(nr, ng, nb, x, y);
+}
+
 static inline uint16_t rgb565_add(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t ab)
 {
     uint32_t r = ((dst >> 11) & 0x1Fu) + (ar >> 3);
@@ -120,24 +229,47 @@ static inline uint16_t rgb565_add(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t 
     return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
-static inline uint16_t rgb565_screen(uint16_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t alpha)
+static inline uint16_t sample_rgb565_bilerp(const uint16_t *src_512,
+                                            int32_t sx_q8, int32_t sy_q8,
+                                            int x, int y)
 {
-    /* Screen blend: out = dst + src_scaled * (1 - dst) */
-    uint32_t r5 = (dst >> 11) & 0x1Fu;
-    uint32_t g6 = (dst >> 5)  & 0x3Fu;
-    uint32_t b5 =  dst        & 0x1Fu;
+    const int32_t max_q8 = (SRC_S - 1) << 8;
+    if (sx_q8 < 0) sx_q8 = 0;
+    else if (sx_q8 > max_q8) sx_q8 = max_q8;
+    if (sy_q8 < 0) sy_q8 = 0;
+    else if (sy_q8 > max_q8) sy_q8 = max_q8;
 
-    uint32_t ar = ((uint32_t)sr * alpha) >> 11; /* 0..31 */
-    uint32_t ag = ((uint32_t)sg * alpha) >> 10; /* 0..63 */
-    uint32_t ab = ((uint32_t)sb * alpha) >> 11; /* 0..31 */
+    int ix = sx_q8 >> 8;
+    int iy = sy_q8 >> 8;
+    uint32_t fx = (uint32_t)(sx_q8 & 0xFF);
+    uint32_t fy = (uint32_t)(sy_q8 & 0xFF);
+    int ix1 = (ix + 1 < SRC_S) ? (ix + 1) : ix;
+    int iy1 = (iy + 1 < SRC_S) ? (iy + 1) : iy;
 
-    uint32_t nr = r5 + ((ar * (31u - r5) + 15u) >> 5);
-    uint32_t ng = g6 + ((ag * (63u - g6) + 31u) >> 6);
-    uint32_t nb = b5 + ((ab * (31u - b5) + 15u) >> 5);
-    if (nr > 31u) nr = 31u;
-    if (ng > 63u) ng = 63u;
-    if (nb > 31u) nb = 31u;
-    return (uint16_t)((nr << 11) | (ng << 5) | nb);
+    const uint16_t *r0 = src_512 + (size_t)iy * SRC_S;
+    const uint16_t *r1 = src_512 + (size_t)iy1 * SRC_S;
+    uint16_t c00 = r0[ix],  c10 = r0[ix1];
+    uint16_t c01 = r1[ix],  c11 = r1[ix1];
+
+    uint32_t ifx = 256u - fx;
+    uint32_t ify = 256u - fy;
+    uint32_t w00 = ifx * ify;
+    uint32_t w10 = fx  * ify;
+    uint32_t w01 = ifx * fy;
+    uint32_t w11 = fx  * fy;
+
+    /* Exact Q16 sum + 8x8 Bayer dither [0..64512]: preserves solid colors bit-exactly */
+    uint32_t d = (uint32_t)s_bayer8[y & 7][x & 7] << 10;
+    uint32_t r = (((c00 >> 11) * w00 + (c10 >> 11) * w10 +
+                   (c01 >> 11) * w01 + (c11 >> 11) * w11) + d) >> 16;
+    uint32_t g = ((((c00 >> 5) & 0x3Fu) * w00 + ((c10 >> 5) & 0x3Fu) * w10 +
+                   ((c01 >> 5) & 0x3Fu) * w01 + ((c11 >> 5) & 0x3Fu) * w11) + d) >> 16;
+    uint32_t b = (((c00 & 0x1Fu) * w00 + (c10 & 0x1Fu) * w10 +
+                   (c01 & 0x1Fu) * w01 + (c11 & 0x1Fu) * w11) + d) >> 16;
+    if (r > 31u) r = 31u;
+    if (g > 63u) g = 63u;
+    if (b > 31u) b = 31u;
+    return (uint16_t)((r << 11) | (g << 5) | b);
 }
 
 static inline uint16_t rgb565_blend_over(uint16_t dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t alpha)
@@ -201,6 +333,16 @@ static void build_fog_strip(uint8_t *buf, uint32_t seed, float alpha)
         float rad = 40.0f + lcg_next(&r) * 90.0f;
         add_fog_blob(buf, px, py, rad, alpha);
         add_fog_blob(buf, (px < (float)FW) ? (px + (float)FOG_W) : (px - (float)FOG_W), py, rad, alpha);
+    }
+    /* Smoothly feather top edge (y=0..55) to 0 so clipped blobs never leave a horizontal seam at y=250/300 */
+    const float feather_h = 56.0f;
+    for (int y = 0; y < 56 && y < FOG_H; y++) {
+        float t = (float)y / feather_h;
+        float fade = t * t * (3.0f - 2.0f * t);
+        uint8_t *row = buf + (size_t)y * FOG_W;
+        for (int x = 0; x < FOG_W; x++) {
+            row[x] = (uint8_t)lroundf((float)row[x] * fade);
+        }
     }
 }
 
@@ -308,9 +450,12 @@ orb_frame_fx_t *orb_frame_fx_create(void)
     return fx;
 }
 
+static void v5_rebuild_cancel(orb_frame_fx_t *fx);
+
 void orb_frame_fx_destroy(orb_frame_fx_t *fx)
 {
     if (!fx) return;
+    v5_rebuild_cancel(fx);
     orb_frame_psram_free(fx->r_list);
     orb_frame_psram_free(fx->rdx_map);
     orb_frame_psram_free(fx->rdy_map);
@@ -334,153 +479,604 @@ void orb_frame_fx_reset(orb_frame_fx_t *fx)
 }
 
 /* ============================================================================
- * Hand-Drawn Ribbon Influence Zone Builder (only rebuilt when strokes change)
+ * Hand-Drawn Ribbon Influence Zone Builder v5 (Chaikin + Smootherstep + BoxBlur)
  * ============================================================================ */
 
-void orb_frame_fx_rebuild_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
+static void v5_free_stroke(v5_stroke_t *st)
+{
+    free(st->pts);
+    free(st->tg);
+    free(st->segs);
+    memset(st, 0, sizeof(*st));
+}
+
+static void v5_rebuild_cancel(orb_frame_fx_t *fx)
 {
     if (!fx) return;
+    v5_rebuild_job_t *jb = &fx->rb;
+    for (uint32_t i = 0; i < ORB_MEDIA_MAX_STROKES; i++) {
+        v5_free_stroke(&jb->strokes[i]);
+    }
+    orb_frame_psram_free(jb->wx);
+    orb_frame_psram_free(jb->wy);
+    orb_frame_psram_free(jb->ll);
+    orb_frame_psram_free(jb->ss);
+    orb_frame_psram_free(jb->ww);
+    memset(jb, 0, sizeof(*jb));
+}
 
+/* 3x Chaikin smoothing + ~3px resampling + +-3pt smoothed tangents (matches v5 JS smoothStroke) */
+static bool smooth_stroke_v5(const orb_media_stroke_t *raw, float Re, v5_stroke_t *out)
+{
+    memset(out, 0, sizeof(*out));
+    if (!raw || raw->count < 2) return false;
+
+    orb_media_pt_t *buf_a = (orb_media_pt_t *)malloc(V5_MAX_CHAIKIN_PTS * sizeof(orb_media_pt_t));
+    orb_media_pt_t *buf_b = (orb_media_pt_t *)malloc(V5_MAX_CHAIKIN_PTS * sizeof(orb_media_pt_t));
+    if (!buf_a || !buf_b) {
+        free(buf_a);
+        free(buf_b);
+        return false;
+    }
+
+    int n = (int)raw->count;
+    if (n > (int)ORB_MEDIA_MAX_STROKE_PTS) n = (int)ORB_MEDIA_MAX_STROKE_PTS;
+    memcpy(buf_a, raw->pts, (size_t)n * sizeof(orb_media_pt_t));
+
+    /* 3 iterations of Chaikin corner cutting */
+    for (int it = 0; it < 3; it++) {
+        if (n < 3) break;
+        int m = 0;
+        buf_b[m++] = buf_a[0];
+        for (int i = 0; i < n - 1 && m + 2 < V5_MAX_CHAIKIN_PTS; i++) {
+            float ax = buf_a[i].x, ay = buf_a[i].y;
+            float bx = buf_a[i + 1].x, by = buf_a[i + 1].y;
+            buf_b[m].x = ax * 0.75f + bx * 0.25f;
+            buf_b[m].y = ay * 0.75f + by * 0.25f;
+            m++;
+            buf_b[m].x = ax * 0.25f + bx * 0.75f;
+            buf_b[m].y = ay * 0.25f + by * 0.75f;
+            m++;
+        }
+        buf_b[m++] = buf_a[n - 1];
+        orb_media_pt_t *sw = buf_a;
+        buf_a = buf_b;
+        buf_b = sw;
+        n = m;
+    }
+
+    /* Resample at >= 3px spacing */
+    int rn = 0;
+    buf_b[rn++] = buf_a[0];
+    for (int i = 1; i < n && rn < V5_MAX_SMOOTH_PTS; i++) {
+        float dx = buf_a[i].x - buf_b[rn - 1].x;
+        float dy = buf_a[i].y - buf_b[rn - 1].y;
+        if (dx * dx + dy * dy >= 9.0f) {
+            buf_b[rn++] = buf_a[i];
+        }
+    }
+    if (rn < 2) {
+        buf_b[rn++] = buf_a[n - 1];
+    } else if (rn < V5_MAX_SMOOTH_PTS) {
+        float dx = buf_a[n - 1].x - buf_b[rn - 1].x;
+        float dy = buf_a[n - 1].y - buf_b[rn - 1].y;
+        if (dx * dx + dy * dy > 2.25f) {
+            buf_b[rn++] = buf_a[n - 1];
+        }
+    }
+
+    out->pts = (orb_media_pt_t *)malloc((size_t)rn * sizeof(orb_media_pt_t));
+    out->tg  = (orb_media_pt_t *)malloc((size_t)rn * sizeof(orb_media_pt_t));
+    out->segs = (v5_seg_t *)malloc((size_t)(rn - 1) * sizeof(v5_seg_t));
+    if (!out->pts || !out->tg || !out->segs) {
+        free(buf_a);
+        free(buf_b);
+        v5_free_stroke(out);
+        return false;
+    }
+
+    memcpy(out->pts, buf_b, (size_t)rn * sizeof(orb_media_pt_t));
+    free(buf_a);
+    free(buf_b);
+
+    out->pt_count = (uint16_t)rn;
+    out->seg_count = (uint16_t)(rn - 1);
+
+    /* Smoothed tangents using +-3 point finite difference */
+    for (int i = 0; i < rn; i++) {
+        int ia = i - 3; if (ia < 0) ia = 0;
+        int ib = i + 3; if (ib >= rn) ib = rn - 1;
+        float tx = out->pts[ib].x - out->pts[ia].x;
+        float ty = out->pts[ib].y - out->pts[ia].y;
+        float tl = sqrtf(tx * tx + ty * ty);
+        if (tl < 1e-6f) tl = 1.0f;
+        out->tg[i].x = tx / tl;
+        out->tg[i].y = ty / tl;
+    }
+
+    /* Precompute segment geometry, cumulative arc lengths, and AABBs */
+    float cum = 0.0f;
+    float x0 = out->pts[0].x, y0 = out->pts[0].y;
+    float x1 = x0, y1 = y0;
+    for (int i = 0; i < rn - 1; i++) {
+        float ax = out->pts[i].x, ay = out->pts[i].y;
+        float bx = out->pts[i + 1].x, by = out->pts[i + 1].y;
+        float vx = bx - ax, vy = by - ay;
+        float l2 = vx * vx + vy * vy;
+        float ln = sqrtf(l2);
+        if (l2 < 1e-4f) l2 = 1e-4f;
+
+        v5_seg_t *sg = &out->segs[i];
+        sg->ax = ax;
+        sg->ay = ay;
+        sg->vx = vx;
+        sg->vy = vy;
+        sg->inv_l2 = 1.0f / l2;
+        sg->seg_len = ln;
+        sg->c0 = cum;
+        float mn_x = (ax < bx ? ax : bx) - Re;
+        float mx_x = (ax > bx ? ax : bx) + Re;
+        float mn_y = (ay < by ? ay : by) - Re;
+        float mx_y = (ay > by ? ay : by) + Re;
+        sg->xmin = (int16_t)floorf(mn_x);
+        sg->xmax = (int16_t)ceilf(mx_x);
+        sg->ymin = (int16_t)floorf(mn_y);
+        sg->ymax = (int16_t)ceilf(mx_y);
+
+        cum += ln;
+        if (bx < x0) x0 = bx;
+        if (by < y0) y0 = by;
+        if (bx > x1) x1 = bx;
+        if (by > y1) y1 = by;
+    }
+    out->tot_len = (cum < 1.0f) ? 1.0f : cum;
+
+    int ix0 = (int)floorf(x0 - Re); if (ix0 < 0) ix0 = 0;
+    int iy0 = (int)floorf(y0 - Re); if (iy0 < 0) iy0 = 0;
+    int ix1 = (int)ceilf(x1 + Re);  if (ix1 >= FW) ix1 = FW - 1;
+    int iy1 = (int)ceilf(y1 + Re);  if (iy1 >= FH) iy1 = FH - 1;
+    out->sx0 = (int16_t)ix0;
+    out->sy0 = (int16_t)iy0;
+    out->sx1 = (int16_t)ix1;
+    out->sy1 = (int16_t)iy1;
+    return true;
+}
+
+/* 2-pass separable integer box blur on a bw*bh Q12 field (exact O(1)/px sliding window) */
+static void box_blur_q12_2pass(int16_t *f, int16_t *tmp, int bw, int bh, int rad)
+{
+    if (rad < 1 || bw <= 0 || bh <= 0) return;
+    const int win = 2 * rad + 1;
+    const int half = win / 2;
+
+    for (int pass = 0; pass < 2; pass++) {
+        /* Horizontal pass: f -> tmp */
+        for (int y = 0; y < bh; y++) {
+            const int16_t *src = f + (size_t)y * (size_t)bw;
+            int16_t *dst = tmp + (size_t)y * (size_t)bw;
+            int32_t acc = 0;
+            for (int x = -rad; x <= rad; x++) {
+                int cx = x < 0 ? 0 : (x >= bw ? bw - 1 : x);
+                acc += src[cx];
+            }
+            for (int x = 0; x < bw; x++) {
+                int32_t avg = (acc >= 0) ? ((acc + half) / win) : ((acc - half) / win);
+                dst[x] = (int16_t)avg;
+                int xr = x + rad + 1; if (xr >= bw) xr = bw - 1;
+                int xl = x - rad;     if (xl < 0)   xl = 0;
+                acc += src[xr] - src[xl];
+            }
+        }
+        /* Vertical pass: tmp -> f */
+        for (int x = 0; x < bw; x++) {
+            int32_t acc = 0;
+            for (int y = -rad; y <= rad; y++) {
+                int cy = y < 0 ? 0 : (y >= bh ? bh - 1 : y);
+                acc += tmp[(size_t)cy * (size_t)bw + (size_t)x];
+            }
+            for (int y = 0; y < bh; y++) {
+                int32_t avg = (acc >= 0) ? ((acc + half) / win) : ((acc - half) / win);
+                f[(size_t)y * (size_t)bw + (size_t)x] = (int16_t)avg;
+                int yr = y + rad + 1; if (yr >= bh) yr = bh - 1;
+                int yl = y - rad;     if (yl < 0)   yl = 0;
+                acc += tmp[(size_t)yr * (size_t)bw + (size_t)x]
+                     - tmp[(size_t)yl * (size_t)bw + (size_t)x];
+            }
+        }
+    }
+}
+
+static void v5_clear_active_ribbons(orb_frame_fx_t *fx)
+{
     fx->r_count = 0;
     fx->has_ribbons = false;
     for (int y = 0; y < FH; y++) {
         fx->r_row_x0[y] = FW;
         fx->r_row_x1[y] = -1;
     }
+    fx->stats.ribbon_pixels = 0;
+}
 
+void orb_frame_fx_rebuild_ribbons_async(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
+{
+    if (!fx) return;
+    v5_rebuild_cancel(fx);
+
+    uint32_t t0 = now_us();
     if (!cfg || cfg->ribbons.stroke_count == 0) {
-        fx->stats.ribbon_pixels = 0;
+        v5_clear_active_ribbons(fx);
+        fx->stats.ribbon_rebuild_us = now_us() - t0;
+        fx->stats.ribbon_rebuild_chunks = 1;
         return;
     }
 
     float R = cfg->ribbons.radius;
-    if (R < 6.0f) R = 6.0f;
+    if (R < 4.0f) R = 4.0f;
     if (R > 80.0f) R = 80.0f;
+    float F = cfg->ribbons.feather;
+    if (F < 0.0f) F = 0.0f;
+    if (F > 3.0f) F = 3.0f;
 
-    /* Count worst-case capacity across stroke bounding boxes */
-    uint32_t est = 0;
+    float Re = R * (1.0f + F);
+    int br = (int)lroundf(1.0f + R * 0.25f * F);
+    if (br < 0) br = 0;
+
+    v5_rebuild_job_t *jb = &fx->rb;
+    jb->R = R;
+    jb->F = F;
+    jb->Re = Re;
+    jb->Re2 = Re * Re;
+    jb->br = br;
+
+    int ux0 = FW, uy0 = FH, ux1 = -1, uy1 = -1;
     for (uint8_t s = 0; s < cfg->ribbons.stroke_count && s < ORB_MEDIA_MAX_STROKES; s++) {
-        const orb_media_stroke_t *st = &cfg->ribbons.strokes[s];
-        if (st->count < 2) continue;
-        float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
-        for (uint16_t i = 0; i < st->count; i++) {
-            if (st->pts[i].x < x0) x0 = st->pts[i].x;
-            if (st->pts[i].y < y0) y0 = st->pts[i].y;
-            if (st->pts[i].x > x1) x1 = st->pts[i].x;
-            if (st->pts[i].y > y1) y1 = st->pts[i].y;
-        }
-        int ix0 = (int)(x0 - R); if (ix0 < 0) ix0 = 0;
-        int iy0 = (int)(y0 - R); if (iy0 < 0) iy0 = 0;
-        int ix1 = (int)(x1 + R); if (ix1 >= FW) ix1 = FW - 1;
-        int iy1 = (int)(y1 + R); if (iy1 >= FH) iy1 = FH - 1;
-        if (ix1 >= ix0 && iy1 >= iy0) {
-            est += (uint32_t)(ix1 - ix0 + 1) * (uint32_t)(iy1 - iy0 + 1);
-        }
+        const orb_media_stroke_t *raw = &cfg->ribbons.strokes[s];
+        if (raw->count < 2) continue;
+        v5_stroke_t *dst = &jb->strokes[jb->stroke_count];
+        if (!smooth_stroke_v5(raw, Re, dst)) continue;
+        if (dst->sx0 < ux0) ux0 = dst->sx0;
+        if (dst->sy0 < uy0) uy0 = dst->sy0;
+        if (dst->sx1 > ux1) ux1 = dst->sx1;
+        if (dst->sy1 > uy1) uy1 = dst->sy1;
+        jb->stroke_count++;
     }
-    if (est == 0) {
-        fx->stats.ribbon_pixels = 0;
+
+    if (jb->stroke_count == 0 || ux0 > ux1 || uy0 > uy1) {
+        v5_rebuild_cancel(fx);
+        v5_clear_active_ribbons(fx);
+        fx->stats.ribbon_rebuild_us = now_us() - t0;
+        fx->stats.ribbon_rebuild_chunks = 1;
         return;
     }
-    if (est > 120000u) est = 120000u;
 
-    if (est > fx->r_cap) {
-        orb_frame_psram_free(fx->r_list);
-        fx->r_list = (ribbon_pix_t *)orb_frame_psram_malloc((size_t)est * sizeof(ribbon_pix_t));
-        fx->r_cap = fx->r_list ? est : 0;
+    /* Expand union bbox by 2*br + 2 so 2-pass box blur matches full-screen blur exactly */
+    int pad = 2 * br + 2;
+    ux0 -= pad; if (ux0 < 0) ux0 = 0;
+    uy0 -= pad; if (uy0 < 0) uy0 = 0;
+    ux1 += pad; if (ux1 >= FW) ux1 = FW - 1;
+    uy1 += pad; if (uy1 >= FH) uy1 = FH - 1;
+
+    jb->ux0 = (int16_t)ux0;
+    jb->uy0 = (int16_t)uy0;
+    jb->ux1 = (int16_t)ux1;
+    jb->uy1 = (int16_t)uy1;
+    jb->bw = ux1 - ux0 + 1;
+    jb->bh = uy1 - uy0 + 1;
+
+    size_t n_px = (size_t)jb->bw * (size_t)jb->bh;
+    jb->wx = (int16_t *)orb_frame_psram_calloc(n_px, sizeof(int16_t));
+    jb->wy = (int16_t *)orb_frame_psram_calloc(n_px, sizeof(int16_t));
+    jb->ll = (uint16_t *)orb_frame_psram_calloc(n_px, sizeof(uint16_t));
+    jb->ss = (uint16_t *)orb_frame_psram_calloc(n_px, sizeof(uint16_t));
+    jb->ww = (uint16_t *)orb_frame_psram_calloc(n_px, sizeof(uint16_t));
+    if (!jb->wx || !jb->wy || !jb->ll || !jb->ss || !jb->ww) {
+        v5_rebuild_cancel(fx);
+        return;
     }
-    if (!fx->r_list) return;
 
-    if (!fx->rdx_map) fx->rdx_map = (int16_t *)orb_frame_psram_calloc((size_t)FW * FH, sizeof(int16_t));
-    if (!fx->rdy_map) fx->rdy_map = (int16_t *)orb_frame_psram_calloc((size_t)FW * FH, sizeof(int16_t));
-    if (!fx->rdx_map || !fx->rdy_map) return;
+    jb->active = true;
+    jb->stage = 0;
+    jb->cur_stroke = 0;
+    jb->cur_y = jb->strokes[0].sy0;
+    jb->accum_us = now_us() - t0;
+    jb->chunks = 0;
+}
 
-    const float R2 = R * R;
-    float cum[ORB_MEDIA_MAX_STROKE_PTS];
+static void v5_rasterize_row(orb_frame_fx_t *fx, const v5_stroke_t *st, int y)
+{
+    v5_rebuild_job_t *jb = &fx->rb;
+    int cx0 = fx->circle_x0[y];
+    int cx1 = fx->circle_x1[y];
+    int sx0 = st->sx0 > cx0 ? st->sx0 : cx0;
+    int sx1 = st->sx1 < cx1 ? st->sx1 : cx1;
+    if (sx0 > sx1) return;
 
-    for (uint8_t s = 0; s < cfg->ribbons.stroke_count && s < ORB_MEDIA_MAX_STROKES; s++) {
-        const orb_media_stroke_t *st = &cfg->ribbons.strokes[s];
-        if (st->count < 2) continue;
-
-        cum[0] = 0.0f;
-        float x0 = st->pts[0].x, y0 = st->pts[0].y;
-        float x1 = x0, y1 = y0;
-        for (uint16_t i = 1; i < st->count; i++) {
-            float dx = st->pts[i].x - st->pts[i - 1].x;
-            float dy = st->pts[i].y - st->pts[i - 1].y;
-            cum[i] = cum[i - 1] + sqrtf(dx * dx + dy * dy);
-            if (st->pts[i].x < x0) x0 = st->pts[i].x;
-            if (st->pts[i].y < y0) y0 = st->pts[i].y;
-            if (st->pts[i].x > x1) x1 = st->pts[i].x;
-            if (st->pts[i].y > y1) y1 = st->pts[i].y;
+    /* Collect only segments whose vertical AABB intersects scanline y */
+    uint16_t act[V5_MAX_SMOOTH_PTS];
+    int act_n = 0;
+    for (uint16_t i = 0; i < st->seg_count; i++) {
+        if (y >= st->segs[i].ymin && y <= st->segs[i].ymax) {
+            act[act_n++] = i;
         }
-        float tot = cum[st->count - 1];
-        if (tot < 1.0f) tot = 1.0f;
+    }
+    if (act_n == 0) return;
 
-        int ix0 = (int)(x0 - R); if (ix0 < 0) ix0 = 0;
-        int iy0 = (int)(y0 - R); if (iy0 < 0) iy0 = 0;
-        int ix1 = (int)(x1 + R); if (ix1 >= FW) ix1 = FW - 1;
-        int iy1 = (int)(y1 + R); if (iy1 >= FH) iy1 = FH - 1;
+    const float Re = jb->Re;
+    const float Re2 = jb->Re2;
+    const float inv_Re = 1.0f / Re;
+    const float inv_tot = 1.0f / st->tot_len;
+    const size_t row_off = (size_t)(y - jb->uy0) * (size_t)jb->bw;
 
-        for (int y = iy0; y <= iy1; y++) {
-            int cx0 = fx->circle_x0[y];
-            int cx1 = fx->circle_x1[y];
-            int sx0 = ix0 > cx0 ? ix0 : cx0;
-            int sx1 = ix1 < cx1 ? ix1 : cx1;
-            for (int x = sx0; x <= sx1; x++) {
-                float best = 1e9f, bs = 0.0f, bnx = 0.0f, bny = 0.0f;
-                for (uint16_t i = 1; i < st->count; i++) {
-                    float ax = st->pts[i - 1].x, ay = st->pts[i - 1].y;
-                    float vx = st->pts[i].x - ax, vy = st->pts[i].y - ay;
-                    float l2 = vx * vx + vy * vy;
-                    if (l2 < 1e-4f) l2 = 1e-4f;
-                    float u = (((float)x - ax) * vx + ((float)y - ay) * vy) / l2;
-                    if (u < 0.0f) u = 0.0f;
-                    else if (u > 1.0f) u = 1.0f;
-                    float qx = ax + u * vx - (float)x;
-                    float qy = ay + u * vy - (float)y;
-                    float d2 = qx * qx + qy * qy;
-                    if (d2 < best) {
-                        best = d2;
-                        float ln = sqrtf(l2);
-                        bs = cum[i - 1] + u * ln;
-                        bnx = -vy / ln;
-                        bny =  vx / ln;
-                    }
-                }
-                if (best >= R2) continue;
-                if (fx->r_count >= fx->r_cap) break;
+    for (int x = sx0; x <= sx1; x++) {
+        float fx_p = (float)x;
+        float fy_p = (float)y;
+        float best = Re2;
+        int bi = -1;
+        float bu = 0.0f;
 
-                float dd = sqrtf(best);
-                float f = 1.0f - dd / R;
-                float w = f * f * (3.0f - 2.0f * f);
-                float s_norm = bs / tot;
-                if (s_norm < 0.0f) s_norm = 0.0f;
-                if (s_norm > 1.0f) s_norm = 1.0f;
-                /* Precompute pow(s, 1.3) * smoothstep_w once! */
-                float gain = powf(s_norm, 1.3f) * w;
+        for (int k = 0; k < act_n; k++) {
+            const v5_seg_t *sg = &st->segs[act[k]];
+            if (x < sg->xmin || x > sg->xmax) continue;
+            float u = ((fx_p - sg->ax) * sg->vx + (fy_p - sg->ay) * sg->vy) * sg->inv_l2;
+            if (u < 0.0f) u = 0.0f;
+            else if (u > 1.0f) u = 1.0f;
+            float qx = sg->ax + u * sg->vx - fx_p;
+            float qy = sg->ay + u * sg->vy - fy_p;
+            float d2 = qx * qx + qy * qy;
+            if (d2 < best) {
+                best = d2;
+                bi = (int)act[k];
+                bu = u;
+            }
+        }
+        if (bi < 0) continue;
 
-                ribbon_pix_t *rp = &fx->r_list[fx->r_count++];
-                rp->x = (uint16_t)x;
-                rp->y = (uint16_t)y;
-                float arc_scaled = bs * 16.0f;
-                if (arc_scaled > 65535.0f) arc_scaled = 65535.0f;
-                rp->arc_q4 = (uint16_t)lroundf(arc_scaled);
-                int gq = (int)lroundf(gain * 4096.0f);
-                rp->gain_q12 = (uint16_t)(gq > 4096 ? 4096 : gq);
-                int nxq = (int)lroundf(bnx * 127.0f);
-                int nyq = (int)lroundf(bny * 127.0f);
-                rp->nx_q7 = (int8_t)(nxq < -127 ? -127 : (nxq > 127 ? 127 : nxq));
-                rp->ny_q7 = (int8_t)(nyq < -127 ? -127 : (nyq > 127 ? 127 : nyq));
-                rp->reserved = 0;
+        float d = sqrtf(best);
+        float t = 1.0f - d * inv_Re;
+        if (t <= 0.0f) continue;
+        /* Smootherstep: 6t^5 - 15t^4 + 10t^3 */
+        float w = t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+        int32_t w_q12 = (int32_t)lroundf(w * 4096.0f);
+        if (w_q12 <= 0) continue;
 
-                if (x < fx->r_row_x0[y]) fx->r_row_x0[y] = (int16_t)x;
-                if (x > fx->r_row_x1[y]) fx->r_row_x1[y] = (int16_t)x;
+        /* Interpolate smoothed tangents at endpoints of closest segment */
+        const orb_media_pt_t *ta = &st->tg[bi];
+        const orb_media_pt_t *tb = &st->tg[bi + 1];
+        float tx = ta->x * (1.0f - bu) + tb->x * bu;
+        float ty = ta->y * (1.0f - bu) + tb->y * bu;
+        float tl = sqrtf(tx * tx + ty * ty);
+        if (tl < 1e-6f) tl = 1.0f;
+        float nx = -ty / tl;
+        float ny =  tx / tl;
+
+        float L = st->segs[bi].c0 + bu * st->segs[bi].seg_len;
+        float S = L * inv_tot;
+        if (S < 0.0f) S = 0.0f;
+        else if (S > 1.0f) S = 1.0f;
+
+        size_t id = row_off + (size_t)(x - jb->ux0);
+        int32_t nwx = (int32_t)jb->wx[id] + (int32_t)lroundf(w * nx * 4096.0f);
+        int32_t nwy = (int32_t)jb->wy[id] + (int32_t)lroundf(w * ny * 4096.0f);
+        if (nwx > 32767) nwx = 32767; else if (nwx < -32768) nwx = -32768;
+        if (nwy > 32767) nwy = 32767; else if (nwy < -32768) nwy = -32768;
+        jb->wx[id] = (int16_t)nwx;
+        jb->wy[id] = (int16_t)nwy;
+
+        float L_q4_f = L * 16.0f;
+        if (L_q4_f > 65535.0f) L_q4_f = 65535.0f;
+        uint32_t L_q4 = (uint32_t)lroundf(L_q4_f);
+        uint32_t S_enc = 1u + (uint32_t)lroundf(S * 32766.0f);
+
+        uint32_t old_w = jb->ww[id];
+        if (old_w == 0u) {
+            jb->ll[id] = (uint16_t)L_q4;
+            jb->ss[id] = (uint16_t)S_enc;
+            jb->ww[id] = (uint16_t)(w_q12 > 65535 ? 65535 : w_q12);
+        } else {
+            uint32_t new_w = old_w + (uint32_t)w_q12;
+            uint32_t old_s = (uint32_t)(jb->ss[id] - 1u);
+            uint32_t new_l = ((uint32_t)jb->ll[id] * old_w + L_q4 * (uint32_t)w_q12) / new_w;
+            uint32_t new_s = (old_s * old_w + (S_enc - 1u) * (uint32_t)w_q12) / new_w;
+            jb->ll[id] = (uint16_t)(new_l > 65535u ? 65535u : new_l);
+            jb->ss[id] = (uint16_t)(1u + (new_s > 32766u ? 32766u : new_s));
+            jb->ww[id] = (uint16_t)(new_w > 65535u ? 65535u : new_w);
+        }
+    }
+}
+
+static void v5_finalize_and_swap(orb_frame_fx_t *fx)
+{
+    v5_rebuild_job_t *jb = &fx->rb;
+    const int bw = jb->bw;
+    const int bh = jb->bh;
+    const size_t n_px = (size_t)bw * (size_t)bh;
+
+    /* Free ww first and reuse that memory budget for boxBlur scratch tmp */
+    orb_frame_psram_free(jb->ww);
+    jb->ww = NULL;
+
+    if (jb->br >= 1) {
+        int16_t *tmp = (int16_t *)orb_frame_psram_malloc(n_px * sizeof(int16_t));
+        if (tmp) {
+            box_blur_q12_2pass(jb->wx, tmp, bw, bh, jb->br);
+            box_blur_q12_2pass(jb->wy, tmp, bw, bh, jb->br);
+            orb_frame_psram_free(tmp);
+        }
+    }
+
+    /* Propagate L/S into blur-halo pixels (where ss==0) from nearest written neighbor
+     * along rows (forward + backward) then columns (forward + backward) */
+    for (int y = 0; y < bh; y++) {
+        size_t r = (size_t)y * (size_t)bw;
+        for (int x = 1; x < bw; x++) {
+            if (jb->ss[r + (size_t)x] == 0u && jb->ss[r + (size_t)(x - 1)] != 0u) {
+                jb->ll[r + (size_t)x] = jb->ll[r + (size_t)(x - 1)];
+                jb->ss[r + (size_t)x] = jb->ss[r + (size_t)(x - 1)];
+            }
+        }
+        for (int x = bw - 2; x >= 0; x--) {
+            if (jb->ss[r + (size_t)x] == 0u && jb->ss[r + (size_t)(x + 1)] != 0u) {
+                jb->ll[r + (size_t)x] = jb->ll[r + (size_t)(x + 1)];
+                jb->ss[r + (size_t)x] = jb->ss[r + (size_t)(x + 1)];
+            }
+        }
+    }
+    for (int x = 0; x < bw; x++) {
+        for (int y = 1; y < bh; y++) {
+            size_t cur = (size_t)y * (size_t)bw + (size_t)x;
+            size_t prv = cur - (size_t)bw;
+            if (jb->ss[cur] == 0u && jb->ss[prv] != 0u) {
+                jb->ll[cur] = jb->ll[prv];
+                jb->ss[cur] = jb->ss[prv];
+            }
+        }
+        for (int y = bh - 2; y >= 0; y--) {
+            size_t cur = (size_t)y * (size_t)bw + (size_t)x;
+            size_t nxt = cur + (size_t)bw;
+            if (jb->ss[cur] == 0u && jb->ss[nxt] != 0u) {
+                jb->ll[cur] = jb->ll[nxt];
+                jb->ss[cur] = jb->ss[nxt];
             }
         }
     }
 
-    fx->has_ribbons = (fx->r_count > 0);
-    fx->stats.ribbon_pixels = fx->r_count;
+    /* Count active pixels (|WX| + |WY| > 0.004 -> > 16 in Q12) inside circular screen */
+    const int32_t thresh_q12 = 16;
+    uint32_t active_cnt = 0;
+    for (int ly = 0; ly < bh; ly++) {
+        int gy = jb->uy0 + ly;
+        int cx0 = fx->circle_x0[gy];
+        int cx1 = fx->circle_x1[gy];
+        size_t r = (size_t)ly * (size_t)bw;
+        for (int lx = 0; lx < bw; lx++) {
+            int gx = jb->ux0 + lx;
+            if (gx < cx0 || gx > cx1) continue;
+            int32_t mag = abs((int)jb->wx[r + (size_t)lx]) + abs((int)jb->wy[r + (size_t)lx]);
+            if (mag > thresh_q12) active_cnt++;
+        }
+    }
+
+    if (active_cnt == 0u) {
+        v5_clear_active_ribbons(fx);
+        return;
+    }
+
+    if (active_cnt > fx->r_cap) {
+        ribbon_pix_t *nl = (ribbon_pix_t *)orb_frame_psram_malloc((size_t)active_cnt * sizeof(ribbon_pix_t));
+        if (!nl) return;
+        orb_frame_psram_free(fx->r_list);
+        fx->r_list = nl;
+        fx->r_cap = active_cnt;
+    }
+    if (!fx->rdx_map) fx->rdx_map = (int16_t *)orb_frame_psram_calloc((size_t)FW * FH, sizeof(int16_t));
+    if (!fx->rdy_map) fx->rdy_map = (int16_t *)orb_frame_psram_calloc((size_t)FW * FH, sizeof(int16_t));
+    if (!fx->rdx_map || !fx->rdy_map) return;
+
+    /* Clear old rdx/rdy spans before switching to new row bounds */
+    for (int y = 0; y < FH; y++) {
+        if (fx->r_row_x0[y] <= fx->r_row_x1[y]) {
+            size_t cnt = (size_t)(fx->r_row_x1[y] - fx->r_row_x0[y] + 1);
+            memset(&fx->rdx_map[(size_t)y * FW + (size_t)fx->r_row_x0[y]], 0, cnt * sizeof(int16_t));
+            memset(&fx->rdy_map[(size_t)y * FW + (size_t)fx->r_row_x0[y]], 0, cnt * sizeof(int16_t));
+        }
+        fx->r_row_x0[y] = FW;
+        fx->r_row_x1[y] = -1;
+    }
+
+    uint32_t out_n = 0;
+    for (int ly = 0; ly < bh; ly++) {
+        int gy = jb->uy0 + ly;
+        int cx0 = fx->circle_x0[gy];
+        int cx1 = fx->circle_x1[gy];
+        size_t r = (size_t)ly * (size_t)bw;
+        for (int lx = 0; lx < bw; lx++) {
+            int gx = jb->ux0 + lx;
+            if (gx < cx0 || gx > cx1) continue;
+            size_t id = r + (size_t)lx;
+            int32_t wx = jb->wx[id];
+            int32_t wy = jb->wy[id];
+            if (abs((int)wx) + abs((int)wy) <= thresh_q12) continue;
+
+            float s_norm = (jb->ss[id] > 0u) ? ((float)(jb->ss[id] - 1u) / 32766.0f) : 0.0f;
+            float gain = powf(s_norm, 1.3f);
+            int gq = (int)lroundf(gain * 4096.0f);
+            if (gq > 4096) gq = 4096;
+
+            ribbon_pix_t *rp = &fx->r_list[out_n++];
+            rp->x = (uint16_t)gx;
+            rp->y = (uint16_t)gy;
+            rp->arc_q4 = jb->ll[id];
+            rp->gain_q12 = (uint16_t)gq;
+            rp->wx_q10 = (int16_t)((wx + (wx >= 0 ? 2 : -2)) >> 2); /* Q12 -> Q10 */
+            rp->wy_q10 = (int16_t)((wy + (wy >= 0 ? 2 : -2)) >> 2);
+
+            if (gx < fx->r_row_x0[gy]) fx->r_row_x0[gy] = (int16_t)gx;
+            if (gx > fx->r_row_x1[gy]) fx->r_row_x1[gy] = (int16_t)gx;
+        }
+    }
+
+    fx->r_count = out_n;
+    fx->has_ribbons = (out_n > 0u);
+    fx->stats.ribbon_pixels = out_n;
+}
+
+bool orb_frame_fx_rebuild_step(orb_frame_fx_t *fx, uint32_t budget_us)
+{
+    if (!fx || !fx->rb.active) return false;
+    v5_rebuild_job_t *jb = &fx->rb;
+    uint32_t t_start = now_us();
+    jb->chunks++;
+
+    if (jb->stage == 0) {
+        int rows_done = 0;
+        while (jb->cur_stroke < jb->stroke_count) {
+            const v5_stroke_t *st = &jb->strokes[jb->cur_stroke];
+            while (jb->cur_y <= st->sy1) {
+                v5_rasterize_row(fx, st, jb->cur_y);
+                jb->cur_y++;
+                rows_done++;
+                if ((rows_done & 7) == 0 && (now_us() - t_start) >= budget_us) {
+                    jb->accum_us += (now_us() - t_start);
+                    return false;
+                }
+            }
+            jb->cur_stroke++;
+            if (jb->cur_stroke < jb->stroke_count) {
+                jb->cur_y = jb->strokes[jb->cur_stroke].sy0;
+            }
+        }
+        jb->stage = 1;
+        /* If budget already mostly spent on rasterization, defer blur+compact to next tick */
+        if (budget_us < 1000000u && (now_us() - t_start) >= budget_us) {
+            jb->accum_us += (now_us() - t_start);
+            return false;
+        }
+    }
+
+    if (jb->stage == 1) {
+        v5_finalize_and_swap(fx);
+        jb->accum_us += (now_us() - t_start);
+        fx->stats.ribbon_rebuild_us = jb->accum_us;
+        fx->stats.ribbon_rebuild_chunks = jb->chunks;
+        v5_rebuild_cancel(fx);
+        return true;
+    }
+
+    return false;
+}
+
+bool orb_frame_fx_is_rebuilding(const orb_frame_fx_t *fx)
+{
+    return fx ? fx->rb.active : false;
+}
+
+void orb_frame_fx_rebuild_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
+{
+    if (!fx) return;
+    orb_frame_fx_rebuild_ribbons_async(fx, cfg);
+    while (fx->rb.active) {
+        (void)orb_frame_fx_rebuild_step(fx, UINT32_MAX);
+    }
 }
 
 /* ============================================================================
@@ -568,7 +1164,7 @@ static void compute_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
 
     const float t = fx->t_sec;
     const float A = cfg->ribbons.amp;
-    const float wl = cfg->ribbons.wavelength > 10.0f ? cfg->ribbons.wavelength : 120.0f;
+    const float wl = cfg->ribbons.wavelength > 10.0f ? cfg->ribbons.wavelength : 200.0f;
     const float w = cfg->ribbons.speed * 3.0f;
 
     /* Fixed-point phase multipliers: arc_q4 is arc*16, we want phase in u10 (1024 / 2pi) */
@@ -594,8 +1190,8 @@ static void compute_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
         int32_t a_q8  = (ag_q8 * wave_q14) >> 14;
 
         uint32_t idx = (uint32_t)rp->y * FW + (uint32_t)rp->x;
-        fx->rdx_map[idx] = (int16_t)(fx->rdx_map[idx] + ((a_q8 * (int32_t)rp->nx_q7) >> 7));
-        fx->rdy_map[idx] = (int16_t)(fx->rdy_map[idx] + ((a_q8 * (int32_t)rp->ny_q7) >> 7));
+        fx->rdx_map[idx] = (int16_t)((a_q8 * (int32_t)rp->wx_q10) >> 10);
+        fx->rdy_map[idx] = (int16_t)((a_q8 * (int32_t)rp->wy_q10) >> 10);
     }
 }
 
@@ -644,18 +1240,69 @@ static void render_warp(orb_frame_fx_t *fx,
             continue;
         }
 
-        /* Row-mode wind (or no wind) + ribbons on this row */
+        /* Row-mode wind (or no wind) + v5 ribbons on this row:
+         * Fast memcpy outside ribbon span; bilinear sampling ONLY on ribbon-influenced pixels. */
         if (!wind_on || row_mode) {
-            int32_t base_x_q8 = ox_q8 + (wind_on ? fx->row_dx[y] : 0);
-            int32_t base_y_q8 = (y << 8) + oy_q8;
+            int shift_y = oy_q8 >> 8;
+            int iy_base = y + shift_y;
+            if (iy_base < 0) iy_base = 0;
+            else if (iy_base >= SRC_S) iy_base = SRC_S - 1;
+            const uint16_t *srow = src_512 + (size_t)iy_base * SRC_S;
+            int shift_x = (ox_q8 + (wind_on ? fx->row_dx[y] : 0)) >> 8;
+
+            int rx0 = fx->r_row_x0[y];
+            int rx1 = fx->r_row_x1[y];
+            if (rx0 < x0) rx0 = x0;
+            if (rx1 > x1) rx1 = x1;
+
+            /* Left fast span [x0 .. rx0 - 1] */
+            if (x0 < rx0) {
+                int sx_s = x0 + shift_x;
+                int sx_e = (rx0 - 1) + shift_x;
+                if (sx_s >= 0 && sx_e < SRC_S) {
+                    memcpy(drow + x0, srow + sx_s, (size_t)(rx0 - x0) * sizeof(uint16_t));
+                } else {
+                    for (int x = x0; x < rx0; x++) {
+                        int ix = x + shift_x;
+                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                        drow[x] = srow[ix];
+                    }
+                }
+            }
+
+            /* Middle ribbon span [rx0 .. rx1]: bilinear ONLY where displacement != 0 */
+            int32_t base_x_q8 = shift_x << 8;
+            int32_t base_y_q8 = (y + shift_y) << 8;
             const int16_t *rdx = fx->rdx_map + (size_t)y * FW;
             const int16_t *rdy = fx->rdy_map + (size_t)y * FW;
-            for (int x = x0; x <= x1; x++) {
-                int ix = ((x << 8) + base_x_q8 - rdx[x]) >> 8;
-                int iy = (base_y_q8 - rdy[x]) >> 8;
-                if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
-                drow[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
+            for (int x = rx0; x <= rx1; x++) {
+                int16_t dx = rdx[x];
+                int16_t dy = rdy[x];
+                if ((dx | dy) == 0) {
+                    int ix = x + shift_x;
+                    if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                    drow[x] = srow[ix];
+                } else {
+                    drow[x] = sample_rgb565_bilerp(src_512,
+                                                   (x << 8) + base_x_q8 - dx,
+                                                   base_y_q8 - dy,
+                                                   x, y);
+                }
+            }
+
+            /* Right fast span [rx1 + 1 .. x1] */
+            if (rx1 < x1) {
+                int sx_s = (rx1 + 1) + shift_x;
+                int sx_e = x1 + shift_x;
+                if (sx_s >= 0 && sx_e < SRC_S) {
+                    memcpy(drow + rx1 + 1, srow + sx_s, (size_t)(x1 - rx1) * sizeof(uint16_t));
+                } else {
+                    for (int x = rx1 + 1; x <= x1; x++) {
+                        int ix = x + shift_x;
+                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                        drow[x] = srow[ix];
+                    }
+                }
             }
             continue;
         }
@@ -704,11 +1351,19 @@ static void render_warp(orb_frame_fx_t *fx,
                 }
             } else {
                 for (; x <= cell_end; x++) {
-                    int ix = ((x << 8) + ox_q8 + (wx_q12 >> 4) - rdx[x]) >> 8;
-                    int iy = (by_q8 + (wy_q12 >> 4) - rdy[x]) >> 8;
-                    if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                    if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
-                    drow[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
+                    int16_t dx = rdx[x];
+                    int16_t dy = rdy[x];
+                    int32_t sx_q8 = (x << 8) + ox_q8 + (wx_q12 >> 4) - dx;
+                    int32_t sy_q8 = by_q8 + (wy_q12 >> 4) - dy;
+                    if ((dx | dy) != 0) {
+                        drow[x] = sample_rgb565_bilerp(src_512, sx_q8, sy_q8, x, y);
+                    } else {
+                        int ix = sx_q8 >> 8;
+                        int iy = sy_q8 >> 8;
+                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                        if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
+                        drow[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
+                    }
                     wx_q12 += step_x_q12;
                     wy_q12 += step_y_q12;
                 }
@@ -758,7 +1413,7 @@ static void blit_fog_layer(const orb_frame_fx_t *fx,
             if (fa == 0) continue;
             uint32_t a = ((uint32_t)fa * density_q8) >> 8;
             if (a > 255u) a = 255u;
-            drow[x] = rgb565_screen(drow[x], cr, cg, cb, (uint8_t)a);
+            drow[x] = rgb565_screen_dither(drow[x], cr, cg, cb, (uint8_t)a, x, y);
         }
     }
 }
@@ -907,7 +1562,7 @@ static void render_particles(orb_frame_fx_t *fx,
                 uint8_t ar = (uint8_t)((cr * a) >> 8);
                 uint8_t ag = (uint8_t)((cg * a) >> 8);
                 uint8_t ab = (uint8_t)((cb * a) >> 8);
-                drow[x] = rgb565_add(drow[x], ar, ag, ab);
+                drow[x] = rgb565_add_dither(drow[x], ar, ag, ab, x, y);
             }
         }
     }
@@ -1055,7 +1710,7 @@ static void render_sheen_band(const orb_frame_fx_t *fx,
             if (idx <= 0 || idx >= 255) continue;
             const uint8_t *c = lut[idx];
             if ((c[0] | c[1] | c[2]) == 0) continue;
-            drow[x] = rgb565_add(drow[x], c[0], c[1], c[2]);
+            drow[x] = rgb565_add_dither(drow[x], c[0], c[1], c[2], x, y);
         }
     }
 }

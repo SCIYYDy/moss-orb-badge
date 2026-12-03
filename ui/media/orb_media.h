@@ -41,6 +41,11 @@ typedef enum {
 } orb_fx_wind_mode_t;
 
 typedef enum {
+    ORB_FX_RIBBON_V5 = 0,
+    ORB_FX_RIBBON_V4 = 1,
+} orb_fx_ribbon_alg_t;
+
+typedef enum {
     ORB_FX_SHEEN_HOLO  = 0,
     ORB_FX_SHEEN_GOLD  = 1,
     ORB_FX_SHEEN_WHITE = 2,
@@ -84,13 +89,15 @@ typedef struct {
     } wind;
 
     struct {
-        bool               on;
-        float              amp;
-        float              radius;
-        float              wavelength;
-        float              speed;
-        uint8_t            stroke_count;
-        orb_media_stroke_t strokes[ORB_MEDIA_MAX_STROKES];
+        bool                on;
+        orb_fx_ribbon_alg_t alg;
+        float               feather;
+        float               amp;
+        float               radius;
+        float               wavelength;
+        float               speed;
+        uint8_t             stroke_count;
+        orb_media_stroke_t  strokes[ORB_MEDIA_MAX_STROKES];
     } ribbons;
 
     struct {
@@ -173,7 +180,7 @@ typedef struct {
 
 /* ---- Defaults & JSON helpers ---- */
 
-/** Populate FX struct with exact defaults from frame-motion-demo-v4. */
+/** Populate FX struct with finalized v5 defaults. */
 void orb_media_fx_defaults(orb_media_fx_t *fx);
 
 /** Populate metadata struct with defaults. */

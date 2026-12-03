@@ -314,11 +314,6 @@ input[type="range"]::-webkit-slider-thumb {
   color: #ffd58a;
 }
 
-/* FX sub-rows */
-.fx-section { display: flex; flex-direction: column; gap: 11px; }
-.fx-section.disabled { opacity: 0.42; pointer-events: none; }
-.fx-label { font-size: 12px; color: var(--mut); margin-bottom: 5px; }
-
 /* Sticky Footer */
 .footer-bar {
   position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
@@ -529,47 +524,17 @@ input[type="range"]::-webkit-slider-thumb {
     <div class="estimate-bar" id="estimateBar">选择文件后将计算预计帧数、画质与占用空间</div>
   </div>
 
-  <!-- 5. Board FX -->
+  <!-- 5. Board FX (single switch, writes finalized default FX metadata) -->
   <div class="card">
-    <div class="card-head">
+    <div class="card-head" style="margin-bottom:0;">
       <div>
         <div class="card-title">屏幕动效</div>
-        <div class="card-sub">写入 ORBM 动效元数据</div>
+        <div class="card-sub">开启默认全息流光、轻雾、星尘粒子与陀螺仪视差</div>
       </div>
       <label class="switch" aria-label="开启动效">
         <input type="checkbox" id="fxToggle" checked>
         <span class="slider-sw"></span>
       </label>
-    </div>
-    <div class="fx-section" id="fxSection">
-      <div>
-        <div class="fx-label">粒子</div>
-        <div class="pill-scroll" id="particleGroup">
-          <button type="button" class="chip" data-p="none">无</button>
-          <button type="button" class="chip active" data-p="dust">星尘</button>
-          <button type="button" class="chip" data-p="petal">花瓣</button>
-          <button type="button" class="chip" data-p="snow">落雪</button>
-          <button type="button" class="chip" data-p="ember">火星</button>
-          <button type="button" class="chip" data-p="star">星辉</button>
-        </div>
-      </div>
-      <div>
-        <div class="fx-label">流光</div>
-        <div class="pill-scroll" id="sheenGroup">
-          <button type="button" class="chip" data-sheen="none">关闭</button>
-          <button type="button" class="chip active" data-sheen="holo">幻彩</button>
-          <button type="button" class="chip" data-sheen="gold">流金</button>
-          <button type="button" class="chip" data-sheen="white">银白</button>
-        </div>
-      </div>
-      <div>
-        <div class="fx-label">雾气与环境</div>
-        <div class="pill-row">
-          <button type="button" class="chip active" id="fogChip">轻雾</button>
-          <button type="button" class="chip" id="windChip">微风摇曳</button>
-          <button type="button" class="chip active" id="parallaxChip">陀螺仪视差</button>
-        </div>
-      </div>
     </div>
   </div>
 </div>
@@ -856,12 +821,7 @@ const STATE = {
   border: 'none',
   qualityMode: 'adaptive',
   fx: {
-    enabled: true,
-    particle: 'dust',
-    sheen: 'holo',
-    fog: true,
-    wind: false,
-    parallax: true
+    enabled: true
   },
   busy: false
 };
@@ -1143,46 +1103,36 @@ function drawFxPreview(nowMs) {
   fxCtx.arc(256, 256, 233, 0, Math.PI * 2);
   fxCtx.clip();
 
-  if (STATE.fx.fog) {
-    const g = fxCtx.createRadialGradient(256, 420, 30, 256, 380, 240);
-    g.addColorStop(0, 'rgba(255,246,236,0.22)');
-    g.addColorStop(1, 'rgba(255,246,236,0)');
-    fxCtx.fillStyle = g;
-    fxCtx.fillRect(0, 140, 512, 372);
-  }
-  if (STATE.fx.sheen !== 'none') {
-    const sweep = ((t * 0.35) % 1.8) - 0.4;
-    const x0 = sweep * 512;
-    const sg = fxCtx.createLinearGradient(x0 - 110, 0, x0 + 110, 512);
-    const col = STATE.fx.sheen === 'gold' ? 'rgba(255,214,140,0.18)'
-              : STATE.fx.sheen === 'white' ? 'rgba(255,255,255,0.16)'
-              : 'rgba(124,92,255,0.18)';
-    sg.addColorStop(0, 'transparent');
-    sg.addColorStop(0.5, col);
-    sg.addColorStop(1, 'transparent');
-    fxCtx.fillStyle = sg;
-    fxCtx.fillRect(0, 0, 512, 512);
-  }
-  if (STATE.fx.particle !== 'none') {
-    const pCol = STATE.fx.particle === 'petal' ? '#ff9ec4'
-               : STATE.fx.particle === 'snow' ? '#ffffff'
-               : STATE.fx.particle === 'ember' ? '#ff7e5f'
-               : STATE.fx.particle === 'star' ? '#7cd4ff'
-               : '#ffd68c';
-    const dir = (STATE.fx.particle === 'snow' || STATE.fx.particle === 'petal') ? 1 : -1;
-    fxCtx.fillStyle = pCol;
-    for (const p of previewParticles) {
-      p.y += p.vy * dir * -1.2;
-      p.x += p.vx + Math.sin(t * 1.4 + p.phase) * 0.25;
-      if (p.y < 10) p.y = 502;
-      if (p.y > 502) p.y = 10;
-      if (p.x < 10) p.x = 502;
-      if (p.x > 502) p.x = 10;
-      fxCtx.globalAlpha = 0.5 + 0.4 * Math.sin(t * 2 + p.phase);
-      fxCtx.beginPath();
-      fxCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-      fxCtx.fill();
-    }
+  /* Preview finalized default FX: soft warm fog + holo sheen sweep + golden dust */
+  const g = fxCtx.createRadialGradient(256, 420, 30, 256, 380, 240);
+  g.addColorStop(0, 'rgba(255,246,236,0.22)');
+  g.addColorStop(1, 'rgba(255,246,236,0)');
+  fxCtx.fillStyle = g;
+  fxCtx.fillRect(0, 140, 512, 372);
+
+  const sweep = ((t * 0.35) % 1.8) - 0.4;
+  const x0 = sweep * 512;
+  const sg = fxCtx.createLinearGradient(x0 - 110, 0, x0 + 110, 512);
+  sg.addColorStop(0, 'transparent');
+  sg.addColorStop(0.35, 'rgba(124,92,255,0.16)');
+  sg.addColorStop(0.5, 'rgba(47,211,255,0.18)');
+  sg.addColorStop(0.65, 'rgba(255,143,197,0.16)');
+  sg.addColorStop(1, 'transparent');
+  fxCtx.fillStyle = sg;
+  fxCtx.fillRect(0, 0, 512, 512);
+
+  fxCtx.fillStyle = '#ffd68c';
+  for (const p of previewParticles) {
+    p.y += p.vy * 1.2;
+    p.x += p.vx + Math.sin(t * 1.4 + p.phase) * 0.25;
+    if (p.y < 10) p.y = 502;
+    if (p.y > 502) p.y = 10;
+    if (p.x < 10) p.x = 502;
+    if (p.x > 502) p.x = 10;
+    fxCtx.globalAlpha = 0.5 + 0.4 * Math.sin(t * 2 + p.phase);
+    fxCtx.beginPath();
+    fxCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
+    fxCtx.fill();
   }
   fxCtx.restore();
 }
@@ -1450,18 +1400,9 @@ async function updateEstimate() {
   }
 }
 
-/* ---- ORBM Binary Builder (strict docs/media-format.md) ---- */
+/* ---- ORBM Binary Builder (strict docs/media-format.md, finalized default FX) ---- */
 function buildOrbmMetadata(keptSec) {
   const fxOn = STATE.fx.enabled;
-  const pType = STATE.fx.particle;
-  const pColorMap = {
-    dust: '#ffd68c', petal: '#ff9ec4', snow: '#ffffff',
-    ember: '#ff7e5f', star: '#7cd4ff', none: '#ffd68c'
-  };
-  const pDirMap = {
-    dust: 'up', petal: 'down', snow: 'down',
-    ember: 'up', star: 'drift', none: 'up'
-  };
   const tzOffsetMin = -new Date().getTimezoneOffset();
   const sign = tzOffsetMin >= 0 ? '+' : '-';
   const absMin = Math.abs(tzOffsetMin);
@@ -1477,22 +1418,12 @@ function buildOrbmMetadata(keptSec) {
     created,
     fx: {
       enabled: fxOn,
-      wind: { on: fxOn && STATE.fx.wind, mode: 'field', amp: 4, wavelength: 150, speed: 0.8, anchor: 0.6 },
-      ribbons: { on: false, amp: 0, radius: 24, wavelength: 120, speed: 1.2, strokes: [] },
-      sheen: {
-        on: fxOn && STATE.fx.sheen !== 'none',
-        style: STATE.fx.sheen === 'none' ? 'holo' : STATE.fx.sheen,
-        strength: 0.26, width: 0.45, gyro: true, auto: true
-      },
-      fog: { on: fxOn && STATE.fx.fog, density: STATE.fx.fog ? 0.45 : 0.0, color: '#fff6ec' },
-      particles: {
-        on: fxOn && pType !== 'none',
-        type: pType,
-        color: pColorMap[pType] || '#ffd68c',
-        count: pType === 'none' ? 0 : 40,
-        dir: pDirMap[pType] || 'up'
-      },
-      parallax: { on: fxOn && STATE.fx.parallax, depth: 1.0 }
+      wind: { on: false, mode: 'field', amp: 4, wavelength: 150, speed: 0.8, anchor: 0.6 },
+      ribbons: { on: true, alg: 'v5', feather: 1.5, amp: 8, radius: 12, wavelength: 200, speed: 0.5, strokes: [] },
+      sheen: { on: true, style: 'holo', strength: 0.26, width: 0.45, gyro: true, auto: true },
+      fog: { on: true, density: 0.5, color: '#fff6ec' },
+      particles: { on: true, type: 'dust', color: '#ffd68c', count: 40, dir: 'up' },
+      parallax: { on: true, depth: 1.0 }
     }
   };
   if (keptSec > 0) meta.duration_sec = Number(keptSec.toFixed(2));
@@ -1792,24 +1723,9 @@ function wireChips(groupId, attr, cb) {
 wireChips('satGroup', 'sat', (v) => { STATE.saturation = parseFloat(v); markPreviewDirty(); });
 wireChips('borderGroup', 'border', (v) => { STATE.border = v; markPreviewDirty(); });
 wireChips('qualityGroup', 'q', (v) => { STATE.qualityMode = v; updateEstimate(); });
-wireChips('particleGroup', 'p', (v) => { STATE.fx.particle = v; });
-wireChips('sheenGroup', 'sheen', (v) => { STATE.fx.sheen = v; });
 
 $('fxToggle').addEventListener('change', (e) => {
   STATE.fx.enabled = e.target.checked;
-  $('fxSection').classList.toggle('disabled', !STATE.fx.enabled);
-});
-$('fogChip').addEventListener('click', () => {
-  STATE.fx.fog = !STATE.fx.fog;
-  $('fogChip').classList.toggle('active', STATE.fx.fog);
-});
-$('windChip').addEventListener('click', () => {
-  STATE.fx.wind = !STATE.fx.wind;
-  $('windChip').classList.toggle('active', STATE.fx.wind);
-});
-$('parallaxChip').addEventListener('click', () => {
-  STATE.fx.parallax = !STATE.fx.parallax;
-  $('parallaxChip').classList.toggle('active', STATE.fx.parallax);
 });
 
 $('doneOkBtn').addEventListener('click', () => $('progressModal').classList.remove('open'));

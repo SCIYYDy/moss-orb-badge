@@ -98,7 +98,7 @@ void orb_media_fx_defaults(orb_media_fx_t *fx)
 
     fx->enabled          = true;
 
-    fx->wind.on          = true;
+    fx->wind.on          = false;
     fx->wind.mode        = ORB_FX_WIND_FIELD;
     fx->wind.amp         = 4.0f;
     fx->wind.wavelength  = 150.0f;
@@ -106,10 +106,12 @@ void orb_media_fx_defaults(orb_media_fx_t *fx)
     fx->wind.anchor      = 0.6f;
 
     fx->ribbons.on         = true;
+    fx->ribbons.alg        = ORB_FX_RIBBON_V5;
+    fx->ribbons.feather    = 1.5f;
     fx->ribbons.amp        = 8.0f;
-    fx->ribbons.radius     = 28.0f;
-    fx->ribbons.wavelength = 120.0f;
-    fx->ribbons.speed      = 1.6f;
+    fx->ribbons.radius     = 12.0f;
+    fx->ribbons.wavelength = 200.0f;
+    fx->ribbons.speed      = 0.5f;
     fx->ribbons.stroke_count = 0;
 
     fx->sheen.on         = true;
@@ -458,8 +460,17 @@ static bool j_parse_ribbons(jcur_t *c, orb_media_fx_t *fx)
         if (!j_parse_string(c, key, sizeof(key))) return false;
         if (!j_consume(c, ':')) { c->err = true; return false; }
         double num = 0.0;
+        char str[32];
         if (strcmp(key, "on") == 0) {
             if (!j_parse_bool(c, &fx->ribbons.on)) return false;
+        } else if (strcmp(key, "alg") == 0) {
+            if (!j_parse_string(c, str, sizeof(str))) return false;
+            fx->ribbons.alg = (strcmp(str, "v4") == 0) ? ORB_FX_RIBBON_V4 : ORB_FX_RIBBON_V5;
+        } else if (strcmp(key, "feather") == 0) {
+            if (!j_parse_number(c, &num)) return false;
+            if (num < 0.0) num = 0.0;
+            if (num > 3.0) num = 3.0;
+            fx->ribbons.feather = (float)num;
         } else if (strcmp(key, "amp") == 0) {
             if (!j_parse_number(c, &num)) return false;
             fx->ribbons.amp = (float)num;
@@ -810,8 +821,10 @@ size_t orb_media_format_meta_json(const orb_media_meta_t *meta, char *buf, size_
               (double)fx->wind.anchor);
 
     jb_append(&b,
-              ",\"ribbons\":{\"on\":%s,\"amp\":%.2f,\"radius\":%.1f,\"wavelength\":%.1f,\"speed\":%.2f,\"strokes\":[",
+              ",\"ribbons\":{\"on\":%s,\"alg\":\"%s\",\"feather\":%.2f,\"amp\":%.2f,\"radius\":%.1f,\"wavelength\":%.1f,\"speed\":%.2f,\"strokes\":[",
               fx->ribbons.on ? "true" : "false",
+              (fx->ribbons.alg == ORB_FX_RIBBON_V4) ? "v4" : "v5",
+              (double)fx->ribbons.feather,
               (double)fx->ribbons.amp,
               (double)fx->ribbons.radius,
               (double)fx->ribbons.wavelength,

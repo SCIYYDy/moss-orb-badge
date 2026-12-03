@@ -70,10 +70,15 @@ typedef struct {
 } face_params_t;
 
 struct moss_face_ctx {
-    lv_obj_t *parent;
-    lv_obj_t *glow_img;
-    lv_obj_t *rim_obj;
-    lv_obj_t *face_obj;
+    lv_obj_t      *parent;
+    lv_obj_t      *glow_img;
+    lv_obj_t      *rim_obj;
+    lv_obj_t      *face_obj;
+    lv_draw_buf_t *face_buf;     /**< 336x268 ARGB8888 SDF anti-aliased face canvas */
+    int32_t        dirty_x0;
+    int32_t        dirty_y0;
+    int32_t        dirty_x1;
+    int32_t        dirty_y1;
 
     /* Expression transition state */
     moss_expr_t   prev_expr;
@@ -554,175 +559,495 @@ static face_params_t build_target_params(moss_expr_t expr, float intensity)
     return out;
 }
 
-/* ---- Vector Drawing Primitives ---- */
+/* ---- Sub-Pixel Analytical SDF Anti-Aliased Canvas Primitives ---- */
 
-static void draw_seg(lv_layer_t *layer, float x1, float y1, float x2, float y2,
-                     lv_color_t color, int32_t width, lv_opa_t opa)
+typedef struct {
+    float x;
+    float y;
+} sdf_pt_t;
+
+typedef struct {
+    float ax, ay;
+    float vx, vy;
+    float inv_l2;
+    int   xmin, xmax;
+    int   ymin, ymax;
+} sdf_seg_t;
+
+static inline void face_mark_dirty(moss_face_ctx_t *ctx, int x0, int y0, int x1, int y1)
 {
-    if (opa < 4 || width < 1) return;
-    lv_draw_line_dsc_t dsc;
-    lv_draw_line_dsc_init(&dsc);
-    dsc.p1.x = (lv_value_precise_t)lroundf(x1);
-    dsc.p1.y = (lv_value_precise_t)lroundf(y1);
-    dsc.p2.x = (lv_value_precise_t)lroundf(x2);
-    dsc.p2.y = (lv_value_precise_t)lroundf(y2);
-    dsc.color = color;
-    dsc.width = width;
-    dsc.opa = opa;
-    dsc.round_start = 1;
-    dsc.round_end = 1;
-    lv_draw_line(layer, &dsc);
+    if (x0 < ctx->dirty_x0) ctx->dirty_x0 = x0;
+    if (y0 < ctx->dirty_y0) ctx->dirty_y0 = y0;
+    if (x1 > ctx->dirty_x1) ctx->dirty_x1 = x1;
+    if (y1 > ctx->dirty_y1) ctx->dirty_y1 = y1;
 }
 
-static void draw_quad_bezier(lv_layer_t *layer,
-                             float x0, float y0, float cx, float cy, float x1, float y1,
-                             int segs, lv_color_t color, int32_t width, lv_opa_t opa)
+static inline float sdf_aa_cov(float d, float aa_half)
 {
-    if (opa < 4 || width < 1) return;
-    /* Bake partial opacity into color so overlapping round caps never produce bright bead dots */
-    lv_color_t draw_col = color;
-    lv_opa_t draw_opa = opa;
-    if (opa < 250 && opa >= 48) {
-        draw_col = lv_color_mix(color, orb_color_hex(0x161224), opa);
-        draw_opa = LV_OPA_COVER;
+    /* Smooth cubic ramp over [-aa_half, +aa_half] for silky sub-pixel edges */
+    if (d <= -aa_half) return 1.0f;
+    if (d >=  aa_half) return 0.0f;
+    float t = (aa_half - d) / (2.0f * aa_half);
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static inline void blend_px_rgba(lv_color32_t *dst, uint8_t sr, uint8_t sg, uint8_t sb, uint8_t sa)
+{
+    if (sa == 0u) return;
+    if (sa == 255u || dst->alpha == 0u) {
+        dst->red   = sr;
+        dst->green = sg;
+        dst->blue  = sb;
+        dst->alpha = sa;
+        return;
     }
-    float px = x0, py = y0;
-    for (int i = 1; i <= segs; i++) {
+    uint32_t da = dst->alpha;
+    uint32_t inv_sa = 255u - sa;
+    uint32_t da_scaled = (da * inv_sa + 127u) / 255u;
+    uint32_t out_a = (uint32_t)sa + da_scaled;
+    if (out_a == 0u) return;
+    dst->red   = (uint8_t)(((uint32_t)sr * sa + (uint32_t)dst->red   * da_scaled + (out_a >> 1)) / out_a);
+    dst->green = (uint8_t)(((uint32_t)sg * sa + (uint32_t)dst->green * da_scaled + (out_a >> 1)) / out_a);
+    dst->blue  = (uint8_t)(((uint32_t)sb * sa + (uint32_t)dst->blue  * da_scaled + (out_a >> 1)) / out_a);
+    dst->alpha = (uint8_t)(out_a > 255u ? 255u : out_a);
+}
+
+static void buf_draw_polyline_sdf(moss_face_ctx_t *ctx,
+                                  const sdf_pt_t *pts, int count,
+                                  float width, lv_color_t color, lv_opa_t opa)
+{
+    if (!ctx || !ctx->face_buf || count < 2 || opa < 4 || width < 0.5f) return;
+    if (count > 64) count = 64;
+
+    const float half_w = width * 0.5f;
+    const float aa_half = 0.72f;
+    const float margin = half_w + aa_half + 1.0f;
+    const float max_d2 = (half_w + aa_half) * (half_w + aa_half);
+
+    sdf_seg_t segs[64];
+    int seg_n = count - 1;
+    int ux0 = FACE_W, uy0 = FACE_H, ux1 = -1, uy1 = -1;
+
+    for (int i = 0; i < seg_n; i++) {
+        float ax = pts[i].x, ay = pts[i].y;
+        float bx = pts[i + 1].x, by = pts[i + 1].y;
+        float vx = bx - ax, vy = by - ay;
+        float l2 = vx * vx + vy * vy;
+        segs[i].ax = ax;
+        segs[i].ay = ay;
+        segs[i].vx = vx;
+        segs[i].vy = vy;
+        segs[i].inv_l2 = (l2 > 1e-6f) ? (1.0f / l2) : 0.0f;
+
+        int sx0 = (int)floorf((ax < bx ? ax : bx) - margin);
+        int sy0 = (int)floorf((ay < by ? ay : by) - margin);
+        int sx1 = (int)ceilf ((ax > bx ? ax : bx) + margin);
+        int sy1 = (int)ceilf ((ay > by ? ay : by) + margin);
+        if (sx0 < 0) sx0 = 0;
+        if (sy0 < 0) sy0 = 0;
+        if (sx1 >= FACE_W) sx1 = FACE_W - 1;
+        if (sy1 >= FACE_H) sy1 = FACE_H - 1;
+        segs[i].xmin = sx0;
+        segs[i].ymin = sy0;
+        segs[i].xmax = sx1;
+        segs[i].ymax = sy1;
+
+        if (sx0 < ux0) ux0 = sx0;
+        if (sy0 < uy0) uy0 = sy0;
+        if (sx1 > ux1) ux1 = sx1;
+        if (sy1 > uy1) uy1 = sy1;
+    }
+    if (ux0 > ux1 || uy0 > uy1) return;
+    face_mark_dirty(ctx, ux0, uy0, ux1, uy1);
+
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+
+    int act[64];
+    for (int y = uy0; y <= uy1; y++) {
+        int act_n = 0;
+        for (int i = 0; i < seg_n; i++) {
+            if (y >= segs[i].ymin && y <= segs[i].ymax) act[act_n++] = i;
+        }
+        if (act_n == 0) continue;
+
+        float py = (float)y + 0.5f;
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = ux0; x <= ux1; x++) {
+            float px = (float)x + 0.5f;
+            float best = max_d2;
+            for (int k = 0; k < act_n; k++) {
+                const sdf_seg_t *sg = &segs[act[k]];
+                if (x < sg->xmin || x > sg->xmax) continue;
+                float u = ((px - sg->ax) * sg->vx + (py - sg->ay) * sg->vy) * sg->inv_l2;
+                if (u < 0.0f) u = 0.0f;
+                else if (u > 1.0f) u = 1.0f;
+                float dx = sg->ax + u * sg->vx - px;
+                float dy = sg->ay + u * sg->vy - py;
+                float d2 = dx * dx + dy * dy;
+                if (d2 < best) best = d2;
+            }
+            if (best >= max_d2) continue;
+            float cov = sdf_aa_cov(sqrtf(best) - half_w, aa_half);
+            if (cov <= 0.0f) continue;
+            uint8_t sa = (uint8_t)lroundf(base_a * cov);
+            blend_px_rgba(&row[x], cr, cg, cb, sa);
+        }
+    }
+}
+
+static void draw_seg(moss_face_ctx_t *ctx, float x1, float y1, float x2, float y2,
+                     lv_color_t color, float width, lv_opa_t opa)
+{
+    sdf_pt_t pts[2] = { {x1, y1}, {x2, y2} };
+    buf_draw_polyline_sdf(ctx, pts, 2, width, color, opa);
+}
+
+static void draw_quad_bezier(moss_face_ctx_t *ctx,
+                             float x0, float y0, float cx, float cy, float x1, float y1,
+                             int segs, lv_color_t color, float width, lv_opa_t opa)
+{
+    if (opa < 4 || width < 0.5f) return;
+    if (segs < 4) segs = 4;
+    if (segs > 32) segs = 32;
+    sdf_pt_t pts[33];
+    for (int i = 0; i <= segs; i++) {
         float t = (float)i / (float)segs;
         float mt = 1.0f - t;
-        float nx = mt * mt * x0 + 2.0f * mt * t * cx + t * t * x1;
-        float ny = mt * mt * y0 + 2.0f * mt * t * cy + t * t * y1;
-        draw_seg(layer, px, py, nx, ny, draw_col, width, draw_opa);
-        px = nx;
-        py = ny;
+        pts[i].x = mt * mt * x0 + 2.0f * mt * t * cx + t * t * x1;
+        pts[i].y = mt * mt * y0 + 2.0f * mt * t * cy + t * t * y1;
     }
+    buf_draw_polyline_sdf(ctx, pts, segs + 1, width, color, opa);
 }
 
-static void draw_filled_circle(lv_layer_t *layer, float cx, float cy, float r,
+static void draw_filled_circle(moss_face_ctx_t *ctx, float cx, float cy, float r,
                                lv_color_t color, lv_opa_t opa)
 {
-    if (opa < 4 || r < 0.8f) return;
-    lv_draw_rect_dsc_t dsc;
-    lv_draw_rect_dsc_init(&dsc);
-    dsc.bg_color = color;
-    dsc.bg_opa = opa;
-    dsc.radius = LV_RADIUS_CIRCLE;
-    lv_area_t a = {
-        .x1 = (int32_t)lroundf(cx - r),
-        .y1 = (int32_t)lroundf(cy - r),
-        .x2 = (int32_t)lroundf(cx + r),
-        .y2 = (int32_t)lroundf(cy + r),
-    };
-    lv_draw_rect(layer, &dsc, &a);
+    if (!ctx || !ctx->face_buf || opa < 4 || r < 0.5f) return;
+    const float aa_half = 0.72f;
+    int x0 = (int)floorf(cx - r - aa_half - 1.0f);
+    int y0 = (int)floorf(cy - r - aa_half - 1.0f);
+    int x1 = (int)ceilf (cx + r + aa_half + 1.0f);
+    int y1 = (int)ceilf (cy + r + aa_half + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
+
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+
+    for (int y = y0; y <= y1; y++) {
+        float dy = ((float)y + 0.5f) - cy;
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float dx = ((float)x + 0.5f) - cx;
+            float d = sqrtf(dx * dx + dy * dy) - r;
+            float cov = sdf_aa_cov(d, aa_half);
+            if (cov <= 0.0f) continue;
+            blend_px_rgba(&row[x], cr, cg, cb, (uint8_t)lroundf(base_a * cov));
+        }
+    }
 }
 
-static void draw_filled_pill(lv_layer_t *layer, float cx, float cy, float rx, float ry,
+static void draw_filled_pill_aa(moss_face_ctx_t *ctx, float cx, float cy, float rx, float ry,
+                                lv_color_t color, lv_opa_t opa, float aa_half)
+{
+    if (!ctx || !ctx->face_buf || opa < 4 || rx < 0.8f || ry < 0.8f) return;
+    int x0 = (int)floorf(cx - rx - aa_half - 1.0f);
+    int y0 = (int)floorf(cy - ry - aa_half - 1.0f);
+    int x1 = (int)ceilf (cx + rx + aa_half + 1.0f);
+    int y1 = (int)ceilf (cy + ry + aa_half + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
+
+    float rad = fminf(rx, ry);
+    float bx = rx - rad;
+    float by = ry - rad;
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+
+    for (int y = y0; y <= y1; y++) {
+        float qy = fmaxf(fabsf(((float)y + 0.5f) - cy) - by, 0.0f);
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float qx = fmaxf(fabsf(((float)x + 0.5f) - cx) - bx, 0.0f);
+            float d = sqrtf(qx * qx + qy * qy) - rad;
+            float cov = sdf_aa_cov(d, aa_half);
+            if (cov <= 0.0f) continue;
+            blend_px_rgba(&row[x], cr, cg, cb, (uint8_t)lroundf(base_a * cov));
+        }
+    }
+}
+
+static void draw_filled_pill(moss_face_ctx_t *ctx, float cx, float cy, float rx, float ry,
                              lv_color_t color, lv_opa_t opa)
 {
-    if (opa < 4 || rx < 1.0f || ry < 1.0f) return;
-    lv_draw_rect_dsc_t dsc;
-    lv_draw_rect_dsc_init(&dsc);
-    dsc.bg_color = color;
-    dsc.bg_opa = opa;
-    dsc.radius = LV_RADIUS_CIRCLE;
-    lv_area_t a = {
-        .x1 = (int32_t)lroundf(cx - rx),
-        .y1 = (int32_t)lroundf(cy - ry),
-        .x2 = (int32_t)lroundf(cx + rx),
-        .y2 = (int32_t)lroundf(cy + ry),
-    };
-    lv_draw_rect(layer, &dsc, &a);
+    draw_filled_pill_aa(ctx, cx, cy, rx, ry, color, opa, 0.72f);
 }
 
-static void draw_heart(lv_layer_t *layer, float cx, float cy, float size,
+static void draw_outlined_pill(moss_face_ctx_t *ctx,
+                               float cx, float cy, float rx, float ry,
+                               float border_w,
+                               lv_color_t fill_col, lv_opa_t fill_opa,
+                               lv_color_t border_col, lv_opa_t border_opa,
+                               bool with_tongue, float tongue_opa)
+{
+    if (!ctx || !ctx->face_buf || rx < 1.5f || ry < 1.5f) return;
+    const float aa_half = 0.72f;
+    int x0 = (int)floorf(cx - rx - aa_half - 1.0f);
+    int y0 = (int)floorf(cy - ry - aa_half - 1.0f);
+    int x1 = (int)ceilf (cx + rx + aa_half + 1.0f);
+    int y1 = (int)ceilf (cy + ry + aa_half + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
+
+    float rad = fminf(rx, ry);
+    float bx = rx - rad;
+    float by = ry - rad;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+    lv_color_t tongue_col = orb_color_hex(0xFF7AA8);
+    float t_cx = cx, t_cy = cy + ry * 0.48f, t_rx = rx * 0.56f, t_ry = ry * 0.34f;
+
+    for (int y = y0; y <= y1; y++) {
+        float py = (float)y + 0.5f;
+        float qy = fmaxf(fabsf(py - cy) - by, 0.0f);
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float px = (float)x + 0.5f;
+            float qx = fmaxf(fabsf(px - cx) - bx, 0.0f);
+            float d_out = sqrtf(qx * qx + qy * qy) - rad;
+            float cov_out = sdf_aa_cov(d_out, aa_half);
+            if (cov_out <= 0.0f) continue;
+
+            float d_in = d_out + border_w;
+            float cov_in = sdf_aa_cov(d_in, aa_half);
+            /* Interior fill */
+            if (cov_in > 0.0f && fill_opa >= 4) {
+                blend_px_rgba(&row[x], fill_col.red, fill_col.green, fill_col.blue,
+                              (uint8_t)lroundf((float)fill_opa * cov_in));
+                if (with_tongue && tongue_opa > 0.02f && t_rx > 1.0f && t_ry > 1.0f) {
+                    float tdx = (px - t_cx) / t_rx;
+                    float tdy = (py - t_cy) / t_ry;
+                    float td = (sqrtf(tdx * tdx + tdy * tdy) - 1.0f) * fminf(t_rx, t_ry);
+                    float tcov = sdf_aa_cov(td, aa_half) * cov_in;
+                    if (tcov > 0.0f) {
+                        blend_px_rgba(&row[x], tongue_col.red, tongue_col.green, tongue_col.blue,
+                                      (uint8_t)lroundf(255.0f * clampf(tongue_opa, 0.0f, 1.0f) * tcov));
+                    }
+                }
+            }
+            /* Crisp smooth outer border ring */
+            float cov_ring = cov_out * (1.0f - cov_in);
+            if (cov_ring > 0.0f && border_opa >= 4) {
+                blend_px_rgba(&row[x], border_col.red, border_col.green, border_col.blue,
+                              (uint8_t)lroundf((float)border_opa * cov_ring));
+            }
+        }
+    }
+}
+
+/* Exact continuous 2D Heart SDF (Inigo Quilez) - zero triangle/lobe seam */
+static inline float sd_heart_unit(float x, float y)
+{
+    x = fabsf(x);
+    if (y + x > 1.0f) {
+        float dx = x - 0.25f;
+        float dy = y - 0.75f;
+        return sqrtf(dx * dx + dy * dy) - 0.35355339f;
+    }
+    float d1 = x * x + (y - 1.0f) * (y - 1.0f);
+    float m = 0.5f * fmaxf(x + y, 0.0f);
+    float d2 = (x - m) * (x - m) + (y - m) * (y - m);
+    float s = (x - y >= 0.0f) ? 1.0f : -1.0f;
+    return sqrtf(fminf(d1, d2)) * s;
+}
+
+static void draw_heart(moss_face_ctx_t *ctx, float cx, float cy, float size,
                        lv_color_t color, lv_opa_t opa)
 {
-    if (opa < 4 || size < 3.0f) return;
-    /* Bake translucency into color so lobes + triangle fuse seamlessly with zero overlap seams */
-    lv_color_t draw_col = color;
-    lv_opa_t draw_opa = opa;
-    if (opa < 250 && opa >= 56) {
-        draw_col = lv_color_mix(color, orb_color_hex(0x140812), opa);
-        draw_opa = LV_OPA_COVER;
+    if (!ctx || !ctx->face_buf || opa < 4 || size < 3.0f) return;
+    const float scale = size * 1.92f;
+    const float inv_scale = 1.0f / scale;
+    const float aa_half = 0.75f;
+    const float half_w = scale * 0.65f + aa_half + 2.0f;
+    const float half_h = scale * 0.65f + aa_half + 2.0f;
+
+    int x0 = (int)floorf(cx - half_w);
+    int y0 = (int)floorf(cy - half_h);
+    int x1 = (int)ceilf (cx + half_w);
+    int y1 = (int)ceilf (cy + half_h);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
+
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const float y_origin = cy + 0.54f * scale;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+
+    for (int y = y0; y <= y1; y++) {
+        float uy = (y_origin - ((float)y + 0.5f)) * inv_scale;
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float ux = (((float)x + 0.5f) - cx) * inv_scale;
+            float d_px = sd_heart_unit(ux, uy) * scale;
+            float cov = sdf_aa_cov(d_px, aa_half);
+            if (cov <= 0.0f) continue;
+            blend_px_rgba(&row[x], cr, cg, cb, (uint8_t)lroundf(base_a * cov));
+        }
     }
-    float r = size * 0.54f;
-    float lobe_dx = size * 0.46f;
-    float lobe_y = cy - size * 0.18f;
-
-    /* Two upper rounded lobes */
-    draw_filled_circle(layer, cx - lobe_dx, lobe_y, r, draw_col, draw_opa);
-    draw_filled_circle(layer, cx + lobe_dx, lobe_y, r, draw_col, draw_opa);
-
-    /* Lower tapered triangle */
-    lv_draw_triangle_dsc_t tri;
-    lv_draw_triangle_dsc_init(&tri);
-    tri.color = draw_col;
-    tri.opa = draw_opa;
-    tri.p[0].x = (lv_value_precise_t)lroundf(cx - lobe_dx - r * 0.88f);
-    tri.p[0].y = (lv_value_precise_t)lroundf(lobe_y + r * 0.34f);
-    tri.p[1].x = (lv_value_precise_t)lroundf(cx + lobe_dx + r * 0.88f);
-    tri.p[1].y = (lv_value_precise_t)lroundf(lobe_y + r * 0.34f);
-    tri.p[2].x = (lv_value_precise_t)lroundf(cx);
-    tri.p[2].y = (lv_value_precise_t)lroundf(cy + size * 1.05f);
-    lv_draw_triangle(layer, &tri);
-
-    /* Fill center seam between lobes and triangle */
-    draw_filled_circle(layer, cx, cy + size * 0.08f, r * 0.85f, draw_col, draw_opa);
 }
 
-static void draw_sparkle(lv_layer_t *layer, float cx, float cy, float r,
+/* Smooth C1-continuous teardrop SDF (uneven capsule from top tip to round drop base) */
+static void draw_teardrop(moss_face_ctx_t *ctx, float cx, float cy_base, float r_base,
+                          float tip_h, lv_color_t color, lv_opa_t opa)
+{
+    if (!ctx || !ctx->face_buf || opa < 4 || r_base < 1.5f) return;
+    const float aa_half = 0.72f;
+    const float r_tip = 1.2f;
+    int x0 = (int)floorf(cx - r_base - aa_half - 1.0f);
+    int x1 = (int)ceilf (cx + r_base + aa_half + 1.0f);
+    int y0 = (int)floorf(cy_base - tip_h - r_tip - aa_half - 1.0f);
+    int y1 = (int)ceilf (cy_base + r_base + aa_half + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
+
+    const float b = (r_base - r_tip) / tip_h;
+    const float a = sqrtf(fmaxf(0.0f, 1.0f - b * b));
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
+
+    for (int y = y0; y <= y1; y++) {
+        /* Local y=0 at round base, y=tip_h at upper tip */
+        float py = cy_base - ((float)y + 0.5f);
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float px = fabsf(((float)x + 0.5f) - cx);
+            float k = -px * b + py * a;
+            float d;
+            if (k < 0.0f) {
+                d = sqrtf(px * px + py * py) - r_base;
+            } else if (k > a * tip_h) {
+                float dy = py - tip_h;
+                d = sqrtf(px * px + dy * dy) - r_tip;
+            } else {
+                d = px * a + py * b - r_base;
+            }
+            float cov = sdf_aa_cov(d, aa_half);
+            if (cov <= 0.0f) continue;
+            blend_px_rgba(&row[x], cr, cg, cb, (uint8_t)lroundf(base_a * cov));
+        }
+    }
+}
+
+/* Crisp 4-point concave sparkle star SDF */
+static void draw_sparkle(moss_face_ctx_t *ctx, float cx, float cy, float r,
                          lv_color_t color, lv_opa_t opa)
 {
-    if (opa < 4 || r < 2.0f) return;
-    float w = r * 0.28f;
-    if (w < 2.0f) w = 2.0f;
+    if (!ctx || !ctx->face_buf || opa < 4 || r < 2.0f) return;
+    const float aa_half = 0.72f;
+    int x0 = (int)floorf(cx - r - aa_half - 1.0f);
+    int y0 = (int)floorf(cy - r - aa_half - 1.0f);
+    int x1 = (int)ceilf (cx + r + aa_half + 1.0f);
+    int y1 = (int)ceilf (cy + r + aa_half + 1.0f);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 >= FACE_W) x1 = FACE_W - 1;
+    if (y1 >= FACE_H) y1 = FACE_H - 1;
+    if (x0 > x1 || y0 > y1) return;
+    face_mark_dirty(ctx, x0, y0, x1, y1);
 
-    /* 4-point star via two crossing diamond triangles */
-    lv_draw_triangle_dsc_t tri;
-    lv_draw_triangle_dsc_init(&tri);
-    tri.color = color;
-    tri.opa = opa;
+    const float inv_r = 1.0f / r;
+    const uint8_t cr = color.red, cg = color.green, cb = color.blue;
+    const float base_a = (float)opa;
+    const uint32_t stride = ctx->face_buf->header.stride;
+    uint8_t *base = ctx->face_buf->data;
 
-    /* Top & bottom points */
-    tri.p[0].x = (lv_value_precise_t)lroundf(cx);
-    tri.p[0].y = (lv_value_precise_t)lroundf(cy - r);
-    tri.p[1].x = (lv_value_precise_t)lroundf(cx - w);
-    tri.p[1].y = (lv_value_precise_t)lroundf(cy);
-    tri.p[2].x = (lv_value_precise_t)lroundf(cx + w);
-    tri.p[2].y = (lv_value_precise_t)lroundf(cy);
-    lv_draw_triangle(layer, &tri);
-
-    tri.p[0].y = (lv_value_precise_t)lroundf(cy + r);
-    lv_draw_triangle(layer, &tri);
-
-    /* Left & right points */
-    tri.p[0].x = (lv_value_precise_t)lroundf(cx - r);
-    tri.p[0].y = (lv_value_precise_t)lroundf(cy);
-    tri.p[1].x = (lv_value_precise_t)lroundf(cx);
-    tri.p[1].y = (lv_value_precise_t)lroundf(cy - w);
-    tri.p[2].x = (lv_value_precise_t)lroundf(cx);
-    tri.p[2].y = (lv_value_precise_t)lroundf(cy + w);
-    lv_draw_triangle(layer, &tri);
-
-    tri.p[0].x = (lv_value_precise_t)lroundf(cx + r);
-    lv_draw_triangle(layer, &tri);
+    for (int y = y0; y <= y1; y++) {
+        float ay = fabsf(((float)y + 0.5f) - cy) * inv_r;
+        lv_color32_t *row = (lv_color32_t *)(base + (uint32_t)y * stride);
+        for (int x = x0; x <= x1; x++) {
+            float ax = fabsf(((float)x + 0.5f) - cx) * inv_r;
+            if (ax + ay > 1.15f) continue;
+            /* Concave 4-point star: sqrt(ax) + sqrt(ay) <= 1 */
+            float sx = sqrtf(ax + 1e-5f);
+            float sy = sqrtf(ay + 1e-5f);
+            float f = sx + sy - 1.0f;
+            float gx = 0.5f / sx;
+            float gy = 0.5f / sy;
+            float grad = sqrtf(gx * gx + gy * gy);
+            float d_px = (f / grad) * r;
+            float cov = sdf_aa_cov(d_px, aa_half);
+            if (cov <= 0.0f) continue;
+            blend_px_rgba(&row[x], cr, cg, cb, (uint8_t)lroundf(base_a * cov));
+        }
+    }
 }
 
-static void draw_z_glyph(lv_layer_t *layer, float cx, float cy, float size,
+static void draw_z_glyph(moss_face_ctx_t *ctx, float cx, float cy, float size,
                          lv_color_t color, lv_opa_t opa)
 {
     if (opa < 4 || size < 4.0f) return;
     float hw = size * 0.45f;
     float hh = size * 0.50f;
-    int32_t w = (int32_t)lroundf(clampf(size * 0.17f, 2.5f, 5.5f));
-    draw_seg(layer, cx - hw, cy - hh, cx + hw, cy - hh, color, w, opa);
-    draw_seg(layer, cx + hw, cy - hh, cx - hw, cy + hh, color, w, opa);
-    draw_seg(layer, cx - hw, cy + hh, cx + hw, cy + hh, color, w, opa);
+    float w = clampf(size * 0.17f, 2.6f, 5.2f);
+    sdf_pt_t pts[4] = {
+        { cx - hw, cy - hh },
+        { cx + hw, cy - hh },
+        { cx - hw, cy + hh },
+        { cx + hw, cy + hh },
+    };
+    buf_draw_polyline_sdf(ctx, pts, 4, w, color, opa);
+}
+
+static void draw_arc_aa(moss_face_ctx_t *ctx, float cx, float cy, float radius,
+                        float start_deg, float end_deg, float width,
+                        lv_color_t color, lv_opa_t opa)
+{
+    if (opa < 4 || radius < 1.0f) return;
+    float sweep = end_deg - start_deg;
+    while (sweep < 0.0f) sweep += 360.0f;
+    const int segs = 18;
+    sdf_pt_t pts[19];
+    for (int i = 0; i <= segs; i++) {
+        float ang = (start_deg + sweep * ((float)i / (float)segs)) * ((float)M_PI / 180.0f);
+        pts[i].x = cx + cosf(ang) * radius;
+        pts[i].y = cy + sinf(ang) * radius;
+    }
+    buf_draw_polyline_sdf(ctx, pts, segs + 1, width, color, opa);
 }
 
 /* ---- Eye Drawing ---- */
 
-static void draw_single_eye(lv_layer_t *layer, float cx, float cy, int side,
+static void draw_single_eye(moss_face_ctx_t *ctx, float cx, float cy, int side,
                             const face_params_t *p, float blink_scale,
                             float phase_sec, float gaze_dx, float gaze_dy)
 {
@@ -732,20 +1057,19 @@ static void draw_single_eye(lv_layer_t *layer, float cx, float cy, int side,
 
     /* 1. Filled pill eye (neutral, sad, angry, surprised, thinking) */
     if (p->eye_fill > 0.03f) {
-        /* Squish vertically while morphing out into arched/heart/dizzy eyes for a fluid transition */
         float fill_vis = p->eye_fill * p->eye_fill;
         lv_opa_t fill_opa = opa_f(fill_vis);
         float rx = p->eye_w;
         float ry = lerpf(5.0f, p->eye_h, p->eye_fill) * blink_scale;
         if (ry < 3.0f) ry = 3.0f;
 
-        draw_filled_pill(layer, ex, ey, rx, ry, white, fill_opa);
+        draw_filled_pill(ctx, ex, ey, rx, ry, white, fill_opa);
 
         /* Subtle glossy catchlight shimmer on open pill eyes */
         if (ry > 15.0f && p->eye_fill > 0.75f) {
             float hl_x = ex - rx * 0.28f + gaze_dx * 0.15f;
             float hl_y = ey - ry * 0.32f + gaze_dy * 0.15f;
-            draw_filled_circle(layer, hl_x, hl_y, 3.2f, orb_color_hex(0xD8F3FF),
+            draw_filled_circle(ctx, hl_x, hl_y, 3.2f, orb_color_hex(0xD8F3FF),
                                opa_f(p->eye_fill * 0.45f));
         }
     }
@@ -757,21 +1081,21 @@ static void draw_single_eye(lv_layer_t *layer, float cx, float cy, int side,
         float arch_h = p->eye_arch * (p->eye_arch > 0.0f ? 32.0f : 22.0f);
         float base_y = ey + (p->eye_arch > 0.0f ? 9.0f : -6.0f);
         lv_opa_t a_opa = opa_f(clampf(arch_w * 1.25f, 0.0f, 1.0f));
-        int32_t sw = (p->eye_arch > 0.0f) ? 11 : 9;
+        float sw = (p->eye_arch > 0.0f) ? 10.5f : 8.5f;
 
-        draw_quad_bezier(layer,
+        draw_quad_bezier(ctx,
                          ex - ew, base_y,
                          ex,      base_y - arch_h,
                          ex + ew, base_y,
-                         10, white, sw, a_opa);
+                         22, white, sw, a_opa);
 
         /* Subtle sleeping lash accents on sleepy / sleeping eyes */
         if (p->eye_arch < -0.5f) {
-            float lash_opa = clampf((-p->eye_arch - 0.5f) * 2.0f, 0.0f, 1.0f) * 0.75f;
-            float ox = (side < 0) ? (ex - ew + 3.0f) : (ex + ew - 3.0f);
-            float dx = (side < 0) ? -6.0f : 6.0f;
-            draw_seg(layer, ox, base_y + 2.0f, ox + dx, base_y + 7.0f,
-                     white, 5, opa_f(lash_opa));
+            float lash_opa = clampf((-p->eye_arch - 0.5f) * 2.0f, 0.0f, 1.0f) * 0.80f;
+            float ox = (side < 0) ? (ex - ew + 2.0f) : (ex + ew - 2.0f);
+            float dx = (side < 0) ? -6.5f : 6.5f;
+            draw_seg(ctx, ox, base_y + 1.0f, ox + dx, base_y + 6.5f,
+                     white, 4.5f, opa_f(lash_opa));
         }
     }
 
@@ -779,42 +1103,38 @@ static void draw_single_eye(lv_layer_t *layer, float cx, float cy, int side,
     if (p->eye_heart_w > 0.03f) {
         float beat = 1.0f + 0.08f * powf(0.5f + 0.5f * sinf(phase_sec * 5.2f), 4.0f);
         float h_sz = 23.0f * p->eye_heart_w * beat;
-        /* Soft outer rose halo + bright luminous pink-white heart */
-        draw_heart(layer, ex, ey - 2.0f, h_sz + 3.0f,
+        draw_heart(ctx, ex, ey - 1.0f, h_sz + 3.2f,
                    orb_color_hex(0xFF6BA8), opa_f(p->eye_heart_w * 0.55f));
-        draw_heart(layer, ex, ey - 2.0f, h_sz,
+        draw_heart(ctx, ex, ey - 1.0f, h_sz,
                    orb_color_hex(0xFFE4F0), opa_f(p->eye_heart_w));
-        /* Cute glossy white catchlight on left upper lobe */
-        draw_filled_circle(layer, ex - h_sz * 0.36f, ey - h_sz * 0.24f,
+        draw_filled_circle(ctx, ex - h_sz * 0.34f, ey - h_sz * 0.24f,
                            3.6f * p->eye_heart_w, white, opa_f(p->eye_heart_w * 0.90f));
     }
 
-    /* 4. Spinning spiral eyes (dizzy) */
+    /* 4. Spinning spiral eyes (dizzy) - continuous smooth 48-segment SDF spiral */
     if (p->eye_dizzy_w > 0.03f) {
         lv_opa_t d_opa = opa_f(p->eye_dizzy_w);
         float dir = (side < 0) ? 1.0f : -1.0f;
         float spin = phase_sec * 6.5f * dir;
-        const int steps = 22;
+        const int steps = 48;
         const float max_r = 25.0f * (0.5f + 0.5f * p->eye_dizzy_w);
         const float turns = 2.15f * 2.0f * (float)M_PI;
 
-        float px = ex, py = ey;
-        for (int i = 1; i <= steps; i++) {
+        sdf_pt_t pts[49];
+        for (int i = 0; i <= steps; i++) {
             float u = (float)i / (float)steps;
             float r = 2.0f + u * (max_r - 2.0f);
             float ang = spin + u * turns * dir;
-            float nx = ex + cosf(ang) * r;
-            float ny = ey + sinf(ang) * r;
-            draw_seg(layer, px, py, nx, ny, white, 5, d_opa);
-            px = nx;
-            py = ny;
+            pts[i].x = ex + cosf(ang) * r;
+            pts[i].y = ey + sinf(ang) * r;
         }
+        buf_draw_polyline_sdf(ctx, pts, steps + 1, 5.0f, white, d_opa);
     }
 }
 
 /* ---- Eyebrows ---- */
 
-static void draw_brows(lv_layer_t *layer, float cx, float eye_base_y,
+static void draw_brows(moss_face_ctx_t *ctx, float cx, float eye_base_y,
                        const face_params_t *p, float gaze_dx, float gaze_dy)
 {
     if (p->brow_opa < 0.03f) return;
@@ -837,13 +1157,13 @@ static void draw_brows(lv_layer_t *layer, float cx, float eye_base_y,
         float y_r = by + ((side < 0) ? inner_dy : outer_dy);
         float mid_y = 0.5f * (y_l + y_r) - p->brow_arch;
 
-        draw_quad_bezier(layer, x_l, y_l, bx, mid_y, x_r, y_r, 8, white, 8, opa);
+        draw_quad_bezier(ctx, x_l, y_l, bx, mid_y, x_r, y_r, 18, white, 7.6f, opa);
     }
 }
 
 /* ---- Mouth (Parametric Emotion + Live Speaking Modulation) ---- */
 
-static void draw_mouth(lv_layer_t *layer, float cx, float base_my,
+static void draw_mouth(moss_face_ctx_t *ctx, float cx, float base_my,
                        const face_params_t *p, float spk_level,
                        orb_moss_state_t conv_state, float phase_sec,
                        float gaze_dx, float gaze_dy)
@@ -852,43 +1172,22 @@ static void draw_mouth(lv_layer_t *layer, float cx, float base_my,
     float mx = cx + p->mouth_x_ofs + gaze_dx * 0.30f;
     float my = base_my + p->mouth_y_ofs + gaze_dy * 0.25f;
 
-    /* Speaking dynamically opens and closes the mouth according to speaker volume */
     float spk_open = 0.0f;
     if (conv_state == ORB_MOSS_STATE_SPEAKING) {
         spk_open = clampf(spk_level * 1.15f, 0.0f, 1.0f);
     }
     float total_open = fmaxf(p->mouth_open, spk_open);
 
-    /* Case A: Speaking dynamic open mouth (cute rounded D / oval with subtle rose interior) */
+    /* Case A: Speaking dynamic open mouth (cute rounded D / oval with rose tongue) */
     if (conv_state == ORB_MOSS_STATE_SPEAKING && spk_open > 0.14f) {
         float mw = fmaxf(p->mouth_w * 0.78f, 22.0f) * (0.88f + 0.18f * spk_open);
         float mh = 12.0f + 22.0f * spk_open;
-
-        /* Soft dark berry interior + crisp thick white outline */
-        lv_draw_rect_dsc_t dsc;
-        lv_draw_rect_dsc_init(&dsc);
-        dsc.bg_color = orb_color_hex(0x3B1228);
-        dsc.bg_opa = LV_OPA_COVER;
-        dsc.border_color = white;
-        dsc.border_width = 7;
-        dsc.border_opa = LV_OPA_COVER;
-        dsc.radius = LV_RADIUS_CIRCLE;
-
-        lv_area_t a = {
-            .x1 = (int32_t)lroundf(mx - mw),
-            .y1 = (int32_t)lroundf(my - mh * 0.40f),
-            .x2 = (int32_t)lroundf(mx + mw),
-            .y2 = (int32_t)lroundf(my + mh * 0.85f),
-        };
-        lv_draw_rect(layer, &dsc, &a);
-
-        /* Cute rosy tongue hint inside when speaking loudly */
-        if (spk_open > 0.36f) {
-            float t_rx = mw * 0.48f;
-            float t_ry = mh * 0.24f;
-            draw_filled_pill(layer, mx, my + mh * 0.48f, t_rx, t_ry,
-                             orb_color_hex(0xFF7AA8), opa_f((spk_open - 0.28f) * 1.35f));
-        }
+        float cy_box = my + mh * 0.225f;
+        float ry_box = mh * 0.625f;
+        draw_outlined_pill(ctx, mx, cy_box, mw, ry_box, 6.8f,
+                           orb_color_hex(0x3B1228), LV_OPA_COVER,
+                           white, LV_OPA_COVER,
+                           spk_open > 0.36f, (spk_open - 0.28f) * 1.35f);
         return;
     }
 
@@ -897,41 +1196,32 @@ static void draw_mouth(lv_layer_t *layer, float cx, float base_my,
         float yawn_pulse = (p->eye_arch < -0.3f) ? (0.92f + 0.14f * sinf(phase_sec * 1.8f)) : 1.0f;
         float rx = p->mouth_w * (0.82f + 0.20f * total_open);
         float ry = (9.5f + 13.5f * total_open) * yawn_pulse;
-
-        lv_draw_rect_dsc_t dsc;
-        lv_draw_rect_dsc_init(&dsc);
-        dsc.bg_color = orb_color_hex(0x281020);
-        dsc.bg_opa = opa_f(total_open * 0.90f);
-        dsc.border_color = white;
-        dsc.border_width = 7;
-        dsc.border_opa = LV_OPA_COVER;
-        dsc.radius = LV_RADIUS_CIRCLE;
-
-        lv_area_t a = {
-            .x1 = (int32_t)lroundf(mx - rx),
-            .y1 = (int32_t)lroundf(my - ry * 0.72f),
-            .x2 = (int32_t)lroundf(mx + rx),
-            .y2 = (int32_t)lroundf(my + ry * 0.92f),
-        };
-        lv_draw_rect(layer, &dsc, &a);
+        draw_outlined_pill(ctx, mx, my + ry * 0.10f, rx, ry * 0.82f, 6.8f,
+                           orb_color_hex(0x281020), opa_f(total_open * 0.90f),
+                           white, LV_OPA_COVER,
+                           false, 0.0f);
         return;
     }
 
-    /* Case C: Cute cat/blissful ':3' / 'w' mouth (love) */
+    /* Case C: Cute cat/blissful ':3' / 'w' mouth (love) as ONE seamless polyline */
     if (p->mouth_cat_w > 0.35f) {
         float mw = p->mouth_w;
         float dip = 16.0f * p->mouth_cat_w;
-        lv_opa_t opa = LV_OPA_COVER;
-        draw_quad_bezier(layer,
-                         mx - mw,        my - 3.0f,
-                         mx - mw * 0.5f, my + dip,
-                         mx,             my - 1.0f,
-                         8, white, 8, opa);
-        draw_quad_bezier(layer,
-                         mx,             my - 1.0f,
-                         mx + mw * 0.5f, my + dip,
-                         mx + mw,        my - 3.0f,
-                         8, white, 8, opa);
+        const int half_n = 14;
+        sdf_pt_t pts[29];
+        for (int i = 0; i <= half_n; i++) {
+            float t = (float)i / (float)half_n;
+            float mt = 1.0f - t;
+            pts[i].x = mt * mt * (mx - mw) + 2.0f * mt * t * (mx - mw * 0.5f) + t * t * mx;
+            pts[i].y = mt * mt * (my - 3.0f) + 2.0f * mt * t * (my + dip) + t * t * (my - 1.0f);
+        }
+        for (int i = 1; i <= half_n; i++) {
+            float t = (float)i / (float)half_n;
+            float mt = 1.0f - t;
+            pts[half_n + i].x = mt * mt * mx + 2.0f * mt * t * (mx + mw * 0.5f) + t * t * (mx + mw);
+            pts[half_n + i].y = mt * mt * (my - 1.0f) + 2.0f * mt * t * (my + dip) + t * t * (my - 3.0f);
+        }
+        buf_draw_polyline_sdf(ctx, pts, 2 * half_n + 1, 7.8f, white, LV_OPA_COVER);
         return;
     }
 
@@ -942,32 +1232,30 @@ static void draw_mouth(lv_layer_t *layer, float cx, float base_my,
     float y_mid = my + curve_px * 0.78f;
 
     if (p->mouth_wave > 0.15f) {
-        const int segs = 12;
-        float px = mx - mw;
-        float py = y_end;
-        for (int i = 1; i <= segs; i++) {
+        const int segs = 26;
+        sdf_pt_t pts[27];
+        for (int i = 0; i <= segs; i++) {
             float t = (float)i / (float)segs;
             float mt = 1.0f - t;
-            float nx = mx - mw + 2.0f * mw * t;
+            pts[i].x = mx - mw + 2.0f * mw * t;
             float ny = mt * mt * y_end + 2.0f * mt * t * y_mid + t * t * y_end;
             float env = sinf(t * (float)M_PI);
             ny += sinf(t * 12.56637f + phase_sec * 4.0f) * 3.8f * p->mouth_wave * env;
-            draw_seg(layer, px, py, nx, ny, white, 8, LV_OPA_COVER);
-            px = nx;
-            py = ny;
+            pts[i].y = ny;
         }
+        buf_draw_polyline_sdf(ctx, pts, segs + 1, 7.8f, white, LV_OPA_COVER);
     } else {
-        draw_quad_bezier(layer,
+        draw_quad_bezier(ctx,
                          mx - mw, y_end,
                          mx,      y_mid,
                          mx + mw, y_end,
-                         12, white, 9, LV_OPA_COVER);
+                         24, white, 8.6f, LV_OPA_COVER);
     }
 }
 
 /* ---- Deco Symbols (Per-Emotion Cute Accents) ---- */
 
-static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
+static void draw_deco_for_expr(moss_face_ctx_t *ctx, moss_expr_t expr, float alpha,
                                float cx, float eye_y, float phase_sec, float intensity)
 {
     if (alpha < 0.03f) return;
@@ -976,44 +1264,29 @@ static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
 
     switch (expr) {
         case MOSS_EXPR_HAPPY: {
-            /* Two twinkling 4-point sparkles flanking the temples */
             float tw1 = 0.72f + 0.28f * sinf(phase_sec * 4.5f);
             float tw2 = 0.72f + 0.28f * cosf(phase_sec * 4.5f + 1.1f);
-            draw_sparkle(layer, cx + 114.0f, eye_y - 36.0f, 13.0f * tw1,
+            draw_sparkle(ctx, cx + 114.0f, eye_y - 36.0f, 13.5f * tw1,
                          orb_color_hex(0xFFE89E), opa_f(alpha * tw1));
-            draw_sparkle(layer, cx - 114.0f, eye_y - 26.0f, 9.5f * tw2,
+            draw_sparkle(ctx, cx - 114.0f, eye_y - 26.0f, 10.0f * tw2,
                          orb_color_hex(0xFFB8DC), opa_f(alpha * 0.85f * tw2));
             break;
         }
 
         case MOSS_EXPR_SAD: {
-            /* Animated glistening sky-blue teardrop sliding down below right eye */
             float cycle = fmodf(phase_sec * 0.55f, 1.0f);
             float drop_y = eye_y + 34.0f + cycle * 26.0f;
             float drop_x = cx + 82.0f;
             float drop_a = alpha * smoothstepf(0.0f, 0.18f, cycle) * (1.0f - smoothstepf(0.75f, 1.0f, cycle));
-            if (drop_a < 0.22f) drop_a = alpha * 0.82f; /* Keep teardrop always clearly visible */
-            float r = 7.5f;
-            lv_color_t tear_c = orb_color_hex(0x68C8FF);
-            draw_filled_circle(layer, drop_x, drop_y + 4.0f, r, tear_c, opa_f(drop_a));
-            lv_draw_triangle_dsc_t tri;
-            lv_draw_triangle_dsc_init(&tri);
-            tri.color = tear_c;
-            tri.opa = opa_f(drop_a);
-            tri.p[0].x = (lv_value_precise_t)lroundf(drop_x - r * 0.90f);
-            tri.p[0].y = (lv_value_precise_t)lroundf(drop_y + 2.0f);
-            tri.p[1].x = (lv_value_precise_t)lroundf(drop_x + r * 0.90f);
-            tri.p[1].y = (lv_value_precise_t)lroundf(drop_y + 2.0f);
-            tri.p[2].x = (lv_value_precise_t)lroundf(drop_x);
-            tri.p[2].y = (lv_value_precise_t)lroundf(drop_y - 11.0f);
-            lv_draw_triangle(layer, &tri);
-            draw_filled_circle(layer, drop_x - 2.5f, drop_y + 2.5f, 2.2f,
+            if (drop_a < 0.22f) drop_a = alpha * 0.82f;
+            draw_teardrop(ctx, drop_x, drop_y + 4.0f, 7.6f, 15.0f,
+                          orb_color_hex(0x68C8FF), opa_f(drop_a));
+            draw_filled_circle(ctx, drop_x - 2.4f, drop_y + 2.5f, 2.2f,
                                orb_color_hex(0xE0F6FF), opa_f(drop_a));
             break;
         }
 
         case MOSS_EXPR_ANGRY: {
-            /* Classic anime pulsing anger vein mark (4 curved corners) at upper-right temple */
             float pulse = 0.92f + 0.14f * sinf(phase_sec * 8.0f);
             float ax = cx + 108.0f;
             float ay = eye_y - 46.0f;
@@ -1021,84 +1294,64 @@ static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
             float g = 4.5f * pulse;
             lv_color_t red = orb_color_hex(0xFF5A6E);
             lv_opa_t a = opa_f(alpha);
-            /* 4 quadrant curved brackets */
-            draw_quad_bezier(layer, ax - d, ay - g, ax - g, ay - g, ax - g, ay - d, 5, red, 4, a);
-            draw_quad_bezier(layer, ax + g, ay - d, ax + g, ay - g, ax + d, ay - g, 5, red, 4, a);
-            draw_quad_bezier(layer, ax - d, ay + g, ax - g, ay + g, ax - g, ay + d, 5, red, 4, a);
-            draw_quad_bezier(layer, ax + g, ay + d, ax + g, ay + g, ax + d, ay + g, 5, red, 4, a);
+            draw_quad_bezier(ctx, ax - d, ay - g, ax - g, ay - g, ax - g, ay - d, 10, red, 4.0f, a);
+            draw_quad_bezier(ctx, ax + g, ay - d, ax + g, ay - g, ax + d, ay - g, 10, red, 4.0f, a);
+            draw_quad_bezier(ctx, ax - d, ay + g, ax - g, ay + g, ax - g, ay + d, 10, red, 4.0f, a);
+            draw_quad_bezier(ctx, ax + g, ay + d, ax + g, ay + g, ax + d, ay + g, 10, red, 4.0f, a);
             break;
         }
 
         case MOSS_EXPR_SURPRISED: {
-            /* Exclamation mark '!' + two surprise burst rays at upper-right */
             float bob = -2.0f * fabsf(sinf(phase_sec * 5.0f));
             float ex = cx + 114.0f;
             float ey = eye_y - 44.0f + bob;
             lv_color_t col = orb_color_hex(0x7EEFFF);
             lv_opa_t a = opa_f(alpha);
-            draw_seg(layer, ex, ey - 14.0f, ex, ey + 6.0f, col, 6, a);
-            draw_filled_circle(layer, ex, ey + 17.0f, 3.6f, col, a);
-            /* Subtle radiating accent ticks */
-            draw_seg(layer, ex + 14.0f, ey - 10.0f, ex + 22.0f, ey - 16.0f,
-                     orb_color_hex(0xFFE082), 4, opa_f(alpha * 0.80f));
-            draw_seg(layer, ex + 16.0f, ey + 4.0f, ex + 25.0f, ey + 5.0f,
-                     orb_color_hex(0xFFE082), 4, opa_f(alpha * 0.70f));
+            draw_seg(ctx, ex, ey - 14.0f, ex, ey + 6.0f, col, 6.0f, a);
+            draw_filled_circle(ctx, ex, ey + 17.0f, 3.6f, col, a);
+            draw_seg(ctx, ex + 14.0f, ey - 10.0f, ex + 22.0f, ey - 16.0f,
+                     orb_color_hex(0xFFE082), 4.0f, opa_f(alpha * 0.80f));
+            draw_seg(ctx, ex + 16.0f, ey + 4.0f, ex + 25.0f, ey + 5.0f,
+                     orb_color_hex(0xFFE082), 4.0f, opa_f(alpha * 0.70f));
             break;
         }
 
         case MOSS_EXPR_THINKING: {
-            /* Floating question mark '?' gently bobbing at upper-right */
             float bob = 4.0f * sinf(phase_sec * 2.6f);
             float qx = cx + 112.0f;
             float qy = eye_y - 42.0f + bob;
             lv_color_t col = orb_color_hex(0xD8B4FE);
             lv_opa_t a = opa_f(alpha);
-
-            /* Question mark top curve (arc) */
-            lv_draw_arc_dsc_t arc;
-            lv_draw_arc_dsc_init(&arc);
-            arc.center.x = (int32_t)lroundf(qx);
-            arc.center.y = (int32_t)lroundf(qy - 6.0f);
-            arc.radius = 11;
-            arc.width = 5;
-            arc.start_angle = 195;
-            arc.end_angle = 85;
-            arc.color = col;
-            arc.opa = a;
-            arc.rounded = 1;
-            lv_draw_arc(layer, &arc);
-
-            draw_seg(layer, qx, qy + 5.0f, qx, qy + 11.0f, col, 5, a);
-            draw_filled_circle(layer, qx, qy + 20.0f, 3.3f, col, a);
+            draw_arc_aa(ctx, qx, qy - 6.0f, 11.0f, 195.0f, 85.0f, 5.0f, col, a);
+            draw_seg(ctx, qx, qy + 5.0f, qx, qy + 11.0f, col, 5.0f, a);
+            draw_filled_circle(ctx, qx, qy + 20.0f, 3.3f, col, a);
             break;
         }
 
         case MOSS_EXPR_SLEEPY: {
-            /* Soft floating 'z' and 'Z' drifting gently upward */
             float t1 = fmodf(phase_sec * 0.38f, 1.0f);
             float t2 = fmodf(phase_sec * 0.38f + 0.5f, 1.0f);
             lv_color_t c = orb_color_hex(0xA5B4FC);
 
             float a1 = alpha * (1.0f - smoothstepf(0.72f, 1.0f, t1)) * (0.4f + 0.6f * smoothstepf(0.0f, 0.2f, t1));
             float a2 = alpha * (1.0f - smoothstepf(0.72f, 1.0f, t2)) * (0.4f + 0.6f * smoothstepf(0.0f, 0.2f, t2));
-            draw_z_glyph(layer, cx + 98.0f + t1 * 18.0f, eye_y - 16.0f - t1 * 38.0f,
+            draw_z_glyph(ctx, cx + 98.0f + t1 * 18.0f, eye_y - 16.0f - t1 * 38.0f,
                          13.0f + t1 * 7.0f, c, opa_f(a1));
-            draw_z_glyph(layer, cx + 110.0f + t2 * 16.0f, eye_y - 24.0f - t2 * 36.0f,
+            draw_z_glyph(ctx, cx + 110.0f + t2 * 16.0f, eye_y - 24.0f - t2 * 36.0f,
                          16.0f + t2 * 8.0f, c, opa_f(a2 * 0.85f));
             break;
         }
 
         case MOSS_EXPR_LOVE: {
-            /* Floating mini hearts drifting gently up on left & right */
             float f1 = fmodf(phase_sec * 0.45f, 1.0f);
             float f2 = fmodf(phase_sec * 0.45f + 0.48f, 1.0f);
             float a1 = alpha * (0.55f + 0.45f * sinf(f1 * (float)M_PI));
             float a2 = alpha * (0.55f + 0.45f * sinf(f2 * (float)M_PI));
-            draw_heart(layer,
+            draw_heart(ctx,
                        cx + 108.0f + 6.0f * sinf(phase_sec * 2.5f),
                        eye_y - 22.0f - f1 * 28.0f,
                        10.5f, orb_color_hex(0xFF7EB3), opa_f(a1));
-            draw_heart(layer,
+            draw_heart(ctx,
                        cx - 108.0f - 5.0f * cosf(phase_sec * 2.2f),
                        eye_y - 16.0f - f2 * 24.0f,
                        8.5f, orb_color_hex(0xFFB3D9), opa_f(a2 * 0.90f));
@@ -1106,20 +1359,18 @@ static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
         }
 
         case MOSS_EXPR_DIZZY: {
-            /* 3 golden stars orbiting above forehead */
             lv_color_t gold = orb_color_hex(0xFDE047);
             for (int i = 0; i < 3; i++) {
                 float ang = phase_sec * 3.4f + (float)i * (2.0f * (float)M_PI / 3.0f);
                 float sx = cx + cosf(ang) * 76.0f;
                 float sy = eye_y - 54.0f + sinf(ang) * 14.0f;
                 float depth = 0.65f + 0.35f * sinf(ang);
-                draw_sparkle(layer, sx, sy, 11.0f * depth, gold, opa_f(alpha * depth));
+                draw_sparkle(ctx, sx, sy, 11.5f * depth, gold, opa_f(alpha * depth));
             }
             break;
         }
 
         case MOSS_EXPR_SLEEPING: {
-            /* Three cascading 'Z z z' rising peacefully in sleep mode */
             lv_color_t c = orb_color_hex(0x818CF8);
             for (int i = 0; i < 3; i++) {
                 float u = fmodf(phase_sec * 0.30f + (float)i * 0.333f, 1.0f);
@@ -1128,7 +1379,7 @@ static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
                 float sz = 11.0f + u * 13.0f;
                 float za = alpha * smoothstepf(0.0f, 0.16f, u) * (1.0f - smoothstepf(0.76f, 1.0f, u));
                 if (i == 1 && za < 0.35f) za = alpha * 0.70f;
-                draw_z_glyph(layer, zx, zy, sz, c, opa_f(za));
+                draw_z_glyph(ctx, zx, zy, sz, c, opa_f(za));
             }
             break;
         }
@@ -1141,7 +1392,7 @@ static void draw_deco_for_expr(lv_layer_t *layer, moss_expr_t expr, float alpha,
 
 /* ---- Conversation Indicators Inside Face Widget (Thinking Dots / Speaking Wave) ---- */
 
-static void draw_state_indicator(lv_layer_t *layer, const moss_face_ctx_t *ctx, float cx, float y)
+static void draw_state_indicator(moss_face_ctx_t *ctx, float cx, float y)
 {
     if (ctx->curr_expr == MOSS_EXPR_SLEEPING || ctx->curr_expr == MOSS_EXPR_DIZZY) {
         return;
@@ -1150,7 +1401,6 @@ static void draw_state_indicator(lv_layer_t *layer, const moss_face_ctx_t *ctx, 
     float t = (float)ctx->elapsed_ms * 0.001f;
 
     if (ctx->conv_state == ORB_MOSS_STATE_THINKING) {
-        /* 3 luminous bouncing thinking dots */
         lv_color_t dot_c = orb_color_hex(0xE9D5FF);
         for (int i = 0; i < 3; i++) {
             float dx = (float)(i - 1) * 24.0f;
@@ -1159,10 +1409,9 @@ static void draw_state_indicator(lv_layer_t *layer, const moss_face_ctx_t *ctx, 
             float dy = -bounce * 9.0f;
             float r = 4.8f + bounce * 2.2f;
             lv_opa_t opa = opa_f(0.45f + 0.55f * bounce);
-            draw_filled_circle(layer, cx + dx, y + dy, r, dot_c, opa);
+            draw_filled_circle(ctx, cx + dx, y + dy, r, dot_c, opa);
         }
     } else if (ctx->conv_state == ORB_MOSS_STATE_SPEAKING) {
-        /* 5 sleek voice wave bars matching concept Card 2, reactive to speaker level */
         static const float weights[5] = {0.48f, 0.82f, 1.00f, 0.78f, 0.46f};
         lv_color_t bar_c = orb_color_hex(0xFFFFFF);
         float spk = clampf(ctx->spk_smooth, 0.12f, 1.0f);
@@ -1170,10 +1419,9 @@ static void draw_state_indicator(lv_layer_t *layer, const moss_face_ctx_t *ctx, 
             float bx = cx + (float)(i - 2) * 14.0f;
             float mod = 0.60f + 0.40f * sinf(t * 9.5f + (float)i * 1.05f);
             float bh = 4.0f + 15.0f * spk * weights[i] * mod;
-            draw_filled_pill(layer, bx, y, 3.0f, bh, bar_c, opa_f(0.75f + 0.25f * spk));
+            draw_filled_pill(ctx, bx, y, 3.0f, bh, bar_c, opa_f(0.75f + 0.25f * spk));
         }
     } else if (ctx->conv_state == ORB_MOSS_STATE_LISTENING) {
-        /* Subtle 5-bar cyan listening equalizer pulse */
         static const float weights[5] = {0.42f, 0.78f, 1.00f, 0.78f, 0.42f};
         lv_color_t bar_c = orb_color_hex(0x5CE1FF);
         float mic = clampf(ctx->mic_smooth, 0.08f, 1.0f);
@@ -1181,24 +1429,32 @@ static void draw_state_indicator(lv_layer_t *layer, const moss_face_ctx_t *ctx, 
             float bx = cx + (float)(i - 2) * 13.0f;
             float mod = 0.62f + 0.38f * sinf(t * 8.0f + (float)i * 0.90f);
             float bh = 3.0f + 12.0f * mic * weights[i] * mod;
-            draw_filled_pill(layer, bx, y, 2.8f, bh, bar_c, opa_f(0.55f + 0.40f * mic));
+            draw_filled_pill(ctx, bx, y, 2.8f, bh, bar_c, opa_f(0.55f + 0.40f * mic));
         }
     }
 }
 
-/* ---- LVGL Draw Event Callbacks ---- */
+/* ---- Render Complete Face Frame Once into ARGB8888 Buffer ---- */
 
-static void face_draw_cb(lv_event_t *e)
+static void render_face_to_buf(moss_face_ctx_t *ctx)
 {
-    moss_face_ctx_t *ctx = (moss_face_ctx_t *)lv_event_get_user_data(e);
-    if (!ctx) return;
+    if (!ctx || !ctx->face_buf) return;
 
-    lv_layer_t *layer = lv_event_get_layer(e);
-    lv_area_t coords;
-    lv_obj_get_coords(ctx->face_obj, &coords);
+    /* Clear only previous frame's dirty bounding box */
+    if (ctx->dirty_x0 <= ctx->dirty_x1 && ctx->dirty_y0 <= ctx->dirty_y1) {
+        const uint32_t stride = ctx->face_buf->header.stride;
+        uint8_t *base = ctx->face_buf->data;
+        size_t row_bytes = (size_t)(ctx->dirty_x1 - ctx->dirty_x0 + 1) * sizeof(lv_color32_t);
+        for (int32_t y = ctx->dirty_y0; y <= ctx->dirty_y1; y++) {
+            memset(base + (uint32_t)y * stride + (size_t)ctx->dirty_x0 * sizeof(lv_color32_t),
+                   0, row_bytes);
+        }
+    }
+    ctx->dirty_x0 = FACE_W;
+    ctx->dirty_y0 = FACE_H;
+    ctx->dirty_x1 = -1;
+    ctx->dirty_y1 = -1;
 
-    const float ox = (float)coords.x1;
-    const float oy = (float)coords.y1;
     const float phase_sec = (float)ctx->elapsed_ms * 0.001f;
     const face_params_t *p = &ctx->cur_p;
 
@@ -1209,44 +1465,35 @@ static void face_draw_cb(lv_event_t *e)
 
     switch (ctx->curr_expr) {
         case MOSS_EXPR_HAPPY:
-            /* Cheerful elastic vertical bounce */
             idle_dy = -fabsf(sinf(phase_sec * 3.8f)) * 9.0f * amp;
             break;
         case MOSS_EXPR_SAD:
-            /* Slow heavy sigh droop */
             idle_dy = 5.0f * sinf(phase_sec * 1.4f) * amp;
             break;
         case MOSS_EXPR_ANGRY:
-            /* Taut micro-tremor */
             idle_dx = sinf(phase_sec * 26.0f) * 2.2f * amp;
             idle_dy = cosf(phase_sec * 19.0f) * 1.2f * amp;
             break;
         case MOSS_EXPR_SURPRISED:
-            /* Energetic subtle recoil bounce */
             idle_dy = -sinf(phase_sec * 5.0f) * 3.5f * amp;
             break;
         case MOSS_EXPR_THINKING:
-            /* Slow contemplative sway */
             idle_dx = sinf(phase_sec * 1.6f) * 4.5f * amp;
             idle_dy = cosf(phase_sec * 1.2f) * 2.5f * amp;
             break;
         case MOSS_EXPR_SLEEPY:
-            /* Slow heavy breathing */
             idle_dy = sinf(phase_sec * 1.25f) * 6.0f * amp;
             break;
         case MOSS_EXPR_LOVE: {
-            /* Warm double-pulse heartbeat */
             float hb = powf(0.5f + 0.5f * sinf(phase_sec * 4.2f), 6.0f);
             idle_dy = -hb * 6.5f * amp;
             break;
         }
         case MOSS_EXPR_DIZZY:
-            /* Wobbling circular orbit */
             idle_dx = cosf(phase_sec * 5.8f) * 7.5f;
             idle_dy = sinf(phase_sec * 5.8f) * 5.5f;
             break;
         case MOSS_EXPR_SLEEPING:
-            /* Deep slow tranquil breathing */
             idle_dy = sinf(phase_sec * 1.1f) * 5.0f;
             break;
         case MOSS_EXPR_NEUTRAL:
@@ -1255,10 +1502,10 @@ static void face_draw_cb(lv_event_t *e)
             break;
     }
 
-    const float cx = ox + (float)LOCAL_CX + idle_dx;
-    const float eye_base_y = oy + (float)LOCAL_EYE_Y + idle_dy;
-    const float cheek_base_y = oy + (float)LOCAL_CHEEK_Y + idle_dy;
-    const float mouth_base_y = oy + (float)LOCAL_MOUTH_Y + idle_dy;
+    const float cx = (float)LOCAL_CX + idle_dx;
+    const float eye_base_y = (float)LOCAL_EYE_Y + idle_dy;
+    const float cheek_base_y = (float)LOCAL_CHEEK_Y + idle_dy;
+    const float mouth_base_y = (float)LOCAL_MOUTH_Y + idle_dy;
 
     /* Combine IMU tilt gaze + emotion baseline gaze bias */
     float gaze_dx = (ctx->gaze_x + p->gaze_bias_x) * 14.0f;
@@ -1274,42 +1521,42 @@ static void face_draw_cb(lv_event_t *e)
         blink_scale = 1.0f - 0.88f * close;
     }
 
-    /* 1. Soft rosy blush cheeks */
+    /* 1. Soft rosy blush cheeks (slightly softer AA edge for plush look) */
     if (p->cheek_opa > 0.03f) {
         lv_color_t cheek_c = rgb_f_to_lv(p->cheek_r, p->cheek_g, p->cheek_b);
         lv_opa_t cheek_a = opa_f(p->cheek_opa * 0.78f);
         float c_dx = p->eye_spacing + 42.0f;
-        draw_filled_pill(layer, cx - c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
-                         p->cheek_rx, p->cheek_ry, cheek_c, cheek_a);
-        draw_filled_pill(layer, cx + c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
-                         p->cheek_rx, p->cheek_ry, cheek_c, cheek_a);
+        draw_filled_pill_aa(ctx, cx - c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
+                            p->cheek_rx, p->cheek_ry, cheek_c, cheek_a, 1.6f);
+        draw_filled_pill_aa(ctx, cx + c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
+                            p->cheek_rx, p->cheek_ry, cheek_c, cheek_a, 1.6f);
     }
 
     /* 2. Left & Right Eyes */
-    draw_single_eye(layer, cx - p->eye_spacing, eye_base_y, -1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
-    draw_single_eye(layer, cx + p->eye_spacing, eye_base_y, +1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
+    draw_single_eye(ctx, cx - p->eye_spacing, eye_base_y, -1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
+    draw_single_eye(ctx, cx + p->eye_spacing, eye_base_y, +1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
 
     /* 3. Eyebrows */
-    draw_brows(layer, cx, eye_base_y, p, gaze_dx, gaze_dy);
+    draw_brows(ctx, cx, eye_base_y, p, gaze_dx, gaze_dy);
 
     /* 4. Mouth (with live speaking volume reactivity) */
-    draw_mouth(layer, cx, mouth_base_y, p, ctx->spk_smooth, ctx->conv_state, phase_sec, gaze_dx, gaze_dy);
+    draw_mouth(ctx, cx, mouth_base_y, p, ctx->spk_smooth, ctx->conv_state, phase_sec, gaze_dx, gaze_dy);
 
     /* 5. Per-emotion deco symbols (crossfade smoothly during emotion transitions) */
     if (ctx->in_transition && ctx->trans_dur_ms > 0) {
         float u = clampf((float)ctx->trans_elapsed_ms / (float)ctx->trans_dur_ms, 0.0f, 1.0f);
         if (ctx->prev_expr != ctx->curr_expr) {
-            draw_deco_for_expr(layer, ctx->prev_expr, 1.0f - u, cx, eye_base_y, phase_sec, ctx->target_intensity);
-            draw_deco_for_expr(layer, ctx->curr_expr, u,        cx, eye_base_y, phase_sec, ctx->target_intensity);
+            draw_deco_for_expr(ctx, ctx->prev_expr, 1.0f - u, cx, eye_base_y, phase_sec, ctx->target_intensity);
+            draw_deco_for_expr(ctx, ctx->curr_expr, u,        cx, eye_base_y, phase_sec, ctx->target_intensity);
         } else {
-            draw_deco_for_expr(layer, ctx->curr_expr, 1.0f, cx, eye_base_y, phase_sec, ctx->target_intensity);
+            draw_deco_for_expr(ctx, ctx->curr_expr, 1.0f, cx, eye_base_y, phase_sec, ctx->target_intensity);
         }
     } else {
-        draw_deco_for_expr(layer, ctx->curr_expr, 1.0f, cx, eye_base_y, phase_sec, ctx->target_intensity);
+        draw_deco_for_expr(ctx, ctx->curr_expr, 1.0f, cx, eye_base_y, phase_sec, ctx->target_intensity);
     }
 
     /* 6. Conversation state indicator (thinking dots / voice wave bars) */
-    draw_state_indicator(layer, ctx, ox + (float)LOCAL_CX, oy + (float)LOCAL_STATUS_Y);
+    draw_state_indicator(ctx, (float)LOCAL_CX, (float)LOCAL_STATUS_Y);
 }
 
 static void rim_draw_cb(lv_event_t *e)
@@ -1543,19 +1790,37 @@ moss_face_ctx_t *orb_moss_face_create(lv_obj_t *parent)
     lv_obj_add_flag(ctx->rim_obj, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_event_cb(ctx->rim_obj, rim_draw_cb, LV_EVENT_DRAW_MAIN, ctx);
 
-    /* Layer 3: Localized parametric vector face widget */
-    ctx->face_obj = lv_obj_create(parent);
-    orb_theme_style_clean(ctx->face_obj);
-    lv_obj_set_size(ctx->face_obj, FACE_W, FACE_H);
+    /* Layer 3: Localized SDF anti-aliased parametric face image */
+    ctx->face_buf = lv_draw_buf_create(FACE_W, FACE_H, LV_COLOR_FORMAT_ARGB8888, 0);
+    if (!ctx->face_buf) {
+        free(ctx);
+        return NULL;
+    }
+    memset(ctx->face_buf->data, 0, ctx->face_buf->data_size);
+    ctx->dirty_x0 = FACE_W;
+    ctx->dirty_y0 = FACE_H;
+    ctx->dirty_x1 = -1;
+    ctx->dirty_y1 = -1;
+
+    ctx->face_obj = lv_image_create(parent);
+    lv_image_set_src(ctx->face_obj, ctx->face_buf);
     lv_obj_set_pos(ctx->face_obj, FACE_X, FACE_Y);
     lv_obj_add_flag(ctx->face_obj, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(ctx->face_obj, face_draw_cb, LV_EVENT_DRAW_MAIN, ctx);
+    render_face_to_buf(ctx);
 
     return ctx;
 }
 
 void orb_moss_face_destroy(moss_face_ctx_t *ctx)
 {
+    if (!ctx) return;
+    if (ctx->face_obj) {
+        lv_image_set_src(ctx->face_obj, NULL);
+    }
+    if (ctx->face_buf) {
+        lv_draw_buf_destroy(ctx->face_buf);
+        ctx->face_buf = NULL;
+    }
     free(ctx);
 }
 
@@ -1582,6 +1847,7 @@ void orb_moss_face_set_expression(moss_face_ctx_t *ctx, moss_expr_t expr, float 
         ctx->trans_elapsed_ms = 0;
         ctx->trans_dur_ms = 0;
         sync_glow_style(ctx, false);
+        render_face_to_buf(ctx);
         lv_obj_invalidate(ctx->face_obj);
         return;
     }
@@ -1612,6 +1878,7 @@ void orb_moss_face_set_state(moss_face_ctx_t *ctx, orb_moss_state_t state)
         lv_obj_remove_flag(ctx->rim_obj, LV_OBJ_FLAG_HIDDEN);
         invalidate_rim_edges(ctx->rim_obj);
     }
+    render_face_to_buf(ctx);
     lv_obj_invalidate(ctx->face_obj);
 }
 
@@ -1680,6 +1947,7 @@ void orb_moss_face_tick(moss_face_ctx_t *ctx, uint32_t dt_ms)
     /* 5. Throttle redraws to ~30 fps (32 ms) for smooth 20-30fps ESP32-S3 budget */
     if (ctx->since_draw_ms >= 30 || ctx->in_transition) {
         ctx->since_draw_ms = 0;
+        render_face_to_buf(ctx);
         lv_obj_invalidate(ctx->face_obj);
         if (ctx->conv_state != ORB_MOSS_STATE_IDLE &&
             ctx->conv_state != ORB_MOSS_STATE_ERROR) {

@@ -3,6 +3,7 @@
 #include "orb_orb_art.h"
 #include "orb_theme.h"
 
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -147,6 +148,86 @@ void orb_frame_player_destroy(orb_frame_player_t *p)
     free(p);
 }
 
+static inline float fb_clamp01(float v) { return v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v); }
+
+static inline float fb_smoothstep(float e0, float e1, float x)
+{
+    float t = fb_clamp01((x - e0) / (e1 - e0));
+    return t * t * (3.0f - 2.0f * t);
+}
+
+static void render_fallback_sunset_512_dither(uint16_t *dst_512)
+{
+    static const uint8_t bayer8[8][8] = {
+        {  0, 32,  8, 40,  2, 34, 10, 42 },
+        { 48, 16, 56, 24, 50, 18, 58, 26 },
+        { 12, 44,  4, 36, 14, 46,  6, 38 },
+        { 60, 28, 52, 20, 62, 30, 54, 22 },
+        {  3, 35, 11, 43,  1, 33,  9, 41 },
+        { 51, 19, 59, 27, 49, 17, 57, 25 },
+        { 15, 47,  7, 39, 13, 45,  5, 37 },
+        { 63, 31, 55, 23, 61, 29, 53, 21 },
+    };
+    const float s0[3] = { 1.000f, 0.494f, 0.373f }; /* #FF7E5F */
+    const float s1[3] = { 0.996f, 0.706f, 0.482f }; /* #FEB47B */
+    const float s2[3] = { 0.784f, 0.427f, 0.843f }; /* #C86DD7 */
+    const float s3[3] = { 0.227f, 0.110f, 0.443f }; /* #3A1C71 */
+
+    for (uint32_t y = 0; y < 512u; y++) {
+        uint16_t *drow = dst_512 + (size_t)y * 512u;
+        float ty = (float)y / 511.0f;
+        float sky[3];
+        if (ty < 0.38f) {
+            float u = ty / 0.38f;
+            for (int c = 0; c < 3; c++) sky[c] = s0[c] + (s1[c] - s0[c]) * u;
+        } else if (ty < 0.70f) {
+            float u = (ty - 0.38f) / 0.32f;
+            for (int c = 0; c < 3; c++) sky[c] = s1[c] + (s2[c] - s1[c]) * u;
+        } else {
+            float u = (ty - 0.70f) / 0.30f;
+            for (int c = 0; c < 3; c++) sky[c] = s2[c] + (s3[c] - s2[c]) * u;
+        }
+
+        for (uint32_t x = 0; x < 512u; x++) {
+            float tx = (float)x / 511.0f;
+            float r = sky[0], g = sky[1], b = sky[2];
+
+            /* Glowing sun at (70%, 30%) */
+            float sdx = tx - 0.70f, sdy = ty - 0.30f;
+            float sdist = sqrtf(sdx * sdx + sdy * sdy);
+            float sun = 1.0f - fb_smoothstep(0.085f, 0.095f, sdist);
+            float glow = expf(-sdist * sdist * 28.0f) * 0.35f;
+            r += 1.000f * glow; g += 0.851f * glow; b += 0.627f * glow;
+            r = r + (1.000f - r) * sun;
+            g = g + (0.878f - g) * sun;
+            b = b + (0.659f - b) * sun;
+
+            /* Back mountain ridge */
+            float e1x = (tx - 0.20f) / 0.52f, e1y = (ty - 1.08f) / 0.38f;
+            float e1 = 1.0f - fb_smoothstep(0.98f, 1.01f, sqrtf(e1x * e1x + e1y * e1y));
+            r = r + (0.169f - r) * e1;
+            g = g + (0.102f - g) * e1;
+            b = b + (0.310f - b) * e1;
+
+            /* Front mountain ridge */
+            float e2x = (tx - 0.56f) / 0.58f, e2y = (ty - 1.15f) / 0.36f;
+            float e2 = 1.0f - fb_smoothstep(0.98f, 1.01f, sqrtf(e2x * e2x + e2y * e2y));
+            r = r + (0.114f - r) * e2;
+            g = g + (0.071f - g) * e2;
+            b = b + (0.220f - b) * e2;
+
+            float d = (float)bayer8[y & 7u][x & 7u] / 64.0f;
+            uint32_t r5 = (uint32_t)(fb_clamp01(r) * 31.0f + d);
+            uint32_t g6 = (uint32_t)(fb_clamp01(g) * 63.0f + d);
+            uint32_t b5 = (uint32_t)(fb_clamp01(b) * 31.0f + d);
+            if (r5 > 31u) r5 = 31u;
+            if (g6 > 63u) g6 = 63u;
+            if (b5 > 31u) b5 = 31u;
+            drow[x] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+        }
+    }
+}
+
 void orb_frame_player_load_fallback(orb_frame_player_t *p)
 {
     if (!p || !p->front_buf) return;
@@ -160,22 +241,8 @@ void orb_frame_player_load_fallback(orb_frame_player_t *p)
     p->frame_interval_ms = 0;
     orb_media_meta_defaults(&p->meta);
 
-    const lv_draw_buf_t *sun = orb_art_get_frame_sunset();
-    if (!sun || !sun->data) {
-        memset(p->front_buf, 0, 512u * 512u * sizeof(uint16_t));
-        return;
-    }
-
-    /* Scale 466x466 built-in sunset artwork to fill 512x512 cleanly for parallax */
-    for (uint32_t y = 0; y < 512u; y++) {
-        uint32_t sy = (y * (ORB_SCREEN_H - 1u)) / 511u;
-        const uint16_t *srow = (const uint16_t *)(sun->data + sy * sun->header.stride);
-        uint16_t *drow = p->front_buf + y * 512u;
-        for (uint32_t x = 0; x < 512u; x++) {
-            uint32_t sx = (x * (ORB_SCREEN_W - 1u)) / 511u;
-            drow[x] = srow[sx];
-        }
-    }
+    /* Render 512x512 sunset sky natively with 8x8 Bayer ordered dithering (zero sky banding) */
+    render_fallback_sunset_512_dither(p->front_buf);
 }
 
 bool orb_frame_player_load_orbm(orb_frame_player_t *p, const char *path)

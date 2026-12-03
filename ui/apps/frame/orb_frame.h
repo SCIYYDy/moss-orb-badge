@@ -42,7 +42,7 @@ typedef struct {
 /** Get static descriptor for preset index `0..ORB_FRAME_PRESET_COUNT-1`. */
 const orb_frame_preset_info_t *orb_frame_preset_get(int index);
 
-/** Populate `fx` with the preset's recommended default wind/fog/particle/sheen parameters. */
+/** Populate `fx` with finalized defaults and the preset's particle type/color/direction. */
 void orb_frame_preset_apply_fx(int index, orb_media_fx_t *fx);
 
 /** Backend request vtable invoked by the Frame UI. */

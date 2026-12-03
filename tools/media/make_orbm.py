@@ -47,7 +47,7 @@ def default_meta(
     fx: dict[str, Any] = {
         "enabled": True,
         "wind": {
-            "on": True,
+            "on": False,
             "mode": "field",
             "amp": 4.0,
             "wavelength": 150.0,
@@ -56,10 +56,12 @@ def default_meta(
         },
         "ribbons": {
             "on": True,
+            "alg": "v5",
+            "feather": 1.5,
             "amp": 8.0,
-            "radius": 28.0,
-            "wavelength": 120.0,
-            "speed": 1.6,
+            "radius": 12.0,
+            "wavelength": 200.0,
+            "speed": 0.5,
             "strokes": DEMO_STROKES if demo_strokes else [],
         },
         "sheen": {

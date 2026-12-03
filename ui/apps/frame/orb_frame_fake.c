@@ -74,89 +74,43 @@ void orb_frame_preset_apply_fx(int index, orb_media_fx_t *fx)
     if (!fx) return;
     orb_media_fx_defaults(fx);
 
+    /* Presets only customize particle species/color/direction; all motion, sheen,
+     * fog, wind, and ribbon parameters remain at the finalized global defaults. */
     switch (index) {
         case ORB_FRAME_PRESET_XIANXIA:
-            fx->wind.amp          = 6.0f;
-            fx->wind.wavelength   = 140.0f;
-            fx->wind.speed        = 1.1f;
-            fx->wind.anchor       = 0.85f;
-            fx->sheen.style       = ORB_FX_SHEEN_GOLD;
-            fx->fog.density       = 0.45f;
-            fx->fog.color_rgb     = 0xFFF4E4u;
-            fx->particles.type    = ORB_FX_PARTICLE_DUST;
+            fx->particles.type      = ORB_FX_PARTICLE_DUST;
             fx->particles.color_rgb = 0xFFD470u;
-            fx->particles.count   = 42;
-            fx->particles.dir     = ORB_FX_DIR_UP;
+            fx->particles.dir       = ORB_FX_DIR_UP;
             break;
 
         case ORB_FRAME_PRESET_CYBER:
-            fx->wind.amp          = 4.5f;
-            fx->wind.wavelength   = 110.0f;
-            fx->wind.speed        = 1.6f;
-            fx->wind.anchor       = 0.90f;
-            fx->sheen.style       = ORB_FX_SHEEN_HOLO;
-            fx->fog.density       = 0.35f;
-            fx->fog.color_rgb     = 0xD8F8FFu;
-            fx->particles.type    = ORB_FX_PARTICLE_EMBER;
+            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
             fx->particles.color_rgb = 0x00F5FFu;
-            fx->particles.count   = 44;
-            fx->particles.dir     = ORB_FX_DIR_DOWN;
+            fx->particles.dir       = ORB_FX_DIR_DOWN;
             break;
 
         case ORB_FRAME_PRESET_FAIRYTALE:
-            fx->wind.amp          = 5.5f;
-            fx->wind.wavelength   = 160.0f;
-            fx->wind.speed        = 0.9f;
-            fx->wind.anchor       = 0.80f;
-            fx->sheen.style       = ORB_FX_SHEEN_HOLO;
-            fx->fog.density       = 0.40f;
-            fx->fog.color_rgb     = 0xFFF0F8u;
-            fx->particles.type    = ORB_FX_PARTICLE_PETAL;
+            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
             fx->particles.color_rgb = 0xFFB7F0u;
-            fx->particles.count   = 38;
-            fx->particles.dir     = ORB_FX_DIR_UP;
+            fx->particles.dir       = ORB_FX_DIR_UP;
             break;
 
         case ORB_FRAME_PRESET_COSMOS:
-            fx->wind.amp          = 3.5f;
-            fx->wind.wavelength   = 200.0f;
-            fx->wind.speed        = 0.6f;
-            fx->wind.anchor       = 0.50f;
-            fx->sheen.style       = ORB_FX_SHEEN_WHITE;
-            fx->fog.density       = 0.30f;
-            fx->fog.color_rgb     = 0xDCEEFFu;
-            fx->particles.type    = ORB_FX_PARTICLE_STAR;
+            fx->particles.type      = ORB_FX_PARTICLE_STAR;
             fx->particles.color_rgb = 0x7CE8FFu;
-            fx->particles.count   = 46;
-            fx->particles.dir     = ORB_FX_DIR_DRIFT;
+            fx->particles.dir       = ORB_FX_DIR_DRIFT;
             break;
 
         case ORB_FRAME_PRESET_DARK_EPIC:
-            fx->wind.amp          = 7.0f;
-            fx->wind.wavelength   = 120.0f;
-            fx->wind.speed        = 1.4f;
-            fx->wind.anchor       = 0.92f;
-            fx->sheen.style       = ORB_FX_SHEEN_GOLD;
-            fx->fog.density       = 0.55f;
-            fx->fog.color_rgb     = 0xFFE6D8u;
-            fx->particles.type    = ORB_FX_PARTICLE_EMBER;
+            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
             fx->particles.color_rgb = 0xFF5A1Fu;
-            fx->particles.count   = 48;
-            fx->particles.dir     = ORB_FX_DIR_UP;
+            fx->particles.dir       = ORB_FX_DIR_UP;
             break;
 
         case ORB_FRAME_PRESET_ANIME:
-            fx->wind.amp          = 5.0f;
-            fx->wind.wavelength   = 150.0f;
-            fx->wind.speed        = 1.0f;
-            fx->wind.anchor       = 0.85f;
-            fx->sheen.style       = ORB_FX_SHEEN_WHITE;
-            fx->fog.density       = 0.20f;
-            fx->fog.color_rgb     = 0xFFF4F8u;
-            fx->particles.type    = ORB_FX_PARTICLE_PETAL;
+            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
             fx->particles.color_rgb = 0xFF8FB8u;
-            fx->particles.count   = 40;
-            fx->particles.dir     = ORB_FX_DIR_DOWN;
+            fx->particles.dir       = ORB_FX_DIR_DOWN;
             break;
 
         default:
