@@ -15,10 +15,6 @@ set(ORB_UI_SRCS
     "apps/snake/snake_engine.c"
     "apps/orb_app_meeting.c"
     "apps/meeting/orb_meeting_fake.c"
-    "fonts/orb_font_ui_20.c"
-    "fonts/orb_font_ui_26.c"
-    "fonts/orb_font_ui_36.c"
-    "fonts/orb_font_display_76.c"
     "media/orb_media.c"
     "apps/frame/orb_frame_jpeg.c"
     "apps/frame/orb_frame_player.c"
@@ -29,6 +25,7 @@ set(ORB_UI_SRCS
     "apps/moss/orb_moss_live.c"
     "apps/meeting/orb_meeting_live.c"
     "apps/frame/orb_frame_live.c"
+    "fonts/orb_fonts.c"
 )
 
 if(ESP_PLATFORM)

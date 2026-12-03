@@ -4,6 +4,7 @@
 #include "orb_ui.h"
 #include "sim_platform.h"
 #include "sim_audio.h"
+#include "sim_fonts.h"
 #include "sim_png.h"
 #include "sim_net_cli.h"
 #include "sim_live_cli.h"
@@ -85,6 +86,12 @@ static void init_lvgl_common(bool live_mode, uint16_t web_port)
     lv_indev_t *indev = lv_indev_create();
     lv_indev_set_type(indev, LV_INDEV_TYPE_POINTER);
     lv_indev_set_read_cb(indev, pointer_read_cb);
+
+    if (!sim_fonts_init()) {
+        sim_live_lvgl_unlock();
+        fprintf(stderr, "orb_sim: sim_fonts_init() failed\n");
+        exit(1);
+    }
 
     if (!orb_ui_init()) {
         sim_live_lvgl_unlock();
@@ -264,6 +271,11 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             }
         } else if (sim_live_cli_handle_script(cmd, p, headless_step_ms)) {
             /* handled */
+        } else if (sim_fonts_handle_script(cmd, p)) {
+            sim_live_lvgl_lock(UINT32_MAX);
+            lv_timer_handler();
+            sim_live_lvgl_unlock();
+            headless_step_ms(SIM_STEP_MS);
         } else if (sim_net_cli_handle_script(cmd, p)) {
             sim_live_lvgl_lock(UINT32_MAX);
             lv_timer_handler();
@@ -407,6 +419,7 @@ static int run_interactive_sdl(bool live_mode, uint16_t web_port)
     }
 
     sim_live_shutdown();
+    sim_fonts_shutdown();
     sim_platform_shutdown();
     SDL_DestroyTexture(tex);
     SDL_DestroyRenderer(ren);

@@ -54,32 +54,48 @@ Each of the 5 apps owns a distinct chromatic identity reflected in its Home lumi
 
 ## 3. Typography & Font Pipeline
 
-### 3.1 Type Scale
-| Token | Font Symbol | Size | BPP / Format | Usage |
-|---|---|---|---|---|
-| `ORB_FONT_DISPLAY` | `orb_font_display_76` | `76 px` | 4bpp RLE | Giant thin tabular numerals & English display (`17:42`) |
-| `ORB_FONT_TITLE` | `orb_font_ui_36` | `36 px` | 4bpp RLE | Home carousel app titles, primary scores |
-| `ORB_FONT_SUBTITLE` | `orb_font_ui_26` | `26 px` | 4bpp RLE | Secondary headers, recording clock (`23:08`) |
-| `ORB_FONT_BODY` | `orb_font_ui_20` | `20 px` | 4bpp RLE | Hints, live captions, status pills, Chinese body text |
+### 3.1 Type Scale & External Binary Storage
+All four fonts are compiled via `lv_font_conv --format bin` (4bpp RLE compressed) into `assets/fonts/orb_font_*.bin` and stored outside the app image in the `assets` Flash partition (`2.0 MB` at `0x720000`, packed as an `ORBA` v1 image with IEEE CRC32). At boot, firmware maps the partition zero-copy via `esp_partition_mmap` (`ui/fonts/orb_fonts.c` reads `cmap`/`loca`/`glyf`/`kern` directly from Flash XIP without copying bitmaps into PSRAM); the macOS simulator reads the exact same `.bin` files from `assets/fonts/`.
 
-### 3.2 Font Sources & Licenses (Commercial-Friendly OFL)
-All bundled fonts are open-source under the **SIL Open Font License 1.1 (OFL-1.1)**:
+| Token | Font Symbol | Size | BPP / Format | Glyphs | Binary Size | Usage |
+|---|---|---|---|---:|---:|---|
+| `ORB_FONT_DISPLAY` | `orb_font_display_76` | `76 px` | 4bpp RLE `.bin` | `95` | `31,300 B` (`30.6 KB`) | Giant thin tabular numerals & ASCII display (`01:00`, `84%`) |
+| `ORB_FONT_TITLE` | `orb_font_ui_36` | `36 px` | 4bpp RLE `.bin` | `754` | `202,992 B` (`198.2 KB`) | Home carousel app titles, primary scores, network status |
+| `ORB_FONT_SUBTITLE` | `orb_font_ui_26` | `26 px` | 4bpp RLE `.bin` | `754` | `137,864 B` (`134.6 KB`) | Secondary headers, recording clock (`00:00`) |
+| `ORB_FONT_BODY` | `orb_font_ui_20` | `20 px` | 4bpp RLE `.bin` | `6,941` | `1,035,748 B` (`1,011.5 KB`) | Captions, ASR transcripts, meeting summary titles & bullets, buttons |
+
+Total raw binary fonts: **`1,407,904 B` (`1,374.9 KB` = `1.343 MiB`)**; packed `assets.bin` (`ORBA` v1, 16 B aligned): **`1,408,128 B` (`1,375.1 KB`)**, fitting comfortably inside the existing `2.0 MB` (`2,097,152 B`) `assets` partition with **`689,024 B` (`32.9%`) headroom** (no partition table resize required).
+
+### 3.2 Fallback Chain & Subset Rationale
+- **Fallback chain** (wired in `orb_fonts_apply_fallbacks()`):
+  - `orb_font_display_76` → `orb_font_ui_20` → `lv_font_montserrat_14`
+  - `orb_font_ui_36` → `orb_font_ui_20` → `lv_font_montserrat_14`
+  - `orb_font_ui_26` → `orb_font_ui_20` → `lv_font_montserrat_14`
+  - `orb_font_ui_20` → `lv_font_montserrat_14`
+- **Why 26 px / 36 px stay compact instead of duplicating full GB2312**:
+  - Dynamic model/ASR text (MOSS captions, meeting live transcript, meeting summary title `sum_title_lbl` & bullets, Frame ASR prompt echo) all render in `ORB_FONT_BODY` (`20 px`), which fits ~14 CJK chars per line cleanly inside the 466 px circular safe area.
+  - Duplicating all 6,763 GB2312 hanzi into 26 px and 36 px would add ~4.3 MB and force shrinking the 6.5 MB `media` partition.
+  - Instead, `26 px` and `36 px` include all `599` unique characters appearing in `ui/` string literals plus curated UI essentials (`754` glyphs total), so fixed UI headers never fall back, while any unexpected arbitrary glyph still resolves cleanly via `fallback -> orb_font_ui_20` with zero tofu boxes.
+
+### 3.3 Font Sources & Licenses (Commercial-Friendly OFL)
+All bundled fonts are open-source under the **SIL Open Font License 1.1 (OFL-1.1)** (`ui/fonts/licenses/`):
 1. **Noto Sans SC** (`NotoSansSC-Regular.otf`, `NotoSansSC-Medium.otf`)
    - Upstream: `https://github.com/notofonts/noto-cjk` (`Sans/SubsetOTF/SC/`)
    - License: SIL Open Font License 1.1
    - Subsets:
-     - `20 px`: All **3,755 GB2312 Level-1 common Simplified Chinese characters** + CJK punctuation + guaranteed UI glyphs (`3,783` CJK glyphs total).
-     - `26 px` & `36 px`: Curated UI/headline subset (`295` CJK glyphs + full ASCII) to keep OTA Flash footprint lean.
+     - `20 px`: **All 6,763 GB2312 Simplified Chinese characters (Level 1 + Level 2)** + CJK punctuation/fullwidth & math symbols + colloquial/chat characters outside GB2312 (e.g. `啰`, plus `嗯`/`嘞`/`呗`/`鑫`/`喔` from GB2312 L2) + all `ui/` literal glyphs (`6,847` non-ASCII + `95` ASCII = `6,941` glyphs).
+     - `26 px` & `36 px`: Curated UI/headline subset covering all app names, presets, buttons, and `ui/` literals (`659` non-ASCII + `95` ASCII = `754` glyphs).
 2. **Outfit** (`Outfit-ExtraLight.ttf`, `Outfit-Regular.ttf`, `Outfit-SemiBold.ttf`)
    - Upstream: `https://github.com/Outfitio/Outfit-Fonts` (`fonts/ttf/`)
    - License: SIL Open Font License 1.1
-   - Used for all ASCII Latin letters, digits, and symbols (`0x20–0x7E`), merged directly into `orb_font_ui_{20,26,36}` via `lv_font_conv` multi-font merge and standalone in `orb_font_display_76` (`ExtraLight`).
+   - Used for all ASCII Latin letters, digits, and symbols (`0x20–0x7E`), merged directly into `orb_font_ui_{20,26,36}.bin` and standalone in `orb_font_display_76.bin` (`ExtraLight`).
 
-### 3.3 Regeneration
+### 3.4 Regeneration & Coverage Verification
 ```sh
 ./tools/fonts/generate_fonts.sh
+python3 tools/fonts/check_coverage.py
 ```
-The generator uses `tools/fonts/build_charset.py` + `npx lv_font_conv` and writes `ui/fonts/orb_font_*.c` with LVGL RLE compression (`CONFIG_LV_USE_FONT_COMPRESSED=y`).
+`generate_fonts.sh` runs `tools/fonts/build_charset.py` + `npx lv_font_conv --format bin` to write `assets/fonts/orb_font_*.bin`, then invokes `tools/fonts/check_coverage.py` to parse the actual binary `cmap` tables and assert **0 missing glyphs** across GB2312 (6,763 hanzi), `docs/probe-logs/`, key chat characters, and `ui/` string literals.
 
 ---
 

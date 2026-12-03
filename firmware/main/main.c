@@ -3,6 +3,8 @@
 #include "apps/orb_live_async.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_partition.h"
+#include "fonts/orb_fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -56,6 +58,34 @@ static void log_mem_snapshot(const char *stage)
 
 static SemaphoreHandle_t s_net_url_mux = NULL;
 static char              s_board_ip[16] = "";
+static esp_partition_mmap_handle_t s_assets_mmap_handle = 0;
+
+static void mount_font_assets(void)
+{
+    const esp_partition_t *part = esp_partition_find_first(
+        ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "assets");
+    if (!part) {
+        ESP_LOGE(TAG, "Partition 'assets' not found; UI will fall back to built-in ASCII font");
+        return;
+    }
+
+    const void *mmap_ptr = NULL;
+    esp_err_t err = esp_partition_mmap(part, 0, part->size,
+                                       ESP_PARTITION_MMAP_DATA,
+                                       &mmap_ptr, &s_assets_mmap_handle);
+    if (err != ESP_OK || !mmap_ptr) {
+        ESP_LOGE(TAG, "esp_partition_mmap('assets', %u B) failed: %s",
+                 (unsigned)part->size, esp_err_to_name(err));
+        return;
+    }
+
+    if (orb_fonts_init_from_pack((const uint8_t *)mmap_ptr, part->size)) {
+        ESP_LOGI(TAG, "Mounted zero-copy binary fonts from 'assets' partition (%u KB mmap)",
+                 (unsigned)(part->size / 1024));
+    } else {
+        ESP_LOGE(TAG, "Invalid/missing ORBA font pack in 'assets' partition; run `idf.py flash` to flash assets.bin");
+    }
+}
 
 typedef struct {
     char upload_url[128];
@@ -166,6 +196,8 @@ void app_main(void)
     if (orb_net_init() != ORB_NET_OK) {
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
+
+    mount_font_assets();
 
     if (orb_hal_display_lock(UINT32_MAX)) {
         if (!orb_ui_init()) {

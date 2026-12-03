@@ -39,10 +39,12 @@ moss-orb-badge/
 │   │   ├── orb_app_hourglass.c
 │   │   ├── orb_app_snake.c
 │   │   └── orb_app_meeting.c
-│   └── fonts/                   # Generated 4bpp compressed LVGL C fonts (OFL)
-│       ├── orb_fonts.h
-│       └── orb_font_{ui_20,ui_26,ui_36,display_76}.c
+│   └── fonts/                   # Zero-copy LVGL binary font loader + OFL licenses
+│       ├── orb_fonts.h / .c     # Direct mmap reader for lv_font_conv --format bin + ORBA v1 pack
+│       └── licenses/            # SIL OFL 1.1 licenses (Noto Sans SC + Outfit)
 ├── assets/
+│   ├── fonts/                   # Generated 4bpp RLE LVGL binary fonts (~1.34 MiB total)
+│   │   └── orb_font_{ui_20,ui_26,ui_36,display_76}.bin
 │   └── sfx/                     # Procedurally synthesized 22050Hz mono tactile SFX WAVs
 │       ├── fb_tick.wav
 │       ├── fb_success.wav
@@ -73,9 +75,11 @@ moss-orb-badge/
 │       ├── sim_platform.h / .c  # Simulated IMU, keys, SDL2 WAV audio, virtual clock, KV
 │       └── sim_png.h / .c       # Anti-aliased circular AMOLED bezel mask + libpng export
 ├── tools/
-│   ├── fonts/                   # Reproducible OFL font subsetting pipeline
+│   ├── fonts/                   # Reproducible OFL binary font pipeline
 │   │   ├── build_charset.py
 │   │   ├── generate_fonts.sh
+│   │   ├── check_coverage.py
+│   │   ├── pack_assets.py
 │   │   ├── charset_cjk_common.txt
 │   │   └── charset_cjk_title.txt
 │   └── sfx/
@@ -132,7 +136,7 @@ We place LVGL's double partial draw buffers in **8MB Octal PSRAM (80 MHz)**, mat
 | `phy_init` | `data / phy` | `0x011000` | `4 KB` | RF calibration data |
 | `ota_0` | `app / ota_0` | `0x020000` | `3.5 MB` (`0x380000`) | Primary firmware image slot |
 | `ota_1` | `app / ota_1` | `0x3A0000` | `3.5 MB` (`0x380000`) | Secondary OTA firmware image slot |
-| `assets` | `data / spiffs` | `0x720000` | `2.0 MB` (`0x200000`) | Future external SFX / extra fonts |
+| `assets` | `data / spiffs` | `0x720000` | `2.0 MB` (`0x200000`) | Zero-copy `ORBA` v1 binary font pack (`1,408,128 B` / `1.343 MiB`, `32.9%` free); `esp_partition_mmap` at boot, flashed via `idf.py flash` |
 | `media` | `data / fat` | `0x920000` | `6.5 MB` (`0x680000`) | Electronic Frame single media file |
 
 Total allocated: `15.625 MB` (`0xFA0000`), leaving `384 KB` headroom within `16 MB` (`0x1000000`).
@@ -163,11 +167,13 @@ cmake --build sim/build -j
 ./sim/build/orb_sim --script sim/scripts/p1_capture.txt --out docs/screenshots/p1
 ```
 
-### 6.3 Regenerate OFL Fonts & Synthesized SFX
+### 6.3 Regenerate OFL Binary Fonts & Synthesized SFX
 ```sh
-./tools/fonts/generate_fonts.sh
+./tools/fonts/generate_fonts.sh      # Writes assets/fonts/orb_font_*.bin & runs check_coverage.py
+python3 tools/fonts/check_coverage.py # Verifies 0 missing glyphs across GB2312, probe-logs & ui/
 python3 tools/sfx/generate_sfx.py
 ```
+On ESP32-S3 builds, `firmware/main/CMakeLists.txt` runs `tools/fonts/pack_assets.py` to build `firmware/build/assets.bin` (`ORBA` v1 with IEEE CRC32) and registers it with `esptool_py_flash_to_partition(flash "assets" ...)` so `idf.py flash` writes `assets.bin` to `0x720000` automatically. The macOS simulator reads the exact same `assets/fonts/orb_font_*.bin` files directly via `sim/src/sim_fonts.c`.
 
 ---
 

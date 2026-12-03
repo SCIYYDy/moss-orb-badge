@@ -1166,15 +1166,41 @@ static void build_preset_overlay(lv_obj_t *parent)
         lv_obj_set_style_bg_opa(s_f.preset_dots[i], 0x45, 0);
     }
 
-    /* Bottom primary Generate pill */
+    /* Bottom primary Generate pill: horizontal coral->pink gradient rendered via a
+     * tiny 168x1 native RGB565 tiled bg_image (avoids LV_GRAD_DIR_HOR which relies
+     * on disabled LV_DRAW_SW_SUPPORT_RGB888 in LVGL 9.5). */
+    static uint16_t s_gen_btn_grad_row[168];
+    static lv_image_dsc_t s_gen_btn_grad_dsc;
+    if (s_gen_btn_grad_dsc.header.w == 0) {
+        const int r0 = (ORB_ACCENT_FRAME_1 >> 16) & 0xFF;
+        const int g0 = (ORB_ACCENT_FRAME_1 >> 8)  & 0xFF;
+        const int b0 = (ORB_ACCENT_FRAME_1)       & 0xFF;
+        const int r1 = 0xFF, g1 = 0x5E, b1 = 0x7E;
+        for (int x = 0; x < 168; x++) {
+            uint8_t r = (uint8_t)(r0 + ((r1 - r0) * x + 83) / 167);
+            uint8_t g = (uint8_t)(g0 + ((g1 - g0) * x + 83) / 167);
+            uint8_t b = (uint8_t)(b0 + ((b1 - b0) * x + 83) / 167);
+            s_gen_btn_grad_row[x] = lv_color_to_u16(lv_color_make(r, g, b));
+        }
+        s_gen_btn_grad_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+        s_gen_btn_grad_dsc.header.cf     = LV_COLOR_FORMAT_RGB565;
+        s_gen_btn_grad_dsc.header.w      = 168;
+        s_gen_btn_grad_dsc.header.h      = 1;
+        s_gen_btn_grad_dsc.header.stride = 168 * sizeof(uint16_t);
+        s_gen_btn_grad_dsc.data_size     = sizeof(s_gen_btn_grad_row);
+        s_gen_btn_grad_dsc.data          = (const uint8_t *)s_gen_btn_grad_row;
+    }
+
     s_f.preset_gen_btn = lv_obj_create(s_f.preset_layer);
     orb_theme_style_clean(s_f.preset_gen_btn);
     lv_obj_set_size(s_f.preset_gen_btn, 168, 48);
     lv_obj_set_style_radius(s_f.preset_gen_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_clip_corner(s_f.preset_gen_btn, true, 0);
     lv_obj_set_style_bg_color(s_f.preset_gen_btn, orb_color_hex(ORB_ACCENT_FRAME_1), 0);
-    lv_obj_set_style_bg_grad_color(s_f.preset_gen_btn, orb_color_hex(0xFF5E7E), 0);
-    lv_obj_set_style_bg_grad_dir(s_f.preset_gen_btn, LV_GRAD_DIR_HOR, 0);
     lv_obj_set_style_bg_opa(s_f.preset_gen_btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_image_src(s_f.preset_gen_btn, &s_gen_btn_grad_dsc, 0);
+    lv_obj_set_style_bg_image_tiled(s_f.preset_gen_btn, true, 0);
+    lv_obj_set_style_bg_image_opa(s_f.preset_gen_btn, LV_OPA_COVER, 0);
     lv_obj_align(s_f.preset_gen_btn, LV_ALIGN_BOTTOM_MID, 0, -44);
     lv_obj_add_flag(s_f.preset_gen_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_f.preset_gen_btn, preset_generate_cb, LV_EVENT_CLICKED, NULL);

@@ -1,0 +1,86 @@
+# Task K acceptance verification script:
+# 1. Verify LVGL fallback chain (26/36/76 -> ui_20) with 0 placeholders
+# 2. Inject real docs/probe-logs/ Live replies (incl. 嘞/嗯/呗/鑫/啰/喔/糍/瘫) into MOSS captions
+# 3. Inject real docs/probe-logs/meeting_transcript.json ASR text into Meeting captions
+# 4. Inject real docs/probe-logs/sample_meeting_summary.md text into Meeting summary page
+# 5. Capture repaired Frame preset "轻点生成" gradient pill button
+
+font_check_fallback
+
+# ---- 1. MOSS Live captions with real docs/probe-logs/live_probe.jsonl & colloquial chars ----
+wait 64
+tap 233 204 64
+wait 450
+
+# Real live_probe.jsonl L586 (shows GB2312 L2 糍 & 瘫 clearly within 1-line subtitle)
+font_moss 给我讲个简短的小笑话吧。|小企鹅变成糯米糍，累了就瘫会儿吧。
+wait 120
+shot 01_moss_live_reply_probe.png
+
+# Exact reproduction of previously-broken 02_moss_speaking_turn1.png ("好嘞") + key chat chars
+font_moss 今天有点累，给我讲个笑话吧。|好嘞！嗯、呗、鑫、啰、喔全齐啦！
+wait 120
+shot 02_moss_live_reply_lei.png
+
+# Return Home
+key H
+wait 420
+
+# ---- 2. Electronic Frame preset page (after-fix gradient capsule button) ----
+down 360 233
+drag_to 90 233 200
+up
+wait 420
+tap 233 204 64
+wait 450
+# Long-press center to enter voice recording -> release for fake ASR -> preset picker
+down 233 233
+wait 700
+up
+wait 1100
+shot 07_frame_preset_after.png
+
+# Return Home
+key H
+wait 420
+
+# ---- 3. Meeting Notes ASR transcript & summary from docs/probe-logs/ ----
+# Swipe right once (wraps Home from Frame -> MOSS -> wait, let's swipe left 3 times: Frame->HG->Snake->Meeting)
+down 360 233
+drag_to 90 233 200
+up
+wait 400
+down 360 233
+drag_to 90 233 200
+up
+wait 400
+down 360 233
+drag_to 90 233 200
+up
+wait 400
+tap 233 204 64
+wait 450
+
+# Start recording & inject real meeting_transcript.json segments (part 1)
+font_meeting_seg seg_0001 S01 大家好，今天同步一下Orb Badge桌面小圆屏项目第一阶段的进展。
+font_meeting_seg seg_0002 S02 王威Sherry ESP32-S3原品版，预计周五到货，第一时间焊接调试麦克风和功放。
+font_meeting_seg seg_0003 S01 设备端存储有限，需要定一下本地缓存策略，同时确定接口验证的格式标准。
+wait 160
+shot 03_meeting_asr_probe_1.png
+
+# Inject real meeting_transcript.json segments (part 2: S02/S03/S01)
+font_meeting_seg seg_0004 S02 音频固定用十六千赫兹单声道十六位小端PCM
+font_meeting_seg seg_0005 S03 本地只保留最近五场季奥MarkDown，通过热点网页扫码下载
+font_meeting_seg seg_0006 S01 那就正式定下来，按最近五场滚动保留。下周三前确认表情和全屏UI。
+wait 160
+shot 04_meeting_asr_probe_2.png
+
+# Inject real sample_meeting_summary.md (part 1: main points)
+font_meeting_sum Orb Badge 桌面小圆屏项目 · 第一阶段进展同步|ESP32-S3原品版周五到货，S02焊接调试麦克风和功放|音频统一16kHz单声道16位小端PCM，保留最近五场|S03核对TLS证书链与断线重连策略，热点网页扫码下载
+wait 160
+shot 05_meeting_summary_probe_1.png
+
+# Inject real sample_meeting_summary.md (part 2: decisions & action items)
+font_meeting_sum 关键决议与待办事项 · 2026-12-03|S01下周三前确认表情与圆屏全屏UI，双方联调对齐|S02下周一中午前提交接口实测文档至仓库（含TLS证书）|备注：“季奥MarkDown”“TOS跟证书”按上下文理解
+wait 160
+shot 06_meeting_summary_probe_2.png

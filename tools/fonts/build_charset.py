@@ -1,20 +1,38 @@
 #!/usr/bin/env python3
-"""Build reproducible Chinese + punctuation character sets for LVGL font generation.
+"""Build reproducible Chinese + punctuation character sets for LVGL binary fonts.
 
 Outputs:
-  - gb2312_l1.txt : All 3,755 GB2312 Level-1 common Simplified Chinese characters
-                    plus CJK punctuation and extra UI glyphs (e.g. 贪, 纪, 晕).
-  - title_subset.txt : Compact ~600-char subset for large 36px titles/headings
-                       (all app titles, common UI verbs/nouns, numbers, dates).
+  - charset_cjk_common.txt : All 6,763 GB2312 Simplified Chinese characters (L1 + L2)
+                             plus CJK punctuation, fullwidth/common symbols,
+                             colloquial/modern chat characters outside GB2312 (e.g. 啰),
+                             and every non-ASCII glyph used in ui/ string literals.
+  - charset_cjk_title.txt  : Compact UI/headline subset for 26px & 36px fonts covering
+                             all app titles, preset names, buttons, and ui/ fixed copy.
 """
 
 import os
+import re
 import sys
 
-CJK_PUNCT = "，。、；：？！“”‘’（）【】《》—…·～￥°×÷＋－＝"
+# Standard CJK punctuation, fullwidth symbols, and common technical/math symbols
+# (no emoji; pure typography + UI copy symbols)
+CJK_PUNCT = (
+    "，。、；：？！“”‘’（）【】《》〈〉「」『』〔〕—–…·•～"
+    "￥％＃＆＊＋－＝／＼｜＠°℃℉×÷±≤≥≠≈∞‰§※²³"
+    "→←↑↓★☆●○◆◇■□▲△✓✗"
+)
 
-# Guaranteed UI characters covering all 5 apps, system states, dates, settings,
-# and common Chinese UI copy (ensures nothing is ever missing even if outside L1).
+# Common spoken/chat/modern Chinese characters outside GB2312 (deduplicated against GB2312).
+# Note: 嗯/嘞/呗/鑫/喔 are already in GB2312 Level 2; 啰 (U+5570) and others below are outside GB2312.
+EXTRA_CHAT_CJK = (
+    "啰呃唔喵噜哒咔嚓咚砰嗖咻蹦蹭溜逛囧怼撩嗑撸尬飒萌炫飙"
+    "欸诶噢嗨哒哔嘀哒嗒嘟"
+    "犇淼焱垚喆堃镕玥宸梓涵睿曦晟煜炜焓潇澜瀚汐沐霖霏雯霆霁霓岚嵘巅"
+    "璀璨熠曜穹寰璃琉琅琥珀玳瑁"
+    "氪酋"
+)
+
+# Guaranteed UI characters covering all 5 apps, presets, system states, dates, settings.
 UI_ESSENTIALS = (
     "电子挂画沙漏贪吃蛇会议纪要主页返回设置亮度音量电量充电蓝牙无线网络"
     "轻点进入左右滑切换松手回弹摇晃翻转倾斜转向暂停继续开始停止重置计时"
@@ -27,13 +45,16 @@ UI_ESSENTIALS = (
     "高分记录新纪录游戏结束重新再来得分等级速度方向上下前后内外大小多少"
     "声音提示静音震动屏幕自动熄屏常亮夜间护眼关于版本固件设备编号存储空间"
     "情绪伴侣极简圆屏智能徽章交互体验"
+    "国风仙侠赛博霓虹梦幻童话星空宇宙暗黑史诗日系动漫"
+    "青金流光暖金光粒霓虹星尘浮雪熔岩炽焰花瓣微光描飘带动效开关撤销保留放弃"
+    "轻点生成识别语音中正在收音松手识别启动生图绘制画面扫码上传新挂画配网乐鑫"
 )
 
 
-def collect_gb2312_level1() -> list[str]:
-    """Return all 3,755 GB2312 Level-1 Simplified Chinese characters (rows 16-55)."""
-    chars = []
-    for row in range(16, 56):
+def collect_gb2312_hanzi() -> list[str]:
+    """Return all 6,763 GB2312 Simplified Chinese characters (L1 rows 16-55 + L2 rows 56-87)."""
+    chars: list[str] = []
+    for row in range(16, 88):
         b1 = 0xA0 + row
         for col in range(1, 95):
             if row == 55 and col >= 90:
@@ -47,17 +68,43 @@ def collect_gb2312_level1() -> list[str]:
     return chars
 
 
+def collect_ui_string_literals(repo_root: str) -> str:
+    """Collect all non-ASCII characters appearing in C string literals under ui/."""
+    ui_dir = os.path.join(repo_root, "ui")
+    if not os.path.isdir(ui_dir):
+        return ""
+    chars: set[str] = set()
+    for root, _, files in os.walk(ui_dir):
+        if "fonts" in root.split(os.sep):
+            continue
+        for fn in sorted(files):
+            if not fn.endswith((".c", ".h")):
+                continue
+            with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as f:
+                src = f.read()
+            for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', src):
+                for ch in m.group(1):
+                    if ord(ch) >= 0x80 and not ch.isspace():
+                        chars.add(ch)
+    return "".join(sorted(chars))
+
+
 def dedup_sorted(chars: str) -> str:
-    return "".join(sorted(set(ch for ch in chars if not ch.isspace())))
+    return "".join(sorted(set(ch for ch in chars if not ch.isspace() and ord(ch) >= 0x80)))
 
 
 def main() -> None:
-    out_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    repo_root = os.path.abspath(os.path.join(script_dir, "..", ".."))
+    out_dir = sys.argv[1] if len(sys.argv) > 1 else script_dir
     os.makedirs(out_dir, exist_ok=True)
 
-    l1 = collect_gb2312_level1()
-    full_cjk = dedup_sorted("".join(l1) + CJK_PUNCT + UI_ESSENTIALS)
-    title_cjk = dedup_sorted(CJK_PUNCT + UI_ESSENTIALS)
+    gb_hanzi = collect_gb2312_hanzi()
+    assert len(gb_hanzi) == 6763, f"Expected 6763 GB2312 hanzi, got {len(gb_hanzi)}"
+    ui_literals = collect_ui_string_literals(repo_root)
+
+    full_cjk = dedup_sorted("".join(gb_hanzi) + CJK_PUNCT + EXTRA_CHAT_CJK + UI_ESSENTIALS + ui_literals)
+    title_cjk = dedup_sorted(CJK_PUNCT + UI_ESSENTIALS + ui_literals)
 
     full_path = os.path.join(out_dir, "charset_cjk_common.txt")
     title_path = os.path.join(out_dir, "charset_cjk_title.txt")
@@ -67,8 +114,10 @@ def main() -> None:
     with open(title_path, "w", encoding="utf-8") as f:
         f.write(title_cjk)
 
-    print(f"Wrote {len(full_cjk)} chars to {full_path}")
-    print(f"Wrote {len(title_cjk)} chars to {title_path}")
+    extra_outside_gb = sorted(set(full_cjk) - set(gb_hanzi))
+    print(f"GB2312 hanzi: {len(gb_hanzi)}")
+    print(f"Wrote {len(full_cjk)} chars to {full_path} (+{len(extra_outside_gb)} non-GB2312 symbols/chat chars)")
+    print(f"Wrote {len(title_cjk)} chars to {title_path} (covers all {len(ui_literals)} ui/ literal chars)")
 
 
 if __name__ == "__main__":
