@@ -1,4 +1,4 @@
-# orb-badge
+# moss-orb-badge
 
 ![ESP-IDF v5.5.5](https://img.shields.io/badge/ESP--IDF-v5.5.5-blue)
 ![LVGL 9](https://img.shields.io/badge/LVGL-9-brightgreen)
@@ -6,7 +6,7 @@
 
 基于 Waveshare ESP32-S3-Touch-AMOLED-1.75C 的圆形吧唧造型交互终端固件，集全双工语音伙伴、电子吧唧、物理沙漏、体感小游戏与会议纪要于一体。
 
-> **orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription. The project is currently in Phase 1 (pre-hardware bring-up on simulator and cloud API verification).
+> **moss-orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription. The project is currently in Phase 1 (pre-hardware bring-up on simulator and cloud API verification).
 
 ---
 
@@ -95,8 +95,8 @@ flowchart LR
 1. **克隆仓库**
 
    ```sh
-   git clone https://github.com/SCIYYDy/orb-badge.git
-   cd orb-badge
+   git clone https://github.com/SCIYYDy/moss-orb-badge.git
+   cd moss-orb-badge
    ```
 
 2. **构建固件（ESP-IDF v5.5.5）**
