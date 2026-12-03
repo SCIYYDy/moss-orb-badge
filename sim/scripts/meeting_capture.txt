@@ -1,0 +1,69 @@
+# moss-orb-badge Task E (Meeting Notes) Automated Screenshot Script
+# Run with: ./sim/build/orb_sim --script sim/scripts/meeting_capture.txt --out docs/screenshots/p1/meeting
+
+# Wait for initial render settle
+wait 64
+
+# Navigate Home carousel from 0 (MOSS) to 4 (会议纪要)
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+
+# Enter 会议纪要 app
+tap 233 233 64
+wait 460
+
+# 1. Start recording by tapping the large circular record button
+tap 233 178 64
+
+# Advance ~21.05s through asr_probe.jsonl replay:
+# Shows S1, S2, and seg_0004 speaker correction S03 -> S01 in progress
+wait 21050
+shot 02_recording.png
+
+# 2. Press and hold stop button (~56% of 1s ring)
+down 233 402
+wait 560
+shot 03_hold_stop.png
+
+# Complete 1s hold -> stop() -> generating state
+wait 500
+up
+
+# 3. Generating summary screen
+wait 800
+shot 04_generating.png
+
+# 4. Wait for summary generation (~2.6s total) -> Summary page with 3 bullets & QR
+wait 2000
+shot 05_summary.png
+
+# 5. Tap QR code card to zoom in
+tap 233 347 64
+wait 120
+shot 06_qr_zoom.png
+
+# 6. Tap to dismiss QR zoom, then right-swipe to return to Idle (now showing last meeting!)
+tap 233 233 64
+wait 120
+down 140 233
+drag_to 184 233 80
+up
+wait 160
+shot 01_idle.png

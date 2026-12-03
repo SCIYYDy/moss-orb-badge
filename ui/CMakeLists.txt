@@ -12,6 +12,7 @@ set(ORB_UI_SRCS
     "apps/orb_app_snake.c"
     "apps/snake/snake_engine.c"
     "apps/orb_app_meeting.c"
+    "apps/meeting/orb_meeting_fake.c"
     "fonts/orb_font_ui_20.c"
     "fonts/orb_font_ui_26.c"
     "fonts/orb_font_ui_36.c"
