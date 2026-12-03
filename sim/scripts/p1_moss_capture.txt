@@ -1,0 +1,90 @@
+# moss-orb-badge Task A (MOSS Emotion Face) Automated Screenshot Script
+# Run with: ./sim/build/orb_sim --script sim/scripts/p1_moss_capture.txt --out docs/screenshots/p1/moss
+
+# Wait for initial launcher render settle, then tap to enter MOSS (index 0)
+wait 64
+tap 233 233 64
+wait 420
+
+# 1. Emotion 1: neutral (default idle state)
+shot 01_emo_neutral.png
+
+# 2. Cycle to happy (BOOT short click) & capture 3-frame emotion transition (320ms interpolation)
+key B
+wait 80
+shot 14_trans_1_start.png
+wait 96
+shot 15_trans_2_mid.png
+wait 208
+shot 16_trans_3_end.png
+shot 02_emo_happy.png
+
+# 3. Emotion 3: sad
+key B
+wait 420
+shot 03_emo_sad.png
+
+# 4. Emotion 4: angry
+key B
+wait 420
+shot 04_emo_angry.png
+
+# 5. Emotion 5: surprised
+key B
+wait 420
+shot 05_emo_surprised.png
+
+# 6. Emotion 6: thinking
+key B
+wait 420
+shot 06_emo_thinking.png
+
+# 7. Emotion 7: sleepy
+key B
+wait 420
+shot 07_emo_sleepy.png
+
+# 8. Emotion 8: love
+key B
+wait 420
+shot 08_emo_love.png
+
+# Cycle back to neutral before starting live scripted conversation
+key B
+wait 420
+
+# 9. Tap face to start fake backend conversation
+#    Step 0: connecting (0..600ms)
+#    Step 1: listening (600..2200ms), user final at +800ms, mic peak at +1156ms (t=1756ms)
+tap 233 210 64
+wait 1760
+shot 09_state_listening.png
+
+# 10. Step 2: thinking (2200..3600ms) -> t=2800ms
+wait 1040
+shot 10_state_thinking.png
+
+# 11. Step 3: speaking happy (3600..6000ms), bot final at +600ms, spk peak at +1036ms (t=4636ms)
+wait 1840
+shot 11_state_speaking.png
+
+# Test barge-in interruption tap during speaking -> transitions immediately to listening
+tap 233 210 64
+wait 480
+
+# 12. Shake -> 2-second dizzy face
+key SHAKE
+wait 360
+shot 12_imu_dizzy.png
+
+# Wait for 2-second dizzy recovery
+wait 2100
+
+# 13. Flip face-down -> sleep mode with floating Z's & mic muted
+key FLIP
+wait 640
+shot 13_imu_sleep.png
+
+# Flip back up to wake
+key FLIP
+wait 400

@@ -6,6 +6,8 @@ set(ORB_UI_SRCS
     "orb_app.c"
     "apps/orb_apps.c"
     "apps/orb_app_moss.c"
+    "apps/moss/orb_moss_face.c"
+    "apps/moss/orb_moss_fake.c"
     "apps/orb_app_frame.c"
     "apps/orb_app_hourglass.c"
     "apps/hourglass/hg_sand.c"

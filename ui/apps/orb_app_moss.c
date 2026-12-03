@@ -1,135 +1,534 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
 #include "orb_theme.h"
-#include "orb_orb_art.h"
+#include "moss/orb_moss.h"
+#include "moss/orb_moss_face.h"
+#include "moss/orb_moss_fake.h"
 #include <math.h>
+#include <string.h>
+
+/* Timing constants */
+#define MOSS_TRANSITION_MS       320
+#define MOSS_DIZZY_TRANS_MS      260
+#define MOSS_SLEEP_TRANS_MS      360
+#define MOSS_DIZZY_DURATION_MS   2000
+#define MOSS_IDLE_DISCONNECT_MS  60000
+
+/* Subtitle fade timings */
+#define SUB_FADE_IN_MS           180
+#define SUB_USER_HOLD_MS         4800
+#define SUB_BOT_HOLD_MS          5600
+#define SUB_FADE_OUT_MS          1100
+
+/* Circular-safe subtitle geometry (strictly inside R_safe = 215px) */
+#define SUB_USER_Y               326
+#define SUB_USER_W               316
+#define SUB_BOT_Y                360
+#define SUB_BOT_W                276
 
 typedef struct {
-    lv_obj_t *glow;
-    lv_obj_t *eye_l;
-    lv_obj_t *eye_r;
-    lv_obj_t *mouth;
-    lv_obj_t *bars[5];
-    lv_obj_t *status_lbl;
-    uint32_t  elapsed_ms;
-    uint32_t  dizzy_until_ms;
-} moss_ctx_t;
+    lv_obj_t *lbl;
+    char      text[192];
+    bool      has_text;
+    bool      is_final;
+    uint32_t  age_ms;
+    uint32_t  hold_ms;
+    uint8_t   max_opa;
+    uint8_t   cur_opa;
+} subtitle_slot_t;
 
-static moss_ctx_t s_m;
+typedef struct {
+    bool              active;
+    lv_obj_t         *parent;
+    moss_face_ctx_t  *face;
+    subtitle_slot_t   user_sub;
+    subtitle_slot_t   bot_sub;
+    lv_obj_t         *status_lbl;
+
+    /* State & emotion */
+    orb_moss_state_t   state;
+    orb_moss_emotion_t emotion;
+    float              intensity;
+    moss_expr_t        applied_expr;
+
+    /* Physical IMU interaction overrides */
+    bool     sleeping;
+    uint32_t dizzy_remain_ms;
+
+    /* Continuous inactivity timer for 60s auto-disconnect */
+    uint32_t inactivity_ms;
+} moss_app_ctx_t;
+
+static moss_app_ctx_t           s_m;
+static const orb_moss_backend_t *s_backend = NULL;
+
+/* ---- Backend Registry & Emotion String Helpers ---- */
+
+void orb_moss_set_backend(const orb_moss_backend_t *backend)
+{
+    s_backend = backend;
+}
+
+const orb_moss_backend_t *orb_moss_get_backend(void)
+{
+    return s_backend ? s_backend : orb_moss_fake_backend();
+}
+
+orb_moss_emotion_t orb_moss_emotion_from_str(const char *name)
+{
+    if (!name) return ORB_MOSS_EMO_NEUTRAL;
+    if (strcmp(name, "happy") == 0)     return ORB_MOSS_EMO_HAPPY;
+    if (strcmp(name, "sad") == 0)       return ORB_MOSS_EMO_SAD;
+    if (strcmp(name, "angry") == 0)     return ORB_MOSS_EMO_ANGRY;
+    if (strcmp(name, "surprised") == 0) return ORB_MOSS_EMO_SURPRISED;
+    if (strcmp(name, "thinking") == 0)  return ORB_MOSS_EMO_THINKING;
+    if (strcmp(name, "sleepy") == 0)    return ORB_MOSS_EMO_SLEEPY;
+    if (strcmp(name, "love") == 0)      return ORB_MOSS_EMO_LOVE;
+    return ORB_MOSS_EMO_NEUTRAL;
+}
+
+const char *orb_moss_emotion_to_str(orb_moss_emotion_t emotion)
+{
+    switch (emotion) {
+        case ORB_MOSS_EMO_HAPPY:     return "happy";
+        case ORB_MOSS_EMO_SAD:       return "sad";
+        case ORB_MOSS_EMO_ANGRY:     return "angry";
+        case ORB_MOSS_EMO_SURPRISED: return "surprised";
+        case ORB_MOSS_EMO_THINKING:  return "thinking";
+        case ORB_MOSS_EMO_SLEEPY:    return "sleepy";
+        case ORB_MOSS_EMO_LOVE:      return "love";
+        case ORB_MOSS_EMO_NEUTRAL:
+        default:                     return "neutral";
+    }
+}
+
+/* ---- Internal Expression & Subtitle Helpers ---- */
+
+static moss_expr_t resolve_expression(void)
+{
+    if (s_m.sleeping) {
+        return MOSS_EXPR_SLEEPING;
+    }
+    if (s_m.dizzy_remain_ms > 0) {
+        return MOSS_EXPR_DIZZY;
+    }
+    if ((int)s_m.emotion >= 0 && s_m.emotion < ORB_MOSS_EMO_COUNT) {
+        return (moss_expr_t)s_m.emotion;
+    }
+    return MOSS_EXPR_NEUTRAL;
+}
+
+static void apply_expression(uint32_t duration_ms)
+{
+    if (!s_m.active || !s_m.face) return;
+    moss_expr_t expr = resolve_expression();
+    s_m.applied_expr = expr;
+    orb_moss_face_set_expression(s_m.face, expr, s_m.intensity, duration_ms);
+}
+
+static void update_status_hint(void)
+{
+    if (!s_m.active || !s_m.status_lbl) return;
+
+    const char *msg = NULL;
+    uint8_t opa = 0x7A;
+    uint32_t hex = 0xB8B8C4;
+
+    if (s_m.sleeping) {
+        msg = "已静音 · 翻回唤醒";
+        hex = 0x8B95D6;
+        opa = 0xA8;
+    } else if (s_m.dizzy_remain_ms > 0) {
+        msg = "晃晕了…";
+        hex = 0xFDE047;
+        opa = 0xC0;
+    } else if (s_m.state == ORB_MOSS_STATE_ERROR) {
+        msg = "连接中断 · 轻点重试";
+        hex = 0xFF6B79;
+        opa = 0xD8;
+    } else if (s_m.state == ORB_MOSS_STATE_CONNECTING) {
+        msg = "连接中…";
+        hex = 0x7DD3FC;
+        opa = 0xB8;
+    } else if (s_m.state == ORB_MOSS_STATE_IDLE &&
+               s_m.user_sub.cur_opa < 16 && s_m.bot_sub.cur_opa < 16) {
+        msg = "轻点与 MOSS 对话";
+        hex = 0xFFFFFF;
+        opa = 0x6E;
+    }
+
+    if (msg) {
+        lv_label_set_text(s_m.status_lbl, msg);
+        lv_obj_set_style_text_color(s_m.status_lbl, orb_color_hex(hex), 0);
+        lv_obj_set_style_text_opa(s_m.status_lbl, opa, 0);
+        lv_obj_remove_flag(s_m.status_lbl, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_m.status_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
+                         uint32_t hold_ms, uint8_t max_opa)
+{
+    if (!slot || !slot->lbl) return;
+    if (!text || text[0] == '\0') {
+        slot->has_text = false;
+        slot->cur_opa = 0;
+        lv_obj_set_style_text_opa(slot->lbl, 0, 0);
+        lv_label_set_text(slot->lbl, "");
+        return;
+    }
+
+    bool changed = (strncmp(slot->text, text, sizeof(slot->text) - 1) != 0);
+    if (changed) {
+        strncpy(slot->text, text, sizeof(slot->text) - 1);
+        slot->text[sizeof(slot->text) - 1] = '\0';
+        lv_label_set_text(slot->lbl, slot->text);
+    }
+
+    slot->has_text = true;
+    slot->is_final = is_final;
+    slot->hold_ms = hold_ms;
+    slot->max_opa = max_opa;
+    /* Keep instant readability when updating in-flight partial -> final */
+    slot->age_ms = changed ? 0 : (slot->age_ms < SUB_FADE_IN_MS ? slot->age_ms : SUB_FADE_IN_MS);
+
+    /* Ensure immediate visible opacity on first push frame */
+    uint8_t init_opa = (uint8_t)((uint32_t)max_opa * 3 / 4);
+    if (slot->cur_opa < init_opa) {
+        slot->cur_opa = init_opa;
+        lv_obj_set_style_text_opa(slot->lbl, slot->cur_opa, 0);
+    }
+}
+
+static void tick_subtitle(subtitle_slot_t *slot, uint32_t dt_ms, bool dimmed_by_other)
+{
+    if (!slot || !slot->lbl || !slot->has_text) return;
+
+    slot->age_ms += dt_ms;
+    float target_max = (float)slot->max_opa * (dimmed_by_other ? 0.58f : 1.0f);
+    float opa_f_val = target_max;
+
+    if (slot->age_ms < SUB_FADE_IN_MS) {
+        float u = (float)slot->age_ms / (float)SUB_FADE_IN_MS;
+        opa_f_val = target_max * (0.45f + 0.55f * u);
+    } else if (slot->is_final && slot->age_ms > slot->hold_ms) {
+        uint32_t over = slot->age_ms - slot->hold_ms;
+        if (over >= SUB_FADE_OUT_MS) {
+            slot->has_text = false;
+            slot->cur_opa = 0;
+            lv_obj_set_style_text_opa(slot->lbl, 0, 0);
+            return;
+        }
+        float u = 1.0f - (float)over / (float)SUB_FADE_OUT_MS;
+        opa_f_val = target_max * u * u;
+    }
+
+    uint8_t next_opa = (uint8_t)lroundf(opa_f_val);
+    if (next_opa != slot->cur_opa) {
+        slot->cur_opa = next_opa;
+        lv_obj_set_style_text_opa(slot->lbl, next_opa, 0);
+    }
+}
+
+static void hide_subtitles_for_overlay(bool hide)
+{
+    if (!s_m.active) return;
+    if (hide) {
+        if (s_m.user_sub.lbl) lv_obj_add_flag(s_m.user_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.bot_sub.lbl)  lv_obj_add_flag(s_m.bot_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        if (s_m.user_sub.lbl) lv_obj_remove_flag(s_m.user_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.bot_sub.lbl)  lv_obj_remove_flag(s_m.bot_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
+/* ---- Backend -> UI Push API (LVGL Thread) ---- */
+
+void orb_moss_push_state(orb_moss_state_t state)
+{
+    orb_moss_state_t prev = s_m.state;
+    s_m.state = state;
+
+    if (!s_m.active || !s_m.face) {
+        return;
+    }
+
+    if (state == ORB_MOSS_STATE_THINKING || state == ORB_MOSS_STATE_SPEAKING) {
+        s_m.inactivity_ms = 0;
+    }
+
+    orb_moss_face_set_state(s_m.face, state);
+
+    /* Tactile-replacement feedback strictly on meaningful state transitions */
+    if (state == ORB_MOSS_STATE_LISTENING && prev != ORB_MOSS_STATE_LISTENING && !s_m.sleeping) {
+        orb_feedback(ORB_FB_TICK, orb_moss_face_get_obj(s_m.face));
+    } else if (state == ORB_MOSS_STATE_ERROR && prev != ORB_MOSS_STATE_ERROR) {
+        orb_feedback(ORB_FB_WARN, orb_moss_face_get_obj(s_m.face));
+    }
+
+    if (state == ORB_MOSS_STATE_IDLE) {
+        s_m.inactivity_ms = 0;
+        orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
+    }
+
+    update_status_hint();
+}
+
+void orb_moss_push_emotion(orb_moss_emotion_t emotion, float intensity)
+{
+    if ((int)emotion < 0 || emotion >= ORB_MOSS_EMO_COUNT) {
+        emotion = ORB_MOSS_EMO_NEUTRAL;
+    }
+    if (intensity < 0.0f) intensity = 0.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+
+    s_m.emotion = emotion;
+    s_m.intensity = intensity;
+
+    if (!s_m.active || !s_m.face) {
+        return;
+    }
+
+    /* Apply smooth 320 ms parametric transition unless overridden by sleep/dizzy */
+    if (!s_m.sleeping && s_m.dizzy_remain_ms == 0) {
+        apply_expression(MOSS_TRANSITION_MS);
+    }
+}
+
+void orb_moss_push_user_text(const char *text, bool is_final)
+{
+    if (!s_m.active) return;
+    s_m.inactivity_ms = 0;
+
+    set_subtitle(&s_m.user_sub, text, is_final, SUB_USER_HOLD_MS, 224);
+    /* Dim previous bot line when user starts a new utterance */
+    if (s_m.bot_sub.has_text && s_m.bot_sub.is_final) {
+        if (s_m.bot_sub.age_ms < SUB_BOT_HOLD_MS - 1200) {
+            s_m.bot_sub.age_ms = SUB_BOT_HOLD_MS - 1200;
+        }
+    }
+    update_status_hint();
+}
+
+void orb_moss_push_bot_text(const char *text, bool is_final)
+{
+    if (!s_m.active) return;
+    s_m.inactivity_ms = 0;
+
+    set_subtitle(&s_m.bot_sub, text, is_final, SUB_BOT_HOLD_MS, 255);
+    update_status_hint();
+}
+
+void orb_moss_push_level(float mic, float speaker)
+{
+    if (!s_m.active || !s_m.face) return;
+    if (mic < 0.0f) mic = 0.0f;
+    if (mic > 1.0f) mic = 1.0f;
+    if (speaker < 0.0f) speaker = 0.0f;
+    if (speaker > 1.0f) speaker = 1.0f;
+
+    if (mic > 0.08f || speaker > 0.08f) {
+        s_m.inactivity_ms = 0;
+    }
+
+    orb_moss_face_set_levels(s_m.face, s_m.sleeping ? 0.0f : mic, speaker);
+}
+
+/* ---- Tap Interaction ---- */
+
+static void on_face_tap(lv_event_t *e)
+{
+    (void)e;
+    if (!s_m.active || s_m.sleeping) {
+        return;
+    }
+
+    s_m.inactivity_ms = 0;
+    const orb_moss_backend_t *be = orb_moss_get_backend();
+    if (!be) return;
+
+    if (s_m.state == ORB_MOSS_STATE_IDLE || s_m.state == ORB_MOSS_STATE_ERROR) {
+        if (be->start) {
+            be->start(be->ctx);
+        }
+    } else if (s_m.state == ORB_MOSS_STATE_SPEAKING) {
+        if (be->interrupt) {
+            be->interrupt(be->ctx);
+        }
+    }
+}
+
+/* ---- App Lifecycle ---- */
+
+static void create_subtitle_label(subtitle_slot_t *slot, lv_obj_t *parent,
+                                  int32_t y, int32_t width, uint32_t color_hex)
+{
+    slot->lbl = lv_label_create(parent);
+    lv_obj_set_width(slot->lbl, width);
+    lv_obj_set_pos(slot->lbl, (ORB_SCREEN_W - width) / 2, y);
+    lv_label_set_long_mode(slot->lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_max_height(slot->lbl, 26, 0);
+    lv_obj_set_style_text_align(slot->lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(slot->lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(slot->lbl, orb_color_hex(color_hex), 0);
+    lv_obj_set_style_text_opa(slot->lbl, 0, 0);
+    lv_obj_remove_flag(slot->lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_label_set_text(slot->lbl, "");
+}
 
 static void moss_on_enter(lv_obj_t *parent)
 {
     lv_memzero(&s_m, sizeof(s_m));
+    s_m.active = true;
+    s_m.parent = parent;
+    s_m.state = ORB_MOSS_STATE_IDLE;
+    s_m.emotion = ORB_MOSS_EMO_NEUTRAL;
+    s_m.intensity = 0.75f;
+    s_m.applied_expr = MOSS_EXPR_NEUTRAL;
 
-    /* Pre-rendered pink ambient radial glow centered on pure black */
-    s_m.glow = lv_image_create(parent);
-    lv_image_set_src(s_m.glow, orb_art_get_moss_glow());
-    lv_obj_center(s_m.glow);
-    lv_obj_remove_flag(s_m.glow, LV_OBJ_FLAG_CLICKABLE);
-
-    /* Minimalist happy arched eyes (matching concept MOSS Live) */
-    s_m.eye_l = lv_arc_create(parent);
-    lv_obj_remove_style_all(s_m.eye_l);
-    lv_obj_set_size(s_m.eye_l, 70, 70);
-    lv_obj_set_pos(s_m.eye_l, ORB_SCREEN_CX - 102, 148);
-    lv_arc_set_bg_angles(s_m.eye_l, 200, 340);
-    lv_arc_set_angles(s_m.eye_l, 200, 340);
-    lv_obj_set_style_arc_opa(s_m.eye_l, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_m.eye_l, orb_color_hex(0xFFFFFF), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(s_m.eye_l, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_m.eye_l, 11, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(s_m.eye_l, true, LV_PART_INDICATOR);
-    lv_obj_remove_flag(s_m.eye_l, LV_OBJ_FLAG_CLICKABLE);
-
-    s_m.eye_r = lv_arc_create(parent);
-    lv_obj_remove_style_all(s_m.eye_r);
-    lv_obj_set_size(s_m.eye_r, 70, 70);
-    lv_obj_set_pos(s_m.eye_r, ORB_SCREEN_CX + 32, 148);
-    lv_arc_set_bg_angles(s_m.eye_r, 200, 340);
-    lv_arc_set_angles(s_m.eye_r, 200, 340);
-    lv_obj_set_style_arc_opa(s_m.eye_r, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_m.eye_r, orb_color_hex(0xFFFFFF), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(s_m.eye_r, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_m.eye_r, 11, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(s_m.eye_r, true, LV_PART_INDICATOR);
-    lv_obj_remove_flag(s_m.eye_r, LV_OBJ_FLAG_CLICKABLE);
-
-    /* Soft pink cheeks */
-    for (int i = 0; i < 2; i++) {
-        lv_obj_t *cheek = lv_obj_create(parent);
-        orb_theme_style_clean(cheek);
-        lv_obj_set_size(cheek, 38, 16);
-        lv_obj_set_style_radius(cheek, LV_RADIUS_CIRCLE, 0);
-        lv_obj_set_style_bg_color(cheek, orb_color_hex(0xFF7AA8), 0);
-        lv_obj_set_style_bg_opa(cheek, 0xA8, 0);
-        lv_obj_set_pos(cheek, i == 0 ? (ORB_SCREEN_CX - 134) : (ORB_SCREEN_CX + 96), 214);
-        lv_obj_remove_flag(cheek, LV_OBJ_FLAG_CLICKABLE);
+    /* Parametric face + pre-rendered glow + outer audio rim */
+    s_m.face = orb_moss_face_create(parent);
+    if (s_m.face) {
+        lv_obj_t *face_obj = orb_moss_face_get_obj(s_m.face);
+        lv_obj_add_event_cb(face_obj, on_face_tap, LV_EVENT_SHORT_CLICKED, NULL);
     }
 
-    /* Smiling mouth arc */
-    s_m.mouth = lv_arc_create(parent);
-    lv_obj_remove_style_all(s_m.mouth);
-    lv_obj_set_size(s_m.mouth, 84, 72);
-    lv_obj_set_pos(s_m.mouth, ORB_SCREEN_CX - 42, 198);
-    lv_arc_set_bg_angles(s_m.mouth, 20, 160);
-    lv_arc_set_angles(s_m.mouth, 20, 160);
-    lv_obj_set_style_arc_opa(s_m.mouth, LV_OPA_TRANSP, LV_PART_MAIN);
-    lv_obj_set_style_arc_color(s_m.mouth, orb_color_hex(0xFFFFFF), LV_PART_INDICATOR);
-    lv_obj_set_style_arc_opa(s_m.mouth, LV_OPA_COVER, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_width(s_m.mouth, 9, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_rounded(s_m.mouth, true, LV_PART_INDICATOR);
-    lv_obj_remove_flag(s_m.mouth, LV_OBJ_FLAG_CLICKABLE);
+    /* Two single-line circular-safe subtitles (User on top, Bot below) */
+    create_subtitle_label(&s_m.user_sub, parent, SUB_USER_Y, SUB_USER_W, 0x9EE7FF);
+    create_subtitle_label(&s_m.bot_sub,  parent, SUB_BOT_Y,  SUB_BOT_W,  0xFFFFFF);
 
-    /* 5 animated voice wave bars at bottom */
-    const int32_t bar_w = 6;
-    const int32_t gap = 8;
-    const int32_t start_x = ORB_SCREEN_CX - (5 * bar_w + 4 * gap) / 2;
-    for (int i = 0; i < 5; i++) {
-        s_m.bars[i] = lv_obj_create(parent);
-        orb_theme_style_clean(s_m.bars[i]);
-        lv_obj_set_size(s_m.bars[i], bar_w, 16);
-        lv_obj_set_pos(s_m.bars[i], start_x + i * (bar_w + gap), 336);
-        lv_obj_set_style_radius(s_m.bars[i], 3, 0);
-        lv_obj_set_style_bg_color(s_m.bars[i], orb_color_hex(0xFFFFFF), 0);
-        lv_obj_set_style_bg_opa(s_m.bars[i], 0xB8, 0);
-        lv_obj_remove_flag(s_m.bars[i], LV_OBJ_FLAG_CLICKABLE);
-    }
-
-    /* Subtle placeholder caption inside circular safe zone */
+    /* Subtle status / idle prompt inside safe zone (only shown when subtitles are absent) */
     s_m.status_lbl = lv_label_create(parent);
-    lv_obj_set_width(s_m.status_lbl, 280);
+    lv_obj_set_width(s_m.status_lbl, SUB_BOT_W);
+    lv_obj_set_pos(s_m.status_lbl, (ORB_SCREEN_W - SUB_BOT_W) / 2, SUB_BOT_Y);
+    lv_label_set_long_mode(s_m.status_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_m.status_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_m.status_lbl, ORB_FONT_BODY, 0);
-    lv_obj_set_style_text_color(s_m.status_lbl, orb_color_hex(0xFFFFFF), 0);
-    lv_obj_set_style_text_opa(s_m.status_lbl, 0x80, 0);
-    lv_obj_set_pos(s_m.status_lbl, (ORB_SCREEN_W - 280) / 2, 384);
-    lv_label_set_text(s_m.status_lbl, "MOSS · 情绪引擎占位");
+    lv_obj_remove_flag(s_m.status_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    update_status_hint();
 }
 
 static void moss_on_exit(void)
 {
+    /* Always disconnect active Live session on exit to prevent idle billing */
+    const orb_moss_backend_t *be = orb_moss_get_backend();
+    if (s_m.state != ORB_MOSS_STATE_IDLE && be && be->stop) {
+        be->stop(be->ctx);
+    }
+    if (be == orb_moss_fake_backend()) {
+        orb_moss_fake_reset();
+    }
+
+    if (s_m.face) {
+        orb_moss_face_destroy(s_m.face);
+        s_m.face = NULL;
+    }
     lv_memzero(&s_m, sizeof(s_m));
 }
 
 static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
 {
-    s_m.elapsed_ms += dt_ms;
+    if (!s_m.active || !s_m.face) return;
 
-    if (imu && imu->shaken) {
-        s_m.dizzy_until_ms = s_m.elapsed_ms + 2000;
-        orb_feedback(ORB_FB_WARN, s_m.mouth);
-        lv_label_set_text(s_m.status_lbl, "晃晕了 · 摇一摇互动");
-    } else if (s_m.dizzy_until_ms > 0 && s_m.elapsed_ms > s_m.dizzy_until_ms) {
-        s_m.dizzy_until_ms = 0;
-        lv_label_set_text(s_m.status_lbl, "MOSS · 情绪引擎占位");
+    const orb_moss_backend_t *be = orb_moss_get_backend();
+
+    /* 1. Face-down sleep / flip-up wake handling */
+    if (imu) {
+        if (imu->face_down && !s_m.sleeping) {
+            s_m.sleeping = true;
+            s_m.dizzy_remain_ms = 0;
+            if (be && be->set_mic_muted) {
+                be->set_mic_muted(be->ctx, true);
+            }
+            orb_moss_face_set_tilt(s_m.face, 0.0f, 0.0f);
+            apply_expression(MOSS_SLEEP_TRANS_MS);
+            hide_subtitles_for_overlay(true);
+            update_status_hint();
+        } else if (!imu->face_down && s_m.sleeping) {
+            s_m.sleeping = false;
+            s_m.inactivity_ms = 0;
+            if (be && be->set_mic_muted) {
+                be->set_mic_muted(be->ctx, false);
+            }
+            apply_expression(MOSS_TRANSITION_MS);
+            hide_subtitles_for_overlay(false);
+            if (s_m.state != ORB_MOSS_STATE_IDLE) {
+                orb_feedback(ORB_FB_TICK, orb_moss_face_get_obj(s_m.face));
+            }
+            update_status_hint();
+        }
+
+        /* 2. Shake -> 2-second dizzy face */
+        if (imu->shaken && !s_m.sleeping) {
+            s_m.dizzy_remain_ms = MOSS_DIZZY_DURATION_MS;
+            s_m.inactivity_ms = 0;
+            orb_feedback(ORB_FB_WARN, orb_moss_face_get_obj(s_m.face));
+            apply_expression(MOSS_DIZZY_TRANS_MS);
+            hide_subtitles_for_overlay(true);
+            update_status_hint();
+        }
+
+        /* 3. Tilt -> eye gaze tracks gravity direction */
+        if (!s_m.sleeping) {
+            orb_moss_face_set_tilt(s_m.face, imu->tilt_x, imu->tilt_y);
+        }
     }
 
-    /* Animate 5 sound-wave bars gently (localized small-rect redraws) */
-    for (int i = 0; i < 5; i++) {
-        float phase = (float)s_m.elapsed_ms * 0.006f + (float)i * 0.85f;
-        int32_t h = 8 + (int32_t)lroundf((0.5f + 0.5f * sinf(phase)) * 22.0f);
-        lv_obj_set_height(s_m.bars[i], h);
-        lv_obj_set_y(s_m.bars[i], 344 - h / 2);
+    /* 4. Dizzy countdown recovery (2 seconds) */
+    if (s_m.dizzy_remain_ms > 0) {
+        if (dt_ms >= s_m.dizzy_remain_ms) {
+            s_m.dizzy_remain_ms = 0;
+            apply_expression(MOSS_TRANSITION_MS);
+            hide_subtitles_for_overlay(s_m.sleeping);
+            update_status_hint();
+        } else {
+            s_m.dizzy_remain_ms -= dt_ms;
+        }
+    }
+
+    /* 5. Continuous 60-second inactivity watchdog -> auto-disconnect Live session */
+    if (s_m.state != ORB_MOSS_STATE_IDLE && s_m.state != ORB_MOSS_STATE_ERROR) {
+        s_m.inactivity_ms += dt_ms;
+        if (s_m.inactivity_ms >= MOSS_IDLE_DISCONNECT_MS) {
+            s_m.inactivity_ms = 0;
+            if (be && be->stop) {
+                be->stop(be->ctx);
+            }
+            s_m.state = ORB_MOSS_STATE_IDLE;
+            s_m.emotion = ORB_MOSS_EMO_NEUTRAL;
+            s_m.intensity = 0.65f;
+            orb_moss_face_set_state(s_m.face, ORB_MOSS_STATE_IDLE);
+            orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
+            if (!s_m.sleeping && s_m.dizzy_remain_ms == 0) {
+                apply_expression(MOSS_TRANSITION_MS);
+            }
+            update_status_hint();
+        }
+    }
+
+    /* 6. Tick subtitle fade-in / old-line fade-out */
+    bool bot_is_fresh = s_m.bot_sub.has_text && (s_m.bot_sub.age_ms < SUB_BOT_HOLD_MS);
+    tick_subtitle(&s_m.user_sub, dt_ms, bot_is_fresh && s_m.user_sub.is_final);
+    tick_subtitle(&s_m.bot_sub,  dt_ms, false);
+    if (s_m.state == ORB_MOSS_STATE_IDLE && !s_m.sleeping && s_m.dizzy_remain_ms == 0) {
+        update_status_hint();
+    }
+
+    /* 7. Advance face interpolation, idle motion, blink, and ~30fps partial redraws */
+    orb_moss_face_tick(s_m.face, dt_ms);
+}
+
+static void moss_on_button(const orb_btn_event_t *evt)
+{
+    if (!evt || !s_m.active || s_m.sleeping) return;
+    /* BOOT short click cycles emotions manually when idle (handy for interactive preview) */
+    if (evt->id == ORB_BTN_BOOT && evt->type == ORB_BTN_EVT_SHORT_CLICK &&
+        s_m.state == ORB_MOSS_STATE_IDLE) {
+        orb_moss_emotion_t next = (orb_moss_emotion_t)((s_m.emotion + 1) % ORB_MOSS_EMO_COUNT);
+        orb_moss_push_emotion(next, 0.92f);
+        orb_feedback(ORB_FB_TICK, orb_moss_face_get_obj(s_m.face));
     }
 }
 
@@ -144,5 +543,5 @@ const orb_app_desc_t g_orb_app_moss = {
     .on_enter         = moss_on_enter,
     .on_exit          = moss_on_exit,
     .on_tick          = moss_on_tick,
-    .on_button        = NULL,
+    .on_button        = moss_on_button,
 };
