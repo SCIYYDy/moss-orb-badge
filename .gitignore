@@ -10,6 +10,6 @@ __pycache__/
 tools/probe/.venv/
 tools/probe/audio/
 tools/probe/images/
-*.wav
-*.pcm
-*.mp3
+tools/probe/**/*.wav
+tools/probe/**/*.pcm
+tools/probe/**/*.mp3
