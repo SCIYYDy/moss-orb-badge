@@ -1,24 +1,37 @@
 # moss-orb-badge
 
+[![CI](https://github.com/SCIYYDy/moss-orb-badge/actions/workflows/ci.yml/badge.svg)](https://github.com/SCIYYDy/moss-orb-badge/actions/workflows/ci.yml)
 ![ESP-IDF v5.5.5](https://img.shields.io/badge/ESP--IDF-v5.5.5-blue)
 ![LVGL 9](https://img.shields.io/badge/LVGL-9-brightgreen)
 ![Status WIP](https://img.shields.io/badge/Status-WIP-orange)
 
 基于 Waveshare ESP32-S3-Touch-AMOLED-1.75C 的圆形吧唧造型交互终端固件，集全双工语音伙伴、电子吧唧、物理沙漏、体感小游戏与会议纪要于一体。
 
-> **moss-orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription. The project is currently in Phase 1 (pre-hardware bring-up on simulator and cloud API verification).
+> **moss-orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription.
+
+<p align="center">
+  <img src="docs/readme/hero_banner.png" alt="moss-orb-badge 主页与 5 个应用总览" width="100%" />
+</p>
+
+<table align="center">
+  <tr>
+    <td align="center"><img src="docs/readme/home_swipe.gif" width="210" alt="主页滑动切换" /><br /><sub>主页滑动切换</sub></td>
+    <td align="center"><img src="docs/readme/moss_emotions.gif" width="210" alt="MOSS 情绪切换" /><br /><sub>MOSS 情绪切换</sub></td>
+    <td align="center"><img src="docs/readme/frame_motion.gif" width="210" alt="电子挂画动效" /><br /><sub>电子挂画动效</sub></td>
+  </tr>
+</table>
 
 ---
 
 ## 功能与交互
 
-| 应用 | 核心功能 | 交互方式 |
-| :--- | :--- | :--- |
-| **MOSS Live 情绪伙伴** | 接入 MOSS Live 全双工语音模型，实时对话、问答与随时打断；屏幕显示简笔画脸，支持约 8 种由模型函数工具实时驱动的情绪（独立配色与动画） | 轻点脸部开始说话或打断；摇一摇会晕，倾斜时眼睛随动，扣过来静音睡觉 |
-| **电子挂画 / 电子吧唧** | 手机与板子同一 Wi-Fi（或连手机热点）下扫码打开网页，从相册选图片、GIF 或视频上传；手机浏览器负责裁剪与转码，支持「自适应 / 最高画质」两档及可选圆形取景框与花纹边框；板端仅保存 1 个文件，蓝牙仅用于配网 | 扫码上传替换展示内容 |
-| **电子沙漏** | 沙粒实时物理模拟，随机身倾斜按重力流动 | 翻转开始计时；手指沿屏幕边缘画圈设定时长（类表冠交互） |
-| **体感小游戏** | 首发体感贪吃蛇，在圆形场地中运行 | 倾斜机身控制转向 |
-| **会议纪要** | 基于 `moss-transcribe-diarize-flash` 实时转写并区分说话人，屏幕滚动显示字幕；结束后由 `Nex-N2.6` 生成纪要 | 同 Wi-Fi 下扫码在线查看或下载 Markdown |
+| 预览 | 应用 | 核心功能 | 交互方式 |
+| :---: | :--- | :--- | :--- |
+| <a href="docs/readme/app_moss.png"><img src="docs/readme/app_moss.png" width="88" alt="MOSS Live 情绪伙伴" /></a> | **MOSS Live 情绪伙伴** | 接入 MOSS Live 全双工语音模型，实时对话、问答与随时打断；屏幕显示简笔画脸，支持约 8 种由模型函数工具实时驱动的情绪（独立配色与动画） | 轻点脸部开始说话或打断；摇一摇会晕，倾斜时眼睛随动，扣过来静音睡觉 |
+| <a href="docs/readme/app_frame.png"><img src="docs/readme/app_frame.png" width="88" alt="电子挂画 / 电子吧唧" /></a> | **电子挂画 / 电子吧唧** | 手机与板子同一 Wi-Fi（或连手机热点）下扫码打开网页，从相册选图片、GIF 或视频上传；手机浏览器负责裁剪与转码，支持「自适应 / 最高画质」两档及可选圆形取景框与花纹边框；板端仅保存 1 个文件，蓝牙仅用于配网 | 扫码上传替换展示内容 |
+| <a href="docs/readme/app_hourglass.png"><img src="docs/readme/app_hourglass.png" width="88" alt="电子沙漏" /></a> | **电子沙漏** | 沙粒实时物理模拟，随机身倾斜按重力流动 | 翻转开始计时；手指沿屏幕边缘画圈设定时长（类表冠交互） |
+| <a href="docs/readme/app_snake.png"><img src="docs/readme/app_snake.png" width="88" alt="体感小游戏" /></a> | **体感小游戏** | 首发体感贪吃蛇，在圆形场地中运行 | 倾斜机身控制转向 |
+| <a href="docs/readme/app_meeting_recording.png"><img src="docs/readme/app_meeting_recording.png" width="88" alt="会议纪要" /></a> | **会议纪要** | 基于 `moss-transcribe-diarize-flash` 实时转写并区分说话人，屏幕滚动显示字幕；结束后由 `Nex-N2.6` 生成纪要（[纪要完成页预览](docs/readme/app_meeting_summary.png)） | 同 Wi-Fi 下扫码在线查看或下载 Markdown |
 
 ### 设计语言与全局规则
 
@@ -122,9 +135,9 @@ flowchart LR
 
 ## 路线图
 
-- **第一阶段（无实板，当前阶段）**：固件骨架搭建、Mac 模拟器、5 个应用 UI、云接口验证（硬件尚未到货）
-- **第二阶段（到货后）**：外设逐项验证、应用逐个上板
-- **第三阶段**：功耗优化、OTA 与整体打磨
+- **第一阶段（已完成）**：固件骨架搭建、Mac 模拟器、5 个应用 UI、云端直连 C 客户端与联调验证
+- **当前阶段（到货前改进）**：CI 自动构建与测试、熄屏防烧屏策略、OTA 升级、网页端配置 API Key、情绪表达兜底优化
+- **第二阶段（等实板到货后）**：外设逐项驱动验证（屏幕、触控、双麦回采、功放、IMU、PMIC）、应用逐个上板与整机功耗打磨
 
 ---
 
