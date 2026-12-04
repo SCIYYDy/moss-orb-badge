@@ -27,7 +27,7 @@
 
 | 预览 | 应用 | 核心功能 | 交互方式 |
 | :---: | :--- | :--- | :--- |
-| <a href="docs/readme/app_moss.png"><img src="docs/readme/app_moss.png" width="88" alt="MOSS Live 情绪伙伴" /></a> | **MOSS Live 情绪伙伴** | 接入 MOSS Live 全双工语音模型，实时对话、问答与随时打断；屏幕显示简笔画脸，支持约 8 种由模型函数工具实时驱动的情绪（独立配色与动画） | 轻点脸部开始说话或打断；摇一摇会晕，倾斜时眼睛随动，扣过来静音睡觉 |
+| <a href="docs/readme/app_moss.png"><img src="docs/readme/app_moss.png" width="88" alt="MOSS Live 情绪伙伴" /></a> | **MOSS Live 情绪伙伴** | 接入 MOSS Live 全双工语音模型，实时对话、问答与随时打断；屏幕显示简笔画脸，支持 8 种由模型函数工具实时驱动的情绪（独立配色与动画） | 轻点脸部开始说话或打断；摇一摇会晕，倾斜时眼睛随动，扣过来静音睡觉 |
 | <a href="docs/readme/app_frame.png"><img src="docs/readme/app_frame.png" width="88" alt="电子挂画 / 电子吧唧" /></a> | **电子挂画 / 电子吧唧** | 手机与板子同一 Wi-Fi（或连手机热点）下扫码打开网页，从相册选图片、GIF 或视频上传；手机浏览器负责裁剪与转码，支持「自适应 / 最高画质」两档及可选圆形取景框与花纹边框；板端仅保存 1 个文件，蓝牙仅用于配网 | 扫码上传替换展示内容 |
 | <a href="docs/readme/app_hourglass.png"><img src="docs/readme/app_hourglass.png" width="88" alt="电子沙漏" /></a> | **电子沙漏** | 沙粒实时物理模拟，随机身倾斜按重力流动 | 翻转开始计时；手指沿屏幕边缘画圈设定时长（类表冠交互） |
 | <a href="docs/readme/app_snake.png"><img src="docs/readme/app_snake.png" width="88" alt="体感小游戏" /></a> | **体感小游戏** | 首发体感贪吃蛇，在圆形场地中运行 | 倾斜机身控制转向 |
