@@ -1,13 +1,13 @@
-# moss-orb-badge Task B (Power, Sleep, Burn-in Protection & Battery UI) Verification Script
+# moss-orb-badge Task B (Power, Sleep, Burn-in Protection, Battery UI & Configurable Settings)
 # Run from repo root:
 #   ./sim/build/orb_sim --script sim/scripts/p2_power_capture.txt --out docs/screenshots/p2pre/power
 
-# 1. Boot on Home (100% brightness, 86% normal battery -> clean, no battery badge)
+# 1. Boot on Home (default 80% user brightness, 60s screen-off, 86% normal battery -> clean)
 wait 64
 power_status
 shot 01_home_normal.png
 
-# 2. 30s idle -> dimmed to 30% brightness
+# 2. 30s idle (60 - 30) -> dimmed proportionally to 30% of 80% = 24%
 fast_forward 31000
 power_status
 shot 02_home_dimmed_30.png
@@ -66,7 +66,7 @@ fast_forward 310000
 power_status
 shot 10_frame_shift_after.png
 
-# 11. SNTP nighttime (23:30) -> Frame brightness drops to 35%
+# 11. SNTP nighttime (23:30) -> Frame brightness drops proportionally (35% of 80% = 28%)
 power_time 23 30 1
 power_status
 shot 11_frame_night_35.png
@@ -93,6 +93,48 @@ tap 233 233 64
 wait 420
 tap 233 210 64
 wait 900
+power_status
+key F
+wait 650
+power_status
+key F
+wait 650
+power_status
+
+# 15. Verify user-configurable screen_off_s (30 / 300 / 0) and brightness (20..100) + KV persistence
+key H
+wait 420
+# 15a. Brightness clamping & immediate effect (10 -> 20, 120 -> 100, then 60)
+power_set_bright 10
+power_status
+power_set_bright 120
+power_status
+power_set_bright 60
+power_status
+
+# 15b. screen_off_s = 30 -> stays bright at 20s (no premature dim), sleeps at 31s
+power_set_off_s 30
+fast_forward 20000
+power_status
+fast_forward 11000
+power_status
+tap 233 204 64
+wait 120
+
+# 15c. screen_off_s = 300 -> active at 200s, dims at 275s (60*30%=18%), sleeps at 305s
+power_set_off_s 300
+fast_forward 200000
+power_status
+fast_forward 75000
+power_status
+fast_forward 30000
+power_status
+tap 233 204 64
+wait 120
+
+# 15d. screen_off_s = 0 (never) -> stays active even after 600s, yet face-down STILL sleeps
+power_set_off_s 0
+fast_forward 600000
 power_status
 key F
 wait 650

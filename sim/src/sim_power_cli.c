@@ -121,17 +121,50 @@ bool sim_power_cli_handle_script(const char *cmd, const char *line, sim_power_st
         return true;
     }
 
+    if (strcmp(cmd, "power_set_bright") == 0) {
+        int pct = 80;
+        if (sscanf(line, "%*s %d", &pct) == 1) {
+            if (pct < 0) pct = 0;
+            if (pct > 255) pct = 255;
+            sim_live_lvgl_lock(UINT32_MAX);
+            orb_power_set_brightness((uint8_t)pct);
+            lv_timer_handler();
+            sim_live_lvgl_unlock();
+            if (step_fn) step_fn(32u);
+        }
+        return true;
+    }
+
+    if (strcmp(cmd, "power_set_off_s") == 0) {
+        unsigned long s = 60;
+        if (sscanf(line, "%*s %lu", &s) == 1) {
+            sim_live_lvgl_lock(UINT32_MAX);
+            orb_power_set_screen_off_s((uint32_t)s);
+            lv_timer_handler();
+            sim_live_lvgl_unlock();
+            if (step_fn) step_fn(32u);
+        }
+        return true;
+    }
+
     if (strcmp(cmd, "power_status") == 0) {
         float fx = 0.0f, fy = 0.0f;
         int32_t ux = 0, uy = 0;
         orb_power_status_t st = { -1, false, false };
+        int32_t kv_off = -1, kv_br = -1;
         orb_power_get_frame_shift(&fx, &fy);
         orb_power_get_ui_shift(&ux, &uy);
         orb_power_get_battery(&st);
-        printf("[sim_power] state=%d bright=%u%% screen_off=%d idle=%ums holds=0x%x "
+        (void)orb_platform_kv_get_i32(ORB_POWER_KV_SCREEN_OFF_S, &kv_off);
+        (void)orb_platform_kv_get_i32(ORB_POWER_KV_BRIGHTNESS, &kv_br);
+        printf("[sim_power] state=%d user_bright=%u%% applied_bright=%u%% off_s=%u "
+               "kv=(%d,%d) screen_off=%d idle=%ums holds=0x%x "
                "frame_shift=(%.2f,%.2f) ui_shift=(%d,%d) batt=%d%% chg=%d\n",
                (int)orb_power_get_state(),
                (unsigned)orb_power_get_brightness(),
+               (unsigned)orb_power_get_applied_brightness(),
+               (unsigned)orb_power_get_screen_off_s(),
+               (int)kv_off, (int)kv_br,
                (int)sim_platform_is_screen_off(),
                (unsigned)orb_power_get_idle_ms(),
                (unsigned)orb_power_get_holds(),

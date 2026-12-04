@@ -39,6 +39,8 @@ typedef struct {
 
     orb_power_state_t        state;
     uint32_t                 holds;
+    uint32_t                 screen_off_s;     /* User setting: 30, 60, 300, or 0 (never) */
+    uint8_t                  user_brightness;  /* User setting: 20..100 (default 80) */
     uint8_t                  applied_brightness;
     bool                     slept_by_facedown;
 
@@ -82,6 +84,34 @@ static power_ctx_t s_p;
 
 /* ---- Helpers ---- */
 
+static uint32_t normalize_screen_off_s(uint32_t s)
+{
+    if (s == 0u) return 0u;
+    if (s <= 45u) return 30u;
+    if (s <= 180u) return 60u;
+    return 300u;
+}
+
+static bool is_valid_screen_off_s(int32_t s)
+{
+    return (s == 0 || s == 30 || s == 60 || s == 300);
+}
+
+static uint8_t clamp_user_brightness(uint8_t pct)
+{
+    if (pct < ORB_POWER_BRIGHT_MIN) return ORB_POWER_BRIGHT_MIN;
+    if (pct > ORB_POWER_BRIGHT_MAX) return ORB_POWER_BRIGHT_MAX;
+    return pct;
+}
+
+static uint8_t scale_brightness(uint8_t base_pct, uint8_t scale_pct)
+{
+    uint32_t v = ((uint32_t)base_pct * (uint32_t)scale_pct + 50u) / 100u;
+    if (v < ORB_POWER_BRIGHT_FLOOR) v = ORB_POWER_BRIGHT_FLOOR;
+    if (v > base_pct) v = base_pct;
+    return (uint8_t)v;
+}
+
 static void apply_brightness(uint8_t pct)
 {
     if (pct > 100u) pct = 100u;
@@ -107,11 +137,16 @@ static void refresh_wall_night_mode(uint32_t now_ms, bool force)
 
 static uint8_t desired_active_brightness(void)
 {
-    /* Frame nighttime dimming: 22:00-07:00 after SNTP sync -> 35% */
+    /* Frame nighttime dimming: 22:00-07:00 after SNTP sync -> 35% of user brightness */
     if ((s_p.holds & ORB_POWER_HOLD_FRAME) && s_p.night_mode_active) {
-        return ORB_POWER_BRIGHT_NIGHT;
+        return scale_brightness(s_p.user_brightness, ORB_POWER_NIGHT_SCALE_PCT);
     }
-    return ORB_POWER_BRIGHT_NORMAL;
+    return s_p.user_brightness;
+}
+
+static uint8_t desired_dim_brightness(void)
+{
+    return scale_brightness(s_p.user_brightness, ORB_POWER_DIM_SCALE_PCT);
 }
 
 static void update_wake_shield(void)
@@ -212,11 +247,25 @@ void orb_power_init(lv_obj_t *root_scr)
     uint32_t now_ms = orb_platform_uptime_ms();
     s_p.inited = true;
     s_p.state = ORB_POWER_STATE_ACTIVE;
+    s_p.screen_off_s = ORB_POWER_DEFAULT_SCREEN_OFF_S;
+    s_p.user_brightness = ORB_POWER_DEFAULT_BRIGHTNESS;
     s_p.applied_brightness = 255u; /* force initial write */
     s_p.last_activity_ms = now_ms;
     s_p.screen_on_since_ms = now_ms;
     s_p.last_tick_ms = now_ms;
     s_p.batt.percent = -1;
+
+    /* Load persisted user settings (fall back to defaults when missing/invalid) */
+    int32_t kv_val = 0;
+    if (orb_platform_kv_get_i32(ORB_POWER_KV_SCREEN_OFF_S, &kv_val) &&
+        is_valid_screen_off_s(kv_val)) {
+        s_p.screen_off_s = (uint32_t)kv_val;
+    }
+    if (orb_platform_kv_get_i32(ORB_POWER_KV_BRIGHTNESS, &kv_val) &&
+        kv_val >= (int32_t)ORB_POWER_BRIGHT_MIN &&
+        kv_val <= (int32_t)ORB_POWER_BRIGHT_MAX) {
+        s_p.user_brightness = (uint8_t)kv_val;
+    }
 
     reset_burnin_shift(now_ms);
     refresh_wall_night_mode(now_ms, true);
@@ -555,7 +604,7 @@ void orb_power_tick(uint32_t now_ms)
         if (s_p.state != ORB_POWER_STATE_ACTIVE) {
             s_p.state = ORB_POWER_STATE_ACTIVE;
         }
-        apply_brightness(ORB_POWER_BRIGHT_NORMAL);
+        apply_brightness(s_p.user_brightness);
         return;
     }
 
@@ -572,19 +621,95 @@ void orb_power_tick(uint32_t now_ms)
         return;
     }
 
-    /* Default policy: 30s -> 30% dim, 60s -> screen off */
-    if (idle_ms >= ORB_POWER_SLEEP_TIMEOUT_MS) {
+    /* User-configurable auto screen-off: 0 = never auto-dim / never auto-sleep */
+    if (s_p.screen_off_s == 0u) {
+        if (s_p.state != ORB_POWER_STATE_ACTIVE) {
+            s_p.state = ORB_POWER_STATE_ACTIVE;
+        }
+        apply_brightness(desired_active_brightness());
+        return;
+    }
+
+    uint32_t sleep_ms = s_p.screen_off_s * 1000u;
+    /* Dim time is fixed at 30 s before screen-off (skipped when screen_off_s <= 30) */
+    uint32_t dim_ms = (s_p.screen_off_s > ORB_POWER_DIM_LEAD_S)
+                          ? ((s_p.screen_off_s - ORB_POWER_DIM_LEAD_S) * 1000u)
+                          : 0u;
+
+    if (idle_ms >= sleep_ms) {
         orb_power_sleep_now(false);
-    } else if (idle_ms >= ORB_POWER_DIM_TIMEOUT_MS) {
+    } else if (dim_ms > 0u && idle_ms >= dim_ms) {
         if (s_p.state != ORB_POWER_STATE_DIM) {
             s_p.state = ORB_POWER_STATE_DIM;
-            apply_brightness(ORB_POWER_BRIGHT_DIM);
+            apply_brightness(desired_dim_brightness());
         }
     } else {
         if (s_p.state != ORB_POWER_STATE_ACTIVE) {
             s_p.state = ORB_POWER_STATE_ACTIVE;
         }
         apply_brightness(desired_active_brightness());
+    }
+}
+
+uint32_t orb_power_get_screen_off_s(void)
+{
+    if (!s_p.inited) {
+        int32_t kv_val = 0;
+        if (orb_platform_kv_get_i32(ORB_POWER_KV_SCREEN_OFF_S, &kv_val) &&
+            is_valid_screen_off_s(kv_val)) {
+            return (uint32_t)kv_val;
+        }
+        return ORB_POWER_DEFAULT_SCREEN_OFF_S;
+    }
+    return s_p.screen_off_s;
+}
+
+void orb_power_set_screen_off_s(uint32_t s)
+{
+    uint32_t norm = normalize_screen_off_s(s);
+    s_p.screen_off_s = norm;
+    (void)orb_platform_kv_set_i32(ORB_POWER_KV_SCREEN_OFF_S, (int32_t)norm);
+
+    if (!s_p.inited || s_p.state == ORB_POWER_STATE_SLEEP || s_p.state == ORB_POWER_STATE_OFF) {
+        return;
+    }
+
+    uint32_t now_ms = orb_platform_uptime_ms();
+    s_p.last_activity_ms = now_ms;
+    if (s_p.state == ORB_POWER_STATE_DIM) {
+        s_p.state = ORB_POWER_STATE_ACTIVE;
+        refresh_wall_night_mode(now_ms, true);
+        apply_brightness(desired_active_brightness());
+    }
+}
+
+uint8_t orb_power_get_brightness(void)
+{
+    if (!s_p.inited) {
+        int32_t kv_val = 0;
+        if (orb_platform_kv_get_i32(ORB_POWER_KV_BRIGHTNESS, &kv_val) &&
+            kv_val >= (int32_t)ORB_POWER_BRIGHT_MIN &&
+            kv_val <= (int32_t)ORB_POWER_BRIGHT_MAX) {
+            return (uint8_t)kv_val;
+        }
+        return ORB_POWER_DEFAULT_BRIGHTNESS;
+    }
+    return s_p.user_brightness;
+}
+
+void orb_power_set_brightness(uint8_t pct)
+{
+    uint8_t clamped = clamp_user_brightness(pct);
+    s_p.user_brightness = clamped;
+    (void)orb_platform_kv_set_i32(ORB_POWER_KV_BRIGHTNESS, (int32_t)clamped);
+
+    if (!s_p.inited) return;
+
+    if (s_p.state == ORB_POWER_STATE_ACTIVE) {
+        refresh_wall_night_mode(orb_platform_uptime_ms(), true);
+        apply_brightness(desired_active_brightness());
+    } else if (s_p.state == ORB_POWER_STATE_DIM) {
+        apply_brightness(desired_dim_brightness());
     }
 }
 
@@ -598,7 +723,7 @@ bool orb_power_is_sleeping(void)
     return s_p.state == ORB_POWER_STATE_SLEEP || s_p.state == ORB_POWER_STATE_OFF;
 }
 
-uint8_t orb_power_get_brightness(void)
+uint8_t orb_power_get_applied_brightness(void)
 {
     return (s_p.applied_brightness <= 100u) ? s_p.applied_brightness : 0u;
 }

@@ -15,15 +15,16 @@ extern "C" {
  * @brief Global idle power management, AMOLED burn-in protection, wake-locks,
  *        and cached battery status for moss-orb-badge.
  *
- * Default policy (fixed, no settings UI):
- *   - 30 s idle  -> dim brightness to 30%
- *   - 60 s idle  -> screen off (AMOLED off + LVGL paused + low power)
- *   - Face-down  -> immediate screen off (also disconnects active MOSS session)
- *   - Flip-up / tap / pickup IMU -> wake; first touch only wakes (never clicks app)
- *   - Frame hold -> stays awake with 2.5 min smooth 1-4 px shift, 22:00-07:00
- *                   35% night cap (only when SNTP wall clock is valid), and
- *                   4 h continuous-on without interaction auto screen-off
- *   - PWR 3 s    -> shutdown / deep sleep via platform hook
+ * Default policy (screen-off timeout and user brightness configurable via Settings):
+ *   - Screen-off : 30 / 60 / 300 s, or 0 = never (default 60 s, KV "pwr_off_s")
+ *   - Dimming    : fixed 30 s before screen-off (skipped when 0 or <= 30 s), 30% of user brightness
+ *   - Brightness : 20..100% (default 80%, KV "pwr_bright"); dim & night scale proportionally
+ *   - Face-down  : immediate screen off (also disconnects active MOSS session)
+ *   - Flip-up / tap / pickup IMU : wake; first touch only wakes (never clicks app)
+ *   - Frame hold : stays awake w/ 2.5 min smooth 1-4 px shift, 22:00-07:00 35% proportional
+ *                  night cap (only when SNTP wall clock is valid), and 4 h continuous-on
+ *                  without interaction auto screen-off (unaffected by user screen-off setting)
+ *   - PWR 3 s    : shutdown / deep sleep via platform hook
  */
 
 typedef enum {
@@ -58,14 +59,20 @@ typedef struct {
 
 typedef void (*orb_power_sleep_cb_t)(void *user_ctx);
 
-#define ORB_POWER_DIM_TIMEOUT_MS         30000u    /* 30 s -> 30% brightness */
-#define ORB_POWER_SLEEP_TIMEOUT_MS       60000u    /* 60 s -> screen off */
+#define ORB_POWER_KV_SCREEN_OFF_S        "pwr_off_s"
+#define ORB_POWER_KV_BRIGHTNESS          "pwr_bright"
+
+#define ORB_POWER_DEFAULT_SCREEN_OFF_S   60u       /* Valid: 30, 60, 300, 0 (never) */
+#define ORB_POWER_DIM_LEAD_S             30u       /* Dim fixed at 30 s before screen-off */
+#define ORB_POWER_DEFAULT_BRIGHTNESS     80u       /* Default user brightness (20..100%) */
+#define ORB_POWER_BRIGHT_MIN             20u
+#define ORB_POWER_BRIGHT_MAX             100u
+#define ORB_POWER_BRIGHT_FLOOR           5u        /* Minimum scaled dim/night brightness */
 #define ORB_POWER_FRAME_MAX_ON_MS        14400000u /* 4 h continuous on -> screen off */
 #define ORB_POWER_BURNIN_STEP_MS         150000u   /* 2.5 min pixel-shift cadence */
 #define ORB_POWER_BURNIN_TRANS_MS        4000u     /* 4 s smooth glide */
-#define ORB_POWER_BRIGHT_NORMAL          100u
-#define ORB_POWER_BRIGHT_NIGHT           35u       /* 22:00-07:00 after SNTP sync */
-#define ORB_POWER_BRIGHT_DIM             30u
+#define ORB_POWER_NIGHT_SCALE_PCT        35u       /* 22:00-07:00 proportional scale (SNTP valid) */
+#define ORB_POWER_DIM_SCALE_PCT          30u       /* Pre-sleep dim proportional scale */
 #define ORB_POWER_LOW_BATT_PERCENT       15
 
 /** Register platform hardware/simulator sleep & power-off hooks. */
@@ -109,10 +116,32 @@ bool orb_power_on_button(const orb_btn_event_t *evt, uint32_t now_ms);
 void orb_power_on_imu(const orb_imu_state_t *imu, uint32_t now_ms);
 void orb_power_tick(uint32_t now_ms);
 
+/** User-configurable settings (persisted in KV "pwr_off_s" and "pwr_bright"). */
+
+/** Get auto screen-off timeout in seconds (30, 60, 300, or 0 = never; default 60). */
+uint32_t orb_power_get_screen_off_s(void);
+
+/**
+ * Set auto screen-off timeout in seconds (30, 60, 300, or 0 = never).
+ * Takes effect immediately and persists to KV key "pwr_off_s".
+ * Dimming occurs 30 s before screen-off (skipped when s == 0 or s <= 30).
+ */
+void orb_power_set_screen_off_s(uint32_t s);
+
+/** Get user brightness setting in [20..100] (default 80). */
+uint8_t orb_power_get_brightness(void);
+
+/**
+ * Set user brightness in [20..100].
+ * Takes effect immediately, persists to KV key "pwr_bright", and scales
+ * dim (30%) and nighttime Frame (35%) brightness proportionally.
+ */
+void orb_power_set_brightness(uint8_t pct);
+
 /** State & telemetry queries. */
 orb_power_state_t orb_power_get_state(void);
 bool              orb_power_is_sleeping(void);
-uint8_t           orb_power_get_brightness(void);
+uint8_t           orb_power_get_applied_brightness(void);
 uint32_t          orb_power_get_idle_ms(void);
 
 /** Burn-in protection offsets: smooth float [-4, +4] for Frame, integer [-2, +2] for static UI. */
