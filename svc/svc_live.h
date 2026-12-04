@@ -98,6 +98,22 @@ typedef struct {
     void (*on_watchdog_timeout)(void *user_data);
 
     void (*on_error)(const char *code, const char *message, void *user_data);
+
+    /**
+     * Full-duplex server VAD notification (`input.speech.started` / `input.speech.stopped`).
+     * Informational only — client must NOT stop local playback until `on_audio_stop`.
+     */
+    void (*on_input_speech)(bool started, void *user_data);
+
+    /**
+     * Optional callback for `input.transcript.revised` (retroactive ASR revision).
+     * If NULL, `svc_live` falls back to `on_transcript(SVC_LIVE_ROLE_USER, text, stable_text, false)`.
+     */
+    void (*on_transcript_revised)(const char *text, const char *stable_text,
+                                  const char *turn_id, void *user_data);
+
+    /** Optional raw server JSON event hook for diagnostics/redacted logging. */
+    void (*on_raw_event)(const char *action, const char *json, size_t len, void *user_data);
 } svc_live_callbacks_t;
 
 typedef struct {

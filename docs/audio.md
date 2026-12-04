@@ -209,3 +209,31 @@ flowchart LR
 - [ ] **6. 双麦 `"MMR"` 实时 CPU 与内部 RAM 压测**：
   - 同时开启 Wi-Fi + WSS TLS + LVGL 20–30 fps 动画 + AFE `"MMR"` 采集 + 播放，检查 `orb_audio_mic_start()` 打印的 `int_ram` 剩余堆与 FreeRTOS 任务水位、`lv_timer` 帧率。
   - 若内部 RAM 低于 40 KB 或出现 I2S 丢帧，将 `ORB_AUDIO_AFE_DUAL_MIC` 切至 `0`（退到单麦 `"MR"`）并记录原因。
+
+---
+
+## 7. 全双工与拒识（任务 F）
+
+### 7.1 端到端全双工链路与硬件/系统 AEC 分工
+
+MOSS Live 采用**持续上行、服务端判停与打断**的全双工架构：客户端在非断线且未静音状态下（包括 MOSS 正在播放、工具调用往返、打断之后、10 秒回复看门狗期间）始终上传 16 kHz 单声道 s16le 音频，由云端统一决定语义判停、拒识（无关自言自语、远处电视声、短附和「嗯」）与真实打断（`response.audio.stop`）。
+
+| 平台 | 采集 / 播放后端 | 回声消除（AEC）来源 | `frame->aec_active` | 上行持续性确认 |
+|---|---|---|---|---|
+| **ESP32-S3 固件** | I2S1 全双工（TX STD ES8311 + RX 4-slot TDM ES7210） | ESP-SR AFE v2.6.2 `"MMR"`（`MIC3` 硬件喇叭回采参考，NLP + 2-Mic SE + WebRTC NS/VAD） | `true` | `orb_moss_live.c` 以 `enable_aec=true` 启动 `afe_feed_task` / `afe_fetch_task`；播放启停与 `orb_audio_play_flush()` 不碰 RX/AFE 任务，上行经 32 KB PSRAM 环持续喂给 MOSS。 |
+| **macOS 模拟器（默认）** | CoreAudio AudioUnit `kAudioUnitSubType_VoiceProcessingIO` (`sim/src/sim_audio_vpio.c`) | macOS 系统级语音处理 I/O（Bus 0 播放自动作为 Bus 1 采集 AEC 参考） | `enable_aec=true` 时为 `true`（MOSS）；`false` 时动态设 `BypassVoiceProcessing=1` | 外放实测 8.2 s 播放期间播放均值 RMS `0.0397`（峰值 `0.1185`），VPIO 采集均值压低至 `0.0037`（`-48.6 dBFS`，>20 dB 回声抑制），无自身回声误打断（`false_echo_stops=0`）。 |
+| **macOS 模拟器（`--no-aec` / `--mic-file` / 非 Apple）** | SDL2 `SDL_OpenAudioDevice` + `SDL_AudioStream` (`sim/src/sim_audio.c`) | 无（需佩戴耳机） | `false` | `--no-aec` 或环境变量 `ORB_SIM_NO_AEC=1` 或 VPIO 初始化失败时透明回退 SDL2 路径；`--script` 无头模式不打开硬件音频设备。 |
+
+### 7.2 macOS `VoiceProcessingIO` 对其他模拟器应用的影响
+
+- **MOSS Live（`enable_aec = true`）**：`BypassVoiceProcessing = 0`，开启系统 AEC + NS + AGC；UI 提示音（`orb_platform_play_sound`）同样经 `render_mixed_16k_locked()` 送入 VPIO Bus 0，自动纳入 AEC 参考，不会触发回声。
+- **会议纪要（`orb_meeting_live.c`）与挂画录音（`orb_frame_live.c`）**：
+  - 两者均以 `enable_aec = false, enable_ns = true, enable_vad = true` 调用 `orb_audio_mic_start()`。
+  - 在 VPIO 模式下，`sim_audio.c` 根据 `cfg->enable_aec` 动态设置 `kAUVoiceIOProperty_BypassVoiceProcessing = 1`，避免激进 AEC/AGC 压低会议多说话人或远场人声，同时保留 16 kHz 单声道实时回调（严格 320 样本 / 20 ms 重分帧 FIFO）。
+  - **系统级副作用说明**：只要 `VoiceProcessingIO` AudioUnit 处于运行状态，macOS 会将蓝牙耳机（如 AirPods）切换至 16 kHz HFP/SCO 通话模式，并可能轻度闪避其他 macOS 应用的外放音量；若仅录制多说话人会议且不希望切换蓝牙通话模式或闪避系统音频，可加 `--no-aec` 启动模拟器以回退 SDL2 采集。
+
+### 7.3 打断与拒识的音频边界
+
+- **本地绝不因 VAD 停播**：`moss_mic_cb()` 仅将回声消除后的 20 ms 帧写入 32 KB PSRAM 上行环，不检查 `frame->vad_speech` 做本地停播。
+- **仅服务端 `response.audio.stop` 停播**：收到 `input.speech.started` 时播放继续，仅在外圈叠加随麦克风音量起伏的细微青绿「在听」光环；若随后收到 `input.speech.stopped` 而无 `response.audio.stop`（拒识），光环 360 ms 平滑淡出、MOSS 继续说完；仅收到 `response.audio.stop` 才立即调用 `orb_audio_play_flush()`、回传 `playback.stopped`、切换至听的状态并触发 `orb_feedback`。
+- **上行非阻塞调度**：`orb_moss_live.c` 上行环由 16 KB 扩至 **32 KB PSRAM**（1.0 s），取消每轮 4 帧发送上限（扩至 32 帧全量排空），在工作线程每轮下行处理（`drain_downlink_stage` / 有界 4 帧 `drain_completed_chunks`）**前后各排空一次上行**，轮询间隔由 16 ms 收紧至 10 ms；同时 `svc_live.c` 收窄 `live->mu` 锁域（不持锁执行回调与发送），实测所有 SPEAKING 期间上行丢字节数为 **0 B**。

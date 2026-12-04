@@ -56,6 +56,15 @@ typedef struct {
     int              bot_final_count;
     int              watchdog_count;
     int              error_count;
+
+    /* Full-duplex input.speech.* & input.transcript.revised observations */
+    int              speech_started_count;
+    int              speech_stopped_count;
+    int              revised_count;
+    char             last_revised_text[128];
+    char             last_revised_turn[32];
+    int              user_partial_count;
+    char             last_user_text[128];
 } live_obs_t;
 
 static void obs_on_state(svc_live_state_t st, void *ud)
@@ -132,13 +141,32 @@ static void obs_on_interrupted(const char *run_id, const char *turn_id,
 static void obs_on_transcript(svc_live_role_t role, const char *text,
                               const char *stable_text, bool is_final, void *ud)
 {
-    (void)text;
     (void)stable_text;
     live_obs_t *o = (live_obs_t *)ud;
-    if (is_final) {
-        if (role == SVC_LIVE_ROLE_USER) o->user_final_count++;
-        else o->bot_final_count++;
+    if (role == SVC_LIVE_ROLE_USER) {
+        snprintf(o->last_user_text, sizeof(o->last_user_text), "%s", text ? text : "");
+        if (is_final) o->user_final_count++;
+        else o->user_partial_count++;
+    } else if (is_final) {
+        o->bot_final_count++;
     }
+}
+
+static void obs_on_input_speech(bool started, void *ud)
+{
+    live_obs_t *o = (live_obs_t *)ud;
+    if (started) o->speech_started_count++;
+    else o->speech_stopped_count++;
+}
+
+static void obs_on_transcript_revised(const char *text, const char *stable_text,
+                                      const char *turn_id, void *ud)
+{
+    (void)stable_text;
+    live_obs_t *o = (live_obs_t *)ud;
+    o->revised_count++;
+    snprintf(o->last_revised_text, sizeof(o->last_revised_text), "%s", text ? text : "");
+    snprintf(o->last_revised_turn, sizeof(o->last_revised_turn), "%s", turn_id ? turn_id : "");
 }
 
 static void obs_on_emotion(svc_live_emotion_t emo, const char *emo_str,
@@ -518,10 +546,139 @@ static void test_live_watchdog_and_fallback_binary_pairing(void)
     mock_net_reset();
 }
 
+static void test_live_duplex_speech_and_rejection_vs_bargein(void)
+{
+    mock_net_reset();
+    live_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    obs.stop_return_played_ms = 120;
+
+    svc_live_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = false;
+    cfg.mic_enabled_on_open = true;
+    cfg.reply_watchdog_ms = 10000;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_audio_started = obs_on_audio_started;
+    cfg.cbs.on_audio_done = obs_on_audio_done;
+    cfg.cbs.on_audio_stop = obs_on_audio_stop;
+    cfg.cbs.on_interrupted = obs_on_interrupted;
+    cfg.cbs.on_transcript = obs_on_transcript;
+    cfg.cbs.on_emotion = obs_on_emotion;
+    cfg.cbs.on_watchdog_timeout = obs_on_watchdog;
+    cfg.cbs.on_input_speech = obs_on_input_speech;
+    cfg.cbs.on_transcript_revised = obs_on_transcript_revised;
+    cfg.user_data = &obs;
+
+    svc_live_t *live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+
+    const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-dup\"}}";
+    const char *s2 = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+
+    /* Start speaking */
+    const char *as = "{\"action\":\"response.audio.started\",\"data\":{\"run_id\":\"run-dup-1\",\"turn_id\":\"1\",\"kind\":\"speech\"}}";
+    mock_ws_emit_text(as, strlen(as));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    /* Uplink PCM must succeed during SPEAKING */
+    uint8_t uplink[1280];
+    memset(uplink, 0x11, sizeof(uplink));
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+
+    /* Tool call round-trip during SPEAKING must NOT interrupt uplink or state */
+    const char *fc = "{\"action\":\"response.function_call_arguments.done\",\"data\":{\"call_id\":\"c-dup-1\",\"name\":\"set_emotion\",\"arguments\":\"{\\\"emotion\\\":\\\"happy\\\",\\\"intensity\\\":0.8}\"}}";
+    mock_ws_emit_text(fc, strlen(fc));
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+    const char *ic = "{\"action\":\"conversation.item.created\",\"data\":{\"item\":{\"call_id\":\"c-dup-1\"}}}";
+    mock_ws_emit_text(ic, strlen(ic));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+
+    /* Rejection sequence during SPEAKING: input.speech.started -> revised -> done -> stopped (NO audio.stop) */
+    mock_net_set_now_ms(10000);
+    const char *sp_start = "{\"action\":\"input.speech.started\",\"data\":{}}";
+    const char *tr_rev   = "{\"action\":\"input.transcript.revised\",\"data\":{\"text\":\"嗯\",\"stable_text\":\"嗯\",\"turn\":\"2\"}}";
+    const char *tr_done  = "{\"action\":\"input.transcript.done\",\"data\":{\"text\":\"嗯\",\"turn\":\"2\"}}";
+    const char *sp_stop  = "{\"action\":\"input.speech.stopped\",\"data\":{}}";
+    mock_ws_emit_text(sp_start, strlen(sp_start));
+    mock_ws_emit_text(tr_rev, strlen(tr_rev));
+    mock_ws_emit_text(tr_done, strlen(tr_done));
+    mock_ws_emit_text(sp_stop, strlen(sp_stop));
+
+    ORB_TEST_EQ_INT(obs.speech_started_count, 1);
+    ORB_TEST_EQ_INT(obs.speech_stopped_count, 1);
+    ORB_TEST_EQ_INT(obs.revised_count, 1);
+    ORB_TEST_EQ_STR(obs.last_revised_text, "嗯");
+    ORB_TEST_EQ_STR(obs.last_revised_turn, "2");
+    /* Playback MUST NOT stop on rejection; state stays SPEAKING; watchdog MUST NOT fire */
+    ORB_TEST_EQ_INT(obs.stop_count, 0);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+    mock_net_advance_ms(12000);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(obs.watchdog_count, 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    /* Real barge-in: input.speech.started -> response.audio.stop -> response.interrupted */
+    mock_ws_emit_text(sp_start, strlen(sp_start));
+    const char *stop = "{\"action\":\"response.audio.stop\",\"data\":{\"reason\":\"barge-in\",\"run_id\":\"run-dup-1\",\"turn_id\":\"1\"}}";
+    mock_ws_emit_text(stop, strlen(stop));
+    ORB_TEST_EQ_INT(obs.stop_count, 1);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 1);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+
+    /* Uplink PCM must continue immediately after barge-in */
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+
+    const char *intr = "{\"action\":\"response.interrupted\",\"data\":{\"reason\":\"barge-in\",\"run_id\":\"run-dup-1\",\"turn_id\":\"1\",\"text\":\"好呀\"}}";
+    mock_ws_emit_text(intr, strlen(intr));
+    ORB_TEST_EQ_INT(obs.interrupted_count, 1);
+
+    /* Now input.transcript.done arrives in READY -> arms 10s watchdog; uplink stays live during watchdog */
+    const char *td2 = "{\"action\":\"input.transcript.done\",\"data\":{\"text\":\"换个话题\",\"turn\":\"3\"}}";
+    mock_ws_emit_text(td2, strlen(td2));
+    mock_net_advance_ms(5000);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(obs.watchdog_count, 0);
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+    mock_net_advance_ms(5000);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(obs.watchdog_count, 1);
+    /* Uplink remains uninterrupted even after watchdog timeout */
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, uplink, sizeof(uplink)), ORB_NET_OK);
+
+    svc_live_destroy(live);
+
+    /* Also verify input.transcript.revised falls back to on_transcript when on_transcript_revised==NULL */
+    mock_net_reset();
+    memset(&obs, 0, sizeof(obs));
+    cfg.cbs.on_transcript_revised = NULL;
+    live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    const char *tr_rev2 = "{\"action\":\"input.transcript.revised\",\"data\":{\"revised_text\":\"修正后的文字\",\"turn\":\"4\"}}";
+    mock_ws_emit_text(tr_rev2, strlen(tr_rev2));
+    ORB_TEST_EQ_INT(obs.user_partial_count, 1);
+    ORB_TEST_EQ_STR(obs.last_user_text, "修正后的文字");
+
+    svc_live_destroy(live);
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_parse_emotion_args_unit);
     ORB_TEST_RUN(test_live_probe_jsonl_replay);
     ORB_TEST_RUN(test_live_watchdog_and_fallback_binary_pairing);
+    ORB_TEST_RUN(test_live_duplex_speech_and_rejection_vs_bargein);
     ORB_TEST_SUMMARY("test_svc_live");
 }

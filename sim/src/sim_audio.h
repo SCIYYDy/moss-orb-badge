@@ -28,6 +28,15 @@ void sim_audio_set_mic_file(const char *wav_path);
 /** Get configured mic WAV path (NULL if live mic mode). */
 const char *sim_audio_get_mic_file(void);
 
+/**
+ * Enable or disable macOS VoiceProcessingIO AEC before sim_audio_init().
+ * Enabled by default on macOS; call with false for `--no-aec` SDL2 fallback.
+ */
+void sim_audio_set_aec_enabled(bool enabled);
+
+/** Return true if VoiceProcessingIO AEC is enabled (preference or active). */
+bool sim_audio_is_aec_enabled(void);
+
 /** Initialize simulator audio subsystem. If headless=true, runs without SDL audio devices. */
 bool sim_audio_init(bool headless);
 

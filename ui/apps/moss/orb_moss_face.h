@@ -59,6 +59,9 @@ void orb_moss_face_set_state(moss_face_ctx_t *ctx, orb_moss_state_t state);
 /** Set smoothed normalized audio levels [0.0, 1.0]. */
 void orb_moss_face_set_levels(moss_face_ctx_t *ctx, float mic_level, float spk_level);
 
+/** Indicate server-detected concurrent user speech during full-duplex speaking. */
+void orb_moss_face_set_user_speaking(moss_face_ctx_t *ctx, bool active);
+
 /** Set IMU tilt gaze input [-1.0, +1.0] (+X right, +Y down). */
 void orb_moss_face_set_tilt(moss_face_ctx_t *ctx, float tilt_x, float tilt_y);
 

@@ -26,6 +26,12 @@
 #define SUB_USER_W               316
 #define SUB_BOT_Y                360
 #define SUB_BOT_W                276
+#define STATUS_HINT_W            324
+#define DUPLEX_GUIDE_Y           398
+#define DUPLEX_GUIDE_W           240
+#define DUPLEX_GUIDE_HOLD_MS     4200
+#define DUPLEX_GUIDE_FADE_MS     800
+#define KV_MOSS_DUPLEX_TIP       "moss_duplex_tip"
 
 typedef struct {
     lv_obj_t *lbl;
@@ -45,12 +51,19 @@ typedef struct {
     subtitle_slot_t   user_sub;
     subtitle_slot_t   bot_sub;
     lv_obj_t         *status_lbl;
+    lv_obj_t         *guide_lbl;
 
     /* State & emotion */
     orb_moss_state_t   state;
     orb_moss_emotion_t emotion;
     float              intensity;
     moss_expr_t        applied_expr;
+    bool               user_speaking;
+
+    /* First-time full-duplex guidance ("直接说话即可打断") */
+    bool               guide_active;
+    uint32_t           guide_age_ms;
+    uint8_t            guide_opa;
 
     /* Physical IMU interaction overrides */
     bool     sleeping;
@@ -153,7 +166,7 @@ static void update_status_hint(void)
         opa = 0xB8;
     } else if (s_m.state == ORB_MOSS_STATE_IDLE &&
                s_m.user_sub.cur_opa < 16 && s_m.bot_sub.cur_opa < 16) {
-        msg = "轻点与 MOSS 对话";
+        msg = "轻点对话 · 直接说话即可打断";
         hex = 0xFFFFFF;
         opa = 0x6E;
     }
@@ -238,9 +251,61 @@ static void hide_subtitles_for_overlay(bool hide)
     if (hide) {
         if (s_m.user_sub.lbl) lv_obj_add_flag(s_m.user_sub.lbl, LV_OBJ_FLAG_HIDDEN);
         if (s_m.bot_sub.lbl)  lv_obj_add_flag(s_m.bot_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.guide_lbl)    lv_obj_add_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
     } else {
         if (s_m.user_sub.lbl) lv_obj_remove_flag(s_m.user_sub.lbl, LV_OBJ_FLAG_HIDDEN);
         if (s_m.bot_sub.lbl)  lv_obj_remove_flag(s_m.bot_sub.lbl, LV_OBJ_FLAG_HIDDEN);
+        if (s_m.guide_lbl && s_m.guide_active && s_m.state == ORB_MOSS_STATE_SPEAKING) {
+            lv_obj_remove_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+}
+
+static void maybe_show_duplex_guide(void)
+{
+    if (!s_m.active || !s_m.guide_lbl || s_m.sleeping || s_m.dizzy_remain_ms > 0) return;
+    int32_t seen = 0;
+    if (orb_platform_kv_get_i32(KV_MOSS_DUPLEX_TIP, &seen) && seen != 0) {
+        return;
+    }
+    orb_platform_kv_set_i32(KV_MOSS_DUPLEX_TIP, 1);
+    s_m.guide_active = true;
+    s_m.guide_age_ms = 0;
+    s_m.guide_opa    = 0;
+    lv_obj_set_style_text_opa(s_m.guide_lbl, 0, 0);
+    lv_obj_remove_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void tick_duplex_guide(uint32_t dt_ms)
+{
+    if (!s_m.guide_lbl || !s_m.guide_active) return;
+    if (s_m.state != ORB_MOSS_STATE_SPEAKING || s_m.sleeping || s_m.dizzy_remain_ms > 0) {
+        s_m.guide_active = false;
+        s_m.guide_opa    = 0;
+        lv_obj_add_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+        return;
+    }
+    s_m.guide_age_ms += dt_ms;
+    const float max_opa = 165.0f;
+    float opa_val = max_opa;
+    if (s_m.guide_age_ms < 220U) {
+        opa_val = max_opa * ((float)s_m.guide_age_ms / 220.0f);
+    } else if (s_m.guide_age_ms > DUPLEX_GUIDE_HOLD_MS) {
+        uint32_t over = s_m.guide_age_ms - DUPLEX_GUIDE_HOLD_MS;
+        if (over >= DUPLEX_GUIDE_FADE_MS) {
+            s_m.guide_active = false;
+            s_m.guide_opa    = 0;
+            lv_obj_set_style_text_opa(s_m.guide_lbl, 0, 0);
+            lv_obj_add_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+        float u = 1.0f - (float)over / (float)DUPLEX_GUIDE_FADE_MS;
+        opa_val = max_opa * u * u;
+    }
+    uint8_t next = (uint8_t)lroundf(opa_val);
+    if (next != s_m.guide_opa) {
+        s_m.guide_opa = next;
+        lv_obj_set_style_text_opa(s_m.guide_lbl, next, 0);
     }
 }
 
@@ -259,7 +324,18 @@ void orb_moss_push_state(orb_moss_state_t state)
         s_m.inactivity_ms = 0;
     }
 
+    if (state != ORB_MOSS_STATE_SPEAKING) {
+        s_m.user_speaking = false;
+    }
+
     orb_moss_face_set_state(s_m.face, state);
+
+    if (state == ORB_MOSS_STATE_SPEAKING && prev != ORB_MOSS_STATE_SPEAKING) {
+        maybe_show_duplex_guide();
+    } else if (state != ORB_MOSS_STATE_SPEAKING && s_m.guide_active) {
+        s_m.guide_active = false;
+        if (s_m.guide_lbl) lv_obj_add_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+    }
 
     /* Tactile-replacement feedback strictly on meaningful state transitions */
     if (state == ORB_MOSS_STATE_LISTENING && prev != ORB_MOSS_STATE_LISTENING && !s_m.sleeping) {
@@ -337,6 +413,25 @@ void orb_moss_push_level(float mic, float speaker)
     }
 
     orb_moss_face_set_levels(s_m.face, s_m.sleeping ? 0.0f : mic, speaker);
+}
+
+void orb_moss_push_user_speaking(bool active)
+{
+    if (!s_m.active || !s_m.face) return;
+    s_m.user_speaking = active;
+    if (active) {
+        s_m.inactivity_ms = 0;
+    }
+    orb_moss_face_set_user_speaking(s_m.face, active && !s_m.sleeping);
+
+    /* If user speech ends during SPEAKING without barge-in (server rejection),
+     * let any transient partial user subtitle fade out cleanly. */
+    if (!active && s_m.state == ORB_MOSS_STATE_SPEAKING &&
+        s_m.user_sub.has_text && !s_m.user_sub.is_final) {
+        s_m.user_sub.is_final = true;
+        s_m.user_sub.hold_ms  = 900;
+        s_m.user_sub.age_ms   = 0;
+    }
 }
 
 /* ---- Tap Interaction ---- */
@@ -425,12 +520,25 @@ static void moss_on_enter(lv_obj_t *parent)
 
     /* Subtle status / idle prompt inside safe zone (only shown when subtitles are absent) */
     s_m.status_lbl = lv_label_create(parent);
-    lv_obj_set_width(s_m.status_lbl, SUB_BOT_W);
-    lv_obj_set_pos(s_m.status_lbl, (ORB_SCREEN_W - SUB_BOT_W) / 2, SUB_BOT_Y);
+    lv_obj_set_width(s_m.status_lbl, STATUS_HINT_W);
+    lv_obj_set_pos(s_m.status_lbl, (ORB_SCREEN_W - STATUS_HINT_W) / 2, SUB_BOT_Y);
     lv_label_set_long_mode(s_m.status_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_m.status_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_m.status_lbl, ORB_FONT_BODY, 0);
     lv_obj_remove_flag(s_m.status_lbl, LV_OBJ_FLAG_CLICKABLE);
+
+    /* First-time full-duplex speaking guidance ("直接说话即可打断") */
+    s_m.guide_lbl = lv_label_create(parent);
+    lv_obj_set_width(s_m.guide_lbl, DUPLEX_GUIDE_W);
+    lv_obj_set_pos(s_m.guide_lbl, (ORB_SCREEN_W - DUPLEX_GUIDE_W) / 2, DUPLEX_GUIDE_Y);
+    lv_label_set_long_mode(s_m.guide_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_m.guide_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_m.guide_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_m.guide_lbl, orb_color_hex(0x9EE7FF), 0);
+    lv_obj_set_style_text_opa(s_m.guide_lbl, 0, 0);
+    lv_obj_remove_flag(s_m.guide_lbl, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_m.guide_lbl, LV_OBJ_FLAG_HIDDEN);
+    lv_label_set_text(s_m.guide_lbl, "直接说话即可打断");
 
     orb_power_register_sleep_cb(moss_on_power_sleep, NULL);
     update_status_hint();
@@ -537,10 +645,11 @@ static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
         }
     }
 
-    /* 6. Tick subtitle fade-in / old-line fade-out */
+    /* 6. Tick subtitle fade-in / old-line fade-out & first-time duplex guide */
     bool bot_is_fresh = s_m.bot_sub.has_text && (s_m.bot_sub.age_ms < SUB_BOT_HOLD_MS);
     tick_subtitle(&s_m.user_sub, dt_ms, bot_is_fresh && s_m.user_sub.is_final);
     tick_subtitle(&s_m.bot_sub,  dt_ms, false);
+    tick_duplex_guide(dt_ms);
     if (s_m.state == ORB_MOSS_STATE_IDLE && !s_m.sleeping && s_m.dizzy_remain_ms == 0) {
         update_status_hint();
     }

@@ -288,3 +288,32 @@ endif()
 
 # Register Settings/OTA onboarding tests with CTest
 add_test(NAME orb_ota_setup COMMAND test_orb_ota_setup WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# Task F (MOSS full-duplex): macOS VoiceProcessingIO AEC backend
+target_sources(orb_sim PRIVATE src/sim_audio_vpio.c)
+target_sources(svc_smoke PRIVATE src/sim_audio_vpio.c)
+target_sources(test_orb_ota_setup PRIVATE src/sim_audio_vpio.c)
+if(APPLE)
+    target_link_libraries(orb_sim PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
+    target_link_libraries(svc_smoke PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
+    target_link_libraries(test_orb_ota_setup PRIVATE "-framework AudioToolbox" "-framework CoreAudio" "-framework CoreFoundation")
+endif()
+
+# Task F (MOSS full-duplex): server-only-stop state machine unit test
+add_executable(test_moss_duplex
+    tests/test_moss_duplex.c
+    ../ui/apps/moss/orb_moss_emotion_rules.c
+    ../ui/apps/moss/orb_moss_live.c
+)
+target_compile_definitions(test_moss_duplex PRIVATE ORB_MOSS_LIVE_TESTING)
+target_include_directories(test_moss_duplex PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+)
+target_link_libraries(test_moss_duplex PRIVATE lvgl Threads::Threads m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_moss_duplex PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME moss_duplex COMMAND test_moss_duplex WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

@@ -332,4 +332,35 @@
 - **用户话语联合参与**：当用户明显表达难过/委屈（`user_scores[SAD] >= 0.55`）且回复为非短附和时，自动抑制误判为 `happy` 并提升 `sad`/`love` 共情权重（例如用户说「我好难过」，bot 安慰「别难过啦，会好起来的」不会误判为 `happy`）。
 - **验证**：`sim/tests/test_moss_emotion_rules.c`（57 条样例含 `docs/probe-logs/` 真实文本 + 48 条自编中英/Emoji/否定/上下文样例）总准确率 `57/57 (100.0%)`，`neutral` 误判率 `0`；5 轮注入状态机单测与真实云端单轮 `--live --mic-file`（`question.wav`）均通过。
 
+---
+
+## 10. MOSS Live 全双工与拒识协议实测（任务 F）
+
+### 10.1 服务端事件与客户端状态机规则
+
+`svc_live` 新增解析以下全双工上行事件，并通过 `svc_live_callbacks_t` 交由后端与 UI 联动：
+
+| 服务端事件 | 实测报文结构 | 客户端处理规则 |
+|---|---|---|
+| `input.speech.started` | `{"action":"input.speech.started","data":{}}` | 经 `on_input_speech(true)` 通知后端；**绝不本地停播**。若当前处于 `SPEAKING`，调用 `orb_moss_push_user_speaking(true)` 在外圈叠加细微的麦克风音量光环，同时保持说话表情与嘴形动画。 |
+| `input.speech.stopped` | `{"action":"input.speech.stopped","data":{}}` | 经 `on_input_speech(false)` 通知后端。若仍处于 `SPEAKING` 且未收到 `response.audio.stop`，即判定为**服务端拒识**：记录 `barge_in_rejections++`，调用 `orb_moss_push_user_speaking(false)` 平滑淡出外圈光环与瞬态未定稿用户字幕，MOSS 继续播完当前回复。 |
+| `input.transcript.revised` | `{"action":"input.transcript.revised","data":{"text":"...","stable_text":"...","turn":"..."}}` | 经 `on_transcript_revised`（未注册时自动回退 `on_transcript(USER, ..., is_final=false)`）实时刷新用户字幕行，不切换说话状态。 |
+| `input.transcript.done`（在 `SPEAKING` 期间到达） | `{"action":"input.transcript.done","data":{"text":"...","turn":"2"}}` | **关键边界**：服务端拒识后仍可能对干扰语音下发 `input.transcript.done`；`svc_live` 仅在 `state == SVC_LIVE_STATE_READY` 时启动 10 秒回复看门狗，`SPEAKING` 期间收到的 `input.transcript.done` 不得误触发看门狗。 |
+| `response.audio.stop` + `response.interrupted` | `{"action":"response.audio.stop","data":{"reason":"barge-in","run_id":"...","turn_id":"1"}}` | **唯一真打断触发源**：立即 `orb_audio_play_flush()`，回传已完成分块 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，关闭并发光环、切换至 `LISTENING` 并触发 `orb_feedback(ORB_FB_TICK)`，同时保持上行不中断。 |
+
+### 10.2 模拟器 `--live --mic-file` 实测结果（1 条真打断 + 3 条拒识干扰）
+
+全部场景在 MOSS 进入 `SPEAKING` 后约 0.6–1.0 s 注入目标音频，结果均与预期一致，且 **SPEAKING 期间上行丢帧均为 0 B**：
+
+| 场景 | 注入音频内容 | 服务端事件时序摘要（相对会话起点） | 是否打断 | 说话期间上行统计 |
+|---|---|---|---|---|
+| **真打断（`barge_in.wav`）** | 「等一下，先别讲了，换个话题，用一句话夸夸我吧。」 | `+10763ms input.speech.started` → `+11743ms response.audio.stop (barge-in)` → `playback.stopped (played_ms=84)` → `+11767ms response.interrupted` → `+13197ms input.transcript.updated ("等一下")` → `+17994ms input.transcript.done` | **是（真打断）** | `dur=2813ms`, `sent=65,280 B (51 frames)`, `dropped=0 B`, `max_gap=82ms` |
+| **拒识 1：远处电视新闻（`distract_tv.wav`）** | -37.4 dBFS 窄带新闻「据气象台今日消息，明后两天华北地区将有降温。」 | `+11007ms input.speech.started` → `+13479..16690ms input.transcript.updated` → `+16920ms input.speech.stopped`（无 `audio.stop`）→ `+17010ms input.transcript.done` | **否（拒识，继续说话）** | `dur=31391ms`, `sent=696,320 B (544 frames)`, `dropped=0 B`, `watchdog=0` |
+| **拒识 2：无关自言自语（`distract_selftalk.wav`）** | -26.0 dBFS「哎呀，我水杯放哪儿去了。」 | `+8116ms input.speech.started` → `+10486..11277ms input.transcript.updated ("哎呀" / "哎呀，我水")` → `+11315ms input.speech.stopped`（无 `audio.stop`）→ `+11407ms input.transcript.done` → `+22886ms response.audio.done` → `+25501ms playback.completed (145/145 chunks)` | **否（拒识，完整说完 `runs_done=1`）** | `dur=18875ms`, `sent=423,680 B (331 frames)`, `dropped=0 B`, `max_gap=95ms`, `watchdog=0` |
+| **拒识 3：短附和「嗯」（`distract_en.wav`）** | -29.0 dBFS 单字「嗯」 | 服务端直接静默过滤（无 `response.audio.stop`），MOSS 持续播报无中断 | **否（拒识，继续说话）** | `dur=30030ms`, `sent=696,320 B (544 frames)`, `dropped=0 B`, `watchdog=0` |
+
+> **实测备注（改前 vs 改后）**：
+> - 改前（16 KB 上行环、`burst < 4`、16 ms 轮询、回调持 `live->mu`）：基线真打断场景 `SPEAKING` 期间 `sent=70,400 B (55 frames)`, `dropped=0 B`, `max_gap=96ms`（`READY` 期间 `max_gap=114ms`）；但客户端未处理 `input.speech.*`，在 `+11465ms input.speech.started` 到 `+12378ms response.audio.stop` 的 913 ms 期间界面无任何响应，且拒识后若 `input.transcript.done` 在 `SPEAKING` 期间到达会错误武装 10 s 看门狗。
+> - 改后（32 KB PSRAM 环、`burst < 32`、下行前后双排空、10 ms 轮询、缩窄 `live->mu` 锁域、仅 `READY` 武装看门狗）：`barge_in` 场景 `SPEAKING max_gap` 降至 `82 ms`（`READY max_gap` 降至 `99 ms`），真实实时线程（VPIO）`SPEAKING` 上行吞吐达 99.1% 实时率（`dropped=0 B`），且全部 3 类干扰音频在 `SPEAKING` 期间零误打断、零看门狗误触发。
+
 

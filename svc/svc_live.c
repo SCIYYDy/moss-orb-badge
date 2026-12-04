@@ -286,14 +286,22 @@ static bool pop_pending_call(svc_live_t *live, const char *call_id)
 
 static int send_attach_session(svc_live_t *live, bool use_saved_id)
 {
-    cJSON *root = cJSON_CreateObject();
-    cJSON_AddStringToObject(root, "action", "attach_session");
+    char sid_copy[96] = {0};
+    live_lock(live);
     if (use_saved_id && live->session_id[0] != '\0') {
-        cJSON_AddStringToObject(root, "session_id", live->session_id);
+        snprintf(sid_copy, sizeof(sid_copy), "%s", live->session_id);
         live->tried_saved_session = true;
     } else {
-        cJSON_AddNullToObject(root, "session_id");
         live->tried_saved_session = false;
+    }
+    live_unlock(live);
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "action", "attach_session");
+    if (sid_copy[0] != '\0') {
+        cJSON_AddStringToObject(root, "session_id", sid_copy);
+    } else {
+        cJSON_AddNullToObject(root, "session_id");
     }
     int rc = send_cjson(live, root);
     cJSON_Delete(root);
@@ -396,18 +404,31 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
     const char *action = (cJSON_IsString(jact) && jact->valuestring) ? jact->valuestring : "";
     const cJSON *data = cJSON_GetObjectItemCaseSensitive(root, "data");
 
+    void (*raw_cb)(const char *, const char *, size_t, void *) = NULL;
+    void *raw_ud = NULL;
+    live_lock(live);
+    raw_cb = live->cbs.on_raw_event;
+    raw_ud = live->user_data;
+    live_unlock(live);
+    if (raw_cb) {
+        raw_cb(action, json_str, len, raw_ud);
+    }
+
     if (strcmp(action, "session_attached") == 0) {
         const cJSON *jsid = data ? cJSON_GetObjectItemCaseSensitive(data, "session_id") : NULL;
+        live_lock(live);
         if (cJSON_IsString(jsid) && jsid->valuestring) {
             snprintf(live->session_id, sizeof(live->session_id), "%s", jsid->valuestring);
         }
         live->backoff_ms = 1000;
         live->tried_saved_session = false;
+        live_unlock(live);
         set_state(live, SVC_LIVE_STATE_CONFIGURING);
         send_session_update(live);
     } else if (strcmp(action, "session.updated") == 0) {
         send_media_configure(live);
     } else if (strcmp(action, "media.configured") == 0) {
+        live_lock(live);
         if (cJSON_IsObject(data)) {
             const cJSON *out_cfg = cJSON_GetObjectItemCaseSensitive(data, "output_audio");
             if (cJSON_IsObject(out_cfg)) {
@@ -418,26 +439,47 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             }
         }
         live->last_ping_ms = orb_net_now_ms();
-        svc_live_set_mic(live, live->mic_enabled);
+        bool mic_en = live->mic_enabled;
+        live_unlock(live);
+        svc_live_set_mic(live, mic_en);
         set_state(live, SVC_LIVE_STATE_READY);
+    } else if (strcmp(action, "input.speech.started") == 0 ||
+               strcmp(action, "input.speech.stopped") == 0) {
+        bool started = (strcmp(action, "input.speech.started") == 0);
+        void (*cb)(bool, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        cb = live->cbs.on_input_speech;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(started, ud);
+        }
     } else if (strcmp(action, "response.audio.started") == 0) {
-        live->watchdog_armed = false;
         const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
         const cJSON *jtid = data ? cJSON_GetObjectItemCaseSensitive(data, "turn_id") : NULL;
         const cJSON *jknd = data ? cJSON_GetObjectItemCaseSensitive(data, "kind") : NULL;
         const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         const char *kind = (cJSON_IsString(jknd) && jknd->valuestring) ? jknd->valuestring : "speech";
+        void (*cb)(const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        live->watchdog_armed = false;
         if (rid[0]) {
             snprintf(live->active_run_id, sizeof(live->active_run_id), "%s", rid);
             snprintf(live->active_turn_id, sizeof(live->active_turn_id), "%s", tid);
             find_or_create_run(live, rid, tid);
         }
+        cb = live->cbs.on_audio_started;
+        ud = live->user_data;
+        live_unlock(live);
         set_state(live, SVC_LIVE_STATE_SPEAKING);
-        if (live->cbs.on_audio_started) {
-            live->cbs.on_audio_started(rid, tid, kind, live->user_data);
+        if (cb) {
+            cb(rid, tid, kind, ud);
         }
     } else if (strcmp(action, "response.audio.context") == 0) {
+        live_lock(live);
         memset(&live->pending_ctx, 0, sizeof(live->pending_ctx));
         if (cJSON_IsObject(data)) {
             const cJSON *jrid = cJSON_GetObjectItemCaseSensitive(data, "run_id");
@@ -458,25 +500,44 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             }
             live->pending_ctx.valid = true;
         }
+        live_unlock(live);
     } else if (strcmp(action, "response.audio.done") == 0) {
         const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
         const cJSON *jtid = data ? cJSON_GetObjectItemCaseSensitive(data, "turn_id") : NULL;
         const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
+        bool emit_done = false;
+        bool to_ready = false;
+        char done_rid[80] = {0};
+        char done_tid[32] = {0};
+        void (*cb)(const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) {
             r->audio_done = true;
             if (!r->stopped && !r->completed_sent &&
                 (r->chunks_received == 0 || r->chunks_played >= r->chunks_received)) {
                 r->completed_sent = true;
-                send_playback_completed(live, r->run_id, r->turn_id);
+                emit_done = true;
+                snprintf(done_rid, sizeof(done_rid), "%s", r->run_id);
+                snprintf(done_tid, sizeof(done_tid), "%s", r->turn_id);
                 if (live->state == SVC_LIVE_STATE_SPEAKING) {
-                    set_state(live, SVC_LIVE_STATE_READY);
+                    to_ready = true;
                 }
             }
         }
-        if (live->cbs.on_audio_done) {
-            live->cbs.on_audio_done(rid, tid, live->user_data);
+        cb = live->cbs.on_audio_done;
+        ud = live->user_data;
+        live_unlock(live);
+        if (emit_done) {
+            send_playback_completed(live, done_rid, done_tid);
+            if (to_ready) {
+                set_state(live, SVC_LIVE_STATE_READY);
+            }
+        }
+        if (cb) {
+            cb(rid, tid, ud);
         }
     } else if (strcmp(action, "response.audio.stop") == 0) {
         const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
@@ -485,16 +546,22 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         const char *rsn = (cJSON_IsString(jrsn) && jrsn->valuestring) ? jrsn->valuestring : "barge-in";
+        int32_t (*cb)(const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
+        cb = live->cbs.on_audio_stop;
+        ud = live->user_data;
+        live_unlock(live);
         int32_t played_ms = 0;
-        if (live->cbs.on_audio_stop) {
-            played_ms = live->cbs.on_audio_stop(rid, tid, rsn, live->user_data);
+        if (cb) {
+            played_ms = cb(rid, tid, rsn, ud);
         }
         if (played_ms >= 0 && rid[0]) {
             svc_live_playback_stopped(live, rid, tid, (uint32_t)played_ms);
         }
-        if (live->state == SVC_LIVE_STATE_SPEAKING) {
+        if (svc_live_get_state(live) == SVC_LIVE_STATE_SPEAKING) {
             set_state(live, SVC_LIVE_STATE_READY);
         }
     } else if (strcmp(action, "response.interrupted") == 0) {
@@ -506,13 +573,45 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         const char *rsn = (cJSON_IsString(jrsn) && jrsn->valuestring) ? jrsn->valuestring : "barge-in";
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+        void (*cb)(const char *, const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
-        if (live->state == SVC_LIVE_STATE_SPEAKING) {
+        cb = live->cbs.on_interrupted;
+        ud = live->user_data;
+        live_unlock(live);
+        if (svc_live_get_state(live) == SVC_LIVE_STATE_SPEAKING) {
             set_state(live, SVC_LIVE_STATE_READY);
         }
-        if (live->cbs.on_interrupted) {
-            live->cbs.on_interrupted(rid, tid, rsn, txt, live->user_data);
+        if (cb) {
+            cb(rid, tid, rsn, txt, ud);
+        }
+    } else if (strcmp(action, "input.transcript.revised") == 0) {
+        const cJSON *jtxt = data ? cJSON_GetObjectItemCaseSensitive(data, "text") : NULL;
+        if (!cJSON_IsString(jtxt) && data) {
+            jtxt = cJSON_GetObjectItemCaseSensitive(data, "revised_text");
+        }
+        const cJSON *jstb = data ? cJSON_GetObjectItemCaseSensitive(data, "stable_text") : NULL;
+        const cJSON *jtrn = data ? cJSON_GetObjectItemCaseSensitive(data, "turn") : NULL;
+        if (!cJSON_IsString(jtrn) && data) {
+            jtrn = cJSON_GetObjectItemCaseSensitive(data, "turn_id");
+        }
+        const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+        const char *stb = (cJSON_IsString(jstb) && jstb->valuestring) ? jstb->valuestring : txt;
+        const char *trn = (cJSON_IsString(jtrn) && jtrn->valuestring) ? jtrn->valuestring : "";
+        void (*rev_cb)(const char *, const char *, const char *, void *) = NULL;
+        void (*tr_cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        rev_cb = live->cbs.on_transcript_revised;
+        tr_cb = live->cbs.on_transcript;
+        ud = live->user_data;
+        live_unlock(live);
+        if (rev_cb) {
+            rev_cb(txt, stb, trn, ud);
+        } else if (tr_cb) {
+            tr_cb(SVC_LIVE_ROLE_USER, txt, stb, false, ud);
         }
     } else if (strcmp(action, "input.transcript.updated") == 0 ||
                strcmp(action, "input.transcript.done") == 0) {
@@ -521,33 +620,57 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const cJSON *jstb = data ? cJSON_GetObjectItemCaseSensitive(data, "stable_text") : NULL;
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
         const char *stb = (cJSON_IsString(jstb) && jstb->valuestring) ? jstb->valuestring : txt;
-        if (is_final) {
-            /* Arm 10s reply watchdog (docs/api-notes.md §2.1 #5 & §7 #3) */
+        void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        if (is_final && live->state == SVC_LIVE_STATE_READY) {
+            /* Arm 10s reply watchdog only when not speaking (avoids false timeout on rejected speech) */
             live->watchdog_armed = true;
             live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
         }
-        if (live->cbs.on_transcript) {
-            live->cbs.on_transcript(SVC_LIVE_ROLE_USER, txt, stb, is_final, live->user_data);
+        cb = live->cbs.on_transcript;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(SVC_LIVE_ROLE_USER, txt, stb, is_final, ud);
         }
     } else if (strcmp(action, "output.transcript.updated") == 0 ||
                strcmp(action, "output.transcript.done") == 0) {
-        live->watchdog_armed = false;
         bool is_final = (strcmp(action, "output.transcript.done") == 0);
         const cJSON *jtxt = data ? cJSON_GetObjectItemCaseSensitive(data, "text") : NULL;
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
-        if (live->cbs.on_transcript) {
-            live->cbs.on_transcript(SVC_LIVE_ROLE_BOT, txt, txt, is_final, live->user_data);
+        void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        live->watchdog_armed = false;
+        cb = live->cbs.on_transcript;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(SVC_LIVE_ROLE_BOT, txt, txt, is_final, ud);
         }
     } else if (strcmp(action, "response.function_call_arguments.done") == 0) {
-        live->watchdog_armed = false;
         const cJSON *jcid = data ? cJSON_GetObjectItemCaseSensitive(data, "call_id") : NULL;
         const cJSON *jname = data ? cJSON_GetObjectItemCaseSensitive(data, "name") : NULL;
         const cJSON *jargs = data ? cJSON_GetObjectItemCaseSensitive(data, "arguments") : NULL;
         const char *call_id = (cJSON_IsString(jcid) && jcid->valuestring) ? jcid->valuestring : NULL;
         const char *name = (cJSON_IsString(jname) && jname->valuestring) ? jname->valuestring : "";
 
+        bool should_handle = false;
+        void (*emo_cb)(svc_live_emotion_t, const char *, float, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        live->watchdog_armed = false;
         if (call_id && !call_already_handled(live, call_id)) {
             mark_call_handled(live, call_id);
+            add_pending_call(live, call_id);
+            should_handle = true;
+            emo_cb = live->cbs.on_emotion;
+            ud = live->user_data;
+        }
+        live_unlock(live);
+
+        if (should_handle) {
             svc_live_emotion_t emo = SVC_EMO_NEUTRAL;
             char emo_str[32];
             float intensity = 0.5f;
@@ -555,8 +678,8 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
                                    ? jargs->valuestring : NULL;
             svc_live_parse_emotion_args(args_raw, &emo, emo_str, sizeof(emo_str), &intensity);
 
-            if (strcmp(name, "set_emotion") == 0 && live->cbs.on_emotion) {
-                live->cbs.on_emotion(emo, emo_str, intensity, live->user_data);
+            if (strcmp(name, "set_emotion") == 0 && emo_cb) {
+                emo_cb(emo, emo_str, intensity, ud);
             }
 
             /* Immediately reply with function_call_output (non-blocking for audio) */
@@ -565,7 +688,6 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
                      "{\"status\":\"applied\",\"emotion\":\"%s\",\"intensity\":%.2f}",
                      emo_str, (double)intensity);
 
-            add_pending_call(live, call_id);
             cJSON *reply = cJSON_CreateObject();
             cJSON_AddStringToObject(reply, "action", "conversation.item.create");
             cJSON *item = cJSON_CreateObject();
@@ -580,7 +702,13 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const cJSON *item = data ? cJSON_GetObjectItemCaseSensitive(data, "item") : NULL;
         const cJSON *jcid = item ? cJSON_GetObjectItemCaseSensitive(item, "call_id") : NULL;
         const char *call_id = (cJSON_IsString(jcid) && jcid->valuestring) ? jcid->valuestring : NULL;
+        bool popped = false;
+        live_lock(live);
         if (call_id && pop_pending_call(live, call_id)) {
+            popped = true;
+        }
+        live_unlock(live);
+        if (popped) {
             cJSON *req = cJSON_CreateObject();
             cJSON_AddStringToObject(req, "action", "response.create");
             cJSON *resp = cJSON_CreateObject();
@@ -597,12 +725,24 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *code = (cJSON_IsString(jcode) && jcode->valuestring) ? jcode->valuestring : "error";
         const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
 
+        bool retry_fresh = false;
+        void (*err_cb)(const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
         /* If re-attaching a stale session_id failed, transparently start a fresh session */
         if (live->state == SVC_LIVE_STATE_ATTACHING && live->tried_saved_session) {
             live->session_id[0] = '\0';
+            retry_fresh = true;
+        } else {
+            err_cb = live->cbs.on_error;
+            ud = live->user_data;
+        }
+        live_unlock(live);
+
+        if (retry_fresh) {
             send_attach_session(live, false);
-        } else if (live->cbs.on_error) {
-            live->cbs.on_error(code, msg, live->user_data);
+        } else if (err_cb) {
+            err_cb(code, msg, ud);
         }
     }
 
@@ -620,12 +760,17 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
         live_unlock(live);
         return;
     }
+    live_unlock(live);
 
     switch (evt->type) {
-        case ORB_WS_EVT_CONNECTED:
+        case ORB_WS_EVT_CONNECTED: {
+            live_lock(live);
+            bool has_saved = (live->session_id[0] != '\0');
+            live_unlock(live);
             set_state(live, SVC_LIVE_STATE_ATTACHING);
-            send_attach_session(live, live->session_id[0] != '\0');
+            send_attach_session(live, has_saved);
             break;
+        }
 
         case ORB_WS_EVT_TEXT:
             if (evt->data && evt->len > 0) {
@@ -635,12 +780,16 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
 
         case ORB_WS_EVT_BINARY: {
             if (!evt->data || evt->len == 0) break;
-            live->watchdog_armed = false;
 
             svc_live_audio_chunk_t chunk;
             memset(&chunk, 0, sizeof(chunk));
             chunk.pcm = evt->data;
             chunk.pcm_len = evt->len;
+
+            void (*cb)(const svc_live_audio_chunk_t *, void *) = NULL;
+            void *ud = NULL;
+            live_lock(live);
+            live->watchdog_armed = false;
             chunk.sample_rate = live->out_sample_rate ? live->out_sample_rate : 16000;
             chunk.channels = live->out_channels ? live->out_channels : 1;
 
@@ -667,19 +816,32 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
                     r->chunks_received++;
                 }
             }
-            if (live->cbs.on_audio_chunk) {
-                live->cbs.on_audio_chunk(&chunk, live->user_data);
+            cb = live->cbs.on_audio_chunk;
+            ud = live->user_data;
+            live_unlock(live);
+
+            if (cb) {
+                cb(&chunk, ud);
             }
             break;
         }
 
-        case ORB_WS_EVT_ERROR:
-            if (live->cbs.on_error) {
-                live->cbs.on_error("ws_error", evt->err_msg ? evt->err_msg : "websocket error", live->user_data);
+        case ORB_WS_EVT_ERROR: {
+            void (*cb)(const char *, const char *, void *) = NULL;
+            void *ud = NULL;
+            live_lock(live);
+            cb = live->cbs.on_error;
+            ud = live->user_data;
+            live_unlock(live);
+            if (cb) {
+                cb("ws_error", evt->err_msg ? evt->err_msg : "websocket error", ud);
             }
             break;
+        }
 
-        case ORB_WS_EVT_CLOSED:
+        case ORB_WS_EVT_CLOSED: {
+            svc_live_state_t next_st = SVC_LIVE_STATE_DISCONNECTED;
+            live_lock(live);
             live->watchdog_armed = false;
             live->pending_ctx.valid = false;
             if (!live->manual_disconnect && live->auto_reconnect) {
@@ -688,14 +850,13 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
                 live->reconnect_at_ms = orb_net_now_ms() + delay;
                 live->backoff_ms = (delay < 30000) ? (delay * 2) : 30000;
                 if (live->backoff_ms > 30000) live->backoff_ms = 30000;
-                set_state(live, SVC_LIVE_STATE_RECONNECT_WAIT);
-            } else {
-                set_state(live, SVC_LIVE_STATE_DISCONNECTED);
+                next_st = SVC_LIVE_STATE_RECONNECT_WAIT;
             }
+            live_unlock(live);
+            set_state(live, next_st);
             break;
+        }
     }
-
-    live_unlock(live);
 }
 
 svc_live_t *svc_live_create(const svc_live_config_t *cfg)

@@ -97,6 +97,8 @@ struct moss_face_ctx {
     float            mic_smooth;
     float            spk_target;
     float            spk_smooth;
+    bool             user_speaking;
+    float            duplex_halo_alpha;
 
     /* IMU tilt gaze */
     float            tilt_x;
@@ -1687,6 +1689,50 @@ static void rim_draw_cb(lv_event_t *e)
             arc.color = rgb_f_to_lv(ctx->cur_p.glow_r, ctx->cur_p.glow_g, ctx->cur_p.glow_b);
             arc.opa = opa_f(0.24f + 0.36f * spk);
             lv_draw_arc(layer, &arc);
+
+            /* Full-duplex concurrent user-speech halo (fades in on input.speech.started,
+             * reacts to mic volume, fades out cleanly on server rejection without
+             * disturbing the speaking face or mouth animation). */
+            if (ctx->duplex_halo_alpha > 0.01f) {
+                float h = ctx->duplex_halo_alpha;
+                float mic = clampf(ctx->mic_smooth, 0.0f, 1.0f);
+                float breath = 0.5f + 0.5f * sinf(t * 4.2f);
+
+                /* Soft outer cyan-aqua listening ring */
+                arc.radius = RIM_RADIUS + 2;
+                arc.width = 5 + (int32_t)lroundf(mic * 9.0f + breath * 1.5f);
+                arc.start_angle = 0;
+                arc.end_angle = 360;
+                arc.color = orb_color_hex(0x2FD3FF);
+                arc.opa = opa_f(h * (0.20f + 0.42f * mic + 0.06f * breath));
+                lv_draw_arc(layer, &arc);
+
+                /* Crisp inner cyan-mint filament */
+                arc.radius = RIM_RADIUS - 2;
+                arc.width = 2 + (int32_t)lroundf(mic * 3.0f);
+                arc.color = rgb_f_to_lv(
+                    lerpf(0.18f, 0.49f, mic),
+                    lerpf(0.83f, 1.00f, mic),
+                    lerpf(1.00f, 0.78f, mic)
+                );
+                arc.opa = opa_f(h * (0.48f + 0.44f * mic));
+                lv_draw_arc(layer, &arc);
+
+                /* Opposing subtle acoustic listening arcs */
+                int32_t sweep = (int32_t)lroundf(26.0f + mic * 56.0f);
+                int32_t spin  = (int32_t)lroundf(fmodf(t * 85.0f, 360.0f));
+                arc.radius = RIM_RADIUS - 7 - (int32_t)lroundf(mic * 3.0f);
+                arc.width = 3;
+                arc.color = orb_color_hex(0x7CFFB2);
+                arc.opa = opa_f(h * (0.30f + 0.58f * mic));
+                arc.start_angle = spin;
+                arc.end_angle = (spin + sweep) % 360;
+                lv_draw_arc(layer, &arc);
+
+                arc.start_angle = (spin + 180) % 360;
+                arc.end_angle = (spin + 180 + sweep) % 360;
+                lv_draw_arc(layer, &arc);
+            }
             break;
         }
 
@@ -1870,6 +1916,10 @@ void orb_moss_face_set_state(moss_face_ctx_t *ctx, orb_moss_state_t state)
 {
     if (!ctx) return;
     ctx->conv_state = state;
+    if (state != ORB_MOSS_STATE_SPEAKING) {
+        ctx->user_speaking = false;
+        ctx->duplex_halo_alpha = 0.0f;
+    }
 
     if (state == ORB_MOSS_STATE_IDLE || ctx->curr_expr == MOSS_EXPR_SLEEPING) {
         invalidate_rim_edges(ctx->rim_obj);
@@ -1887,6 +1937,15 @@ void orb_moss_face_set_levels(moss_face_ctx_t *ctx, float mic_level, float spk_l
     if (!ctx) return;
     ctx->mic_target = clampf(mic_level, 0.0f, 1.0f);
     ctx->spk_target = clampf(spk_level, 0.0f, 1.0f);
+}
+
+void orb_moss_face_set_user_speaking(moss_face_ctx_t *ctx, bool active)
+{
+    if (!ctx) return;
+    ctx->user_speaking = active;
+    if (ctx->conv_state == ORB_MOSS_STATE_SPEAKING && ctx->curr_expr != MOSS_EXPR_SLEEPING) {
+        invalidate_rim_edges(ctx->rim_obj);
+    }
 }
 
 void orb_moss_face_set_tilt(moss_face_ctx_t *ctx, float tilt_x, float tilt_y)
@@ -1922,11 +1981,22 @@ void orb_moss_face_tick(moss_face_ctx_t *ctx, uint32_t dt_ms)
         }
     }
 
-    /* 2. Smooth audio envelope attack/release */
+    /* 2. Smooth audio envelope attack/release & duplex concurrent-listening halo */
     float a_mic = (ctx->mic_target > ctx->mic_smooth) ? 0.42f : 0.22f;
     float a_spk = (ctx->spk_target > ctx->spk_smooth) ? 0.50f : 0.28f;
     ctx->mic_smooth += (ctx->mic_target - ctx->mic_smooth) * a_mic;
     ctx->spk_smooth += (ctx->spk_target - ctx->spk_smooth) * a_spk;
+
+    float target_halo = (ctx->conv_state == ORB_MOSS_STATE_SPEAKING &&
+                         ctx->user_speaking &&
+                         ctx->curr_expr != MOSS_EXPR_SLEEPING) ? 1.0f : 0.0f;
+    if (target_halo > ctx->duplex_halo_alpha) {
+        ctx->duplex_halo_alpha += (float)dt_ms / 180.0f;
+        if (ctx->duplex_halo_alpha > 1.0f) ctx->duplex_halo_alpha = 1.0f;
+    } else if (target_halo < ctx->duplex_halo_alpha) {
+        ctx->duplex_halo_alpha -= (float)dt_ms / 360.0f;
+        if (ctx->duplex_halo_alpha < 0.0f) ctx->duplex_halo_alpha = 0.0f;
+    }
 
     /* 3. Smooth IMU gaze tracking toward gravity */
     ctx->gaze_x += (ctx->tilt_x - ctx->gaze_x) * 0.22f;

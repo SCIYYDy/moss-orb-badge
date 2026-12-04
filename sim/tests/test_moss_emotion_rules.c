@@ -71,6 +71,7 @@ void orb_moss_push_state(orb_moss_state_t state) { (void)state; }
 void orb_moss_push_user_text(const char *text, bool is_final) { (void)text; (void)is_final; }
 void orb_moss_push_bot_text(const char *text, bool is_final) { (void)text; (void)is_final; }
 void orb_moss_push_level(float mic, float speaker) { (void)mic; (void)speaker; }
+void orb_moss_push_user_speaking(bool active) { (void)active; }
 
 void orb_moss_push_emotion(orb_moss_emotion_t emotion, float intensity)
 {

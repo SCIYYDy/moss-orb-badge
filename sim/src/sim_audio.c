@@ -1,4 +1,5 @@
 #include "sim_audio.h"
+#include "sim_audio_vpio.h"
 #include "orb_platform.h"
 
 #include <SDL.h>
@@ -33,6 +34,8 @@ static pthread_mutex_t s_mic_mtx  = PTHREAD_MUTEX_INITIALIZER;
 static bool     s_inited          = false;
 static bool     s_headless        = false;
 static bool     s_sdl_audio_up    = false;
+static bool     s_aec_enabled     = true;
+static bool     s_vpio_active     = false;
 
 /* Playback stream ring buffer */
 static int16_t  s_play_ring[SIM_PLAY_RING_SAMPLES];
@@ -486,7 +489,7 @@ static void SDLCALL sdl_play_callback(void *userdata, Uint8 *stream, int len)
 
 /* ---- Core 16 kHz Microphone Delivery ---- */
 
-static void deliver_mic_frame(const int16_t *pcm_320)
+static void deliver_mic_frame(const int16_t *pcm_320, bool aec_active)
 {
     float rms = compute_rms_i16(pcm_320, ORB_AUDIO_FRAME_SAMPLES);
 
@@ -509,11 +512,32 @@ static void deliver_mic_frame(const int16_t *pcm_320)
             .samples      = ORB_AUDIO_FRAME_SAMPLES,
             .rms          = rms,
             .vad_speech   = vad_en ? (rms >= SIM_VAD_RMS_THRESHOLD) : false,
-            .aec_active   = false, /* Simulator has no AEC; wear headphones */
+            .aec_active   = aec_active,
             .timestamp_ms = orb_platform_uptime_ms(),
         };
         cb(&frame, ctx);
     }
+}
+
+static void vpio_render_cb(int16_t *out_pcm, size_t samples, void *user_ctx)
+{
+    (void)user_ctx;
+    pthread_mutex_lock(&s_play_mtx);
+    s_flush_pending = false;
+    render_mixed_16k_locked(out_pcm, samples);
+    pthread_mutex_unlock(&s_play_mtx);
+}
+
+static void vpio_capture_cb(const int16_t *in_pcm_320, size_t samples,
+                            bool aec_active, void *user_ctx)
+{
+    (void)user_ctx;
+    if (!in_pcm_320 || samples != ORB_AUDIO_FRAME_SAMPLES) return;
+    pthread_mutex_lock(&s_mic_mtx);
+    bool ignore = !s_mic_running || s_mic_use_file;
+    pthread_mutex_unlock(&s_mic_mtx);
+    if (ignore) return;
+    deliver_mic_frame(in_pcm_320, aec_active);
 }
 
 static void next_mic_file_frame(int16_t *out_320)
@@ -548,7 +572,7 @@ static void *mic_file_thread_fn(void *arg)
 
         int16_t frame[ORB_AUDIO_FRAME_SAMPLES];
         next_mic_file_frame(frame);
-        deliver_mic_frame(frame);
+        deliver_mic_frame(frame, false);
 
         /* Advance monotonic wake time by 20 ms */
         next_ts.tv_nsec += (long)ORB_AUDIO_FRAME_MS * 1000000L;
@@ -584,7 +608,7 @@ static void SDLCALL sdl_cap_callback(void *userdata, Uint8 *stream, int len)
     while (SDL_AudioStreamAvailable(s_cap_stream) >= (int)ORB_AUDIO_FRAME_BYTES) {
         int got = SDL_AudioStreamGet(s_cap_stream, frame, (int)ORB_AUDIO_FRAME_BYTES);
         if (got == (int)ORB_AUDIO_FRAME_BYTES) {
-            deliver_mic_frame(frame);
+            deliver_mic_frame(frame, false);
         } else {
             break;
         }
@@ -624,6 +648,16 @@ const char *sim_audio_get_mic_file(void)
     return s_has_mic_file ? s_mic_file_path : NULL;
 }
 
+void sim_audio_set_aec_enabled(bool enabled)
+{
+    s_aec_enabled = enabled;
+}
+
+bool sim_audio_is_aec_enabled(void)
+{
+    return s_inited ? s_vpio_active : s_aec_enabled;
+}
+
 bool sim_audio_init(bool headless)
 {
     if (s_inited) {
@@ -647,43 +681,62 @@ bool sim_audio_init(bool headless)
 
     init_sfx_clips();
 
+    const char *env_no_aec = getenv("ORB_SIM_NO_AEC");
+    if (env_no_aec && strcmp(env_no_aec, "1") == 0) {
+        s_aec_enabled = false;
+    }
+    s_vpio_active = false;
+
     if (!headless) {
-        if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
-            if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
-                fprintf(stderr, "[sim-audio] SDL_INIT_AUDIO failed: %s\n", SDL_GetError());
+#ifdef __APPLE__
+        if (s_aec_enabled && !s_has_mic_file) {
+            if (sim_audio_vpio_start(vpio_render_cb, vpio_capture_cb, NULL)) {
+                s_vpio_active = true;
+                printf("[sim-audio] macOS VoiceProcessingIO open: 16000Hz/1ch full-duplex (AEC=ON; pass --no-aec for SDL)\n");
+            } else {
+                fprintf(stderr, "[sim-audio] VoiceProcessingIO init failed; falling back to SDL2 (NO AEC)\n");
+            }
+        }
+#endif
+        if (!s_vpio_active) {
+            if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
+                if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+                    fprintf(stderr, "[sim-audio] SDL_INIT_AUDIO failed: %s\n", SDL_GetError());
+                } else {
+                    s_sdl_audio_up = true;
+                }
             } else {
                 s_sdl_audio_up = true;
             }
-        } else {
-            s_sdl_audio_up = true;
-        }
 
-        if (s_sdl_audio_up) {
-            SDL_AudioSpec want;
-            SDL_zero(want);
-            want.freq     = ORB_AUDIO_SAMPLE_RATE;
-            want.format   = AUDIO_S16LSB;
-            want.channels = ORB_AUDIO_CHANNELS;
-            want.samples  = 512;
-            want.callback = sdl_play_callback;
+            if (s_sdl_audio_up) {
+                SDL_AudioSpec want;
+                SDL_zero(want);
+                want.freq     = ORB_AUDIO_SAMPLE_RATE;
+                want.format   = AUDIO_S16LSB;
+                want.channels = ORB_AUDIO_CHANNELS;
+                want.samples  = 512;
+                want.callback = sdl_play_callback;
 
-            s_play_dev = SDL_OpenAudioDevice(
-                NULL, 0, &want, &s_play_spec,
-                SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
-            if (s_play_dev == 0) {
-                fprintf(stderr, "[sim-audio] SDL playback device unavailable: %s\n", SDL_GetError());
-            } else {
-                s_play_stream = SDL_NewAudioStream(
-                    AUDIO_S16LSB, ORB_AUDIO_CHANNELS, ORB_AUDIO_SAMPLE_RATE,
-                    s_play_spec.format, s_play_spec.channels, s_play_spec.freq);
-                if (!s_play_stream) {
-                    fprintf(stderr, "[sim-audio] SDL_NewAudioStream(play) failed: %s\n", SDL_GetError());
-                    SDL_CloseAudioDevice(s_play_dev);
-                    s_play_dev = 0;
+                s_play_dev = SDL_OpenAudioDevice(
+                    NULL, 0, &want, &s_play_spec,
+                    SDL_AUDIO_ALLOW_FREQUENCY_CHANGE | SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
+                if (s_play_dev == 0) {
+                    fprintf(stderr, "[sim-audio] SDL playback device unavailable: %s\n", SDL_GetError());
                 } else {
-                    printf("[sim-audio] SDL playback open: hw=%dHz/%uch -> stream=16000Hz/1ch s16le\n",
-                           s_play_spec.freq, s_play_spec.channels);
-                    SDL_PauseAudioDevice(s_play_dev, 0);
+                    s_play_stream = SDL_NewAudioStream(
+                        AUDIO_S16LSB, ORB_AUDIO_CHANNELS, ORB_AUDIO_SAMPLE_RATE,
+                        s_play_spec.format, s_play_spec.channels, s_play_spec.freq);
+                    if (!s_play_stream) {
+                        fprintf(stderr, "[sim-audio] SDL_NewAudioStream(play) failed: %s\n", SDL_GetError());
+                        SDL_CloseAudioDevice(s_play_dev);
+                        s_play_dev = 0;
+                    } else {
+                        printf("[sim-audio] SDL playback open: hw=%dHz/%uch -> stream=16000Hz/1ch s16le%s\n",
+                               s_play_spec.freq, s_play_spec.channels,
+                               s_has_mic_file ? " (mic-file mode)" : " (--no-aec fallback)");
+                        SDL_PauseAudioDevice(s_play_dev, 0);
+                    }
                 }
             }
         }
@@ -698,6 +751,11 @@ void sim_audio_shutdown(void)
     if (!s_inited) return;
 
     orb_audio_mic_stop();
+
+    if (s_vpio_active) {
+        sim_audio_vpio_stop();
+        s_vpio_active = false;
+    }
 
     if (s_play_dev != 0) {
         SDL_CloseAudioDevice(s_play_dev);
@@ -745,7 +803,7 @@ void sim_audio_headless_tick(uint32_t dt_ms)
         if (active) {
             int16_t frame[ORB_AUDIO_FRAME_SAMPLES];
             next_mic_file_frame(frame);
-            deliver_mic_frame(frame);
+            deliver_mic_frame(frame, false);
         }
     }
 }
@@ -841,6 +899,13 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
             return false;
         }
         s_mic_thread_alive = true;
+        return true;
+    }
+
+    if (s_vpio_active) {
+        sim_audio_vpio_set_bypass(!c->enable_aec);
+        printf("[sim-audio] VoiceProcessingIO mic active: 16000Hz/1ch s16le (aec=%s, bypass_vp=%d)\n",
+               c->enable_aec ? "ON" : "BYPASS", c->enable_aec ? 0 : 1);
         return true;
     }
 
@@ -1118,10 +1183,12 @@ bool sim_audio_selftest_to_wav(const char *save_wav_path)
     pthread_mutex_init(&rec.mtx, NULL);
 
     printf("[sim-audio] selftest: recording 3.0s (%zu samples @ 16kHz mono s16le, source=%s)...\n",
-           target_samples, s_has_mic_file ? s_mic_file_path : "macOS SDL microphone");
+           target_samples,
+           s_has_mic_file ? s_mic_file_path
+                          : (s_vpio_active ? "macOS VoiceProcessingIO (AEC)" : "macOS SDL microphone"));
 
     orb_audio_mic_cfg_t cfg = ORB_AUDIO_MIC_CFG_DEFAULT();
-    cfg.enable_aec = false;
+    cfg.enable_aec = s_vpio_active;
     if (!orb_audio_mic_start(&cfg, selftest_mic_cb, &rec)) {
         fprintf(stderr, "[sim-audio] selftest: orb_audio_mic_start failed\n");
         pthread_mutex_destroy(&rec.mtx);

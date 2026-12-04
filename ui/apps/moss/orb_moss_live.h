@@ -34,6 +34,17 @@ typedef struct {
     uint32_t         barge_in_stops;
     uint32_t         interrupted_events;
     uint32_t         watchdog_timeouts;
+    uint32_t         input_speech_started;
+    uint32_t         input_speech_stopped;
+    uint32_t         transcript_revised;
+    uint32_t         barge_in_rejections;
+    uint32_t         speaking_spans;
+    uint64_t         uplink_ready_bytes_sent;
+    uint64_t         uplink_ready_bytes_dropped;
+    uint32_t         uplink_ready_max_gap_ms;
+    uint64_t         uplink_speaking_bytes_sent;
+    uint64_t         uplink_speaking_bytes_dropped;
+    uint32_t         uplink_speaking_max_gap_ms;
     char             last_emotion[24];
     float            last_intensity;
     char             last_user_text[192];

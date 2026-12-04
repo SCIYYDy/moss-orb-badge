@@ -101,6 +101,13 @@ void orb_moss_push_bot_text(const char *text, bool is_final);
  */
 void orb_moss_push_level(float mic, float speaker);
 
+/**
+ * Push server-detected user speech activity (`input.speech.started` / `stopped`).
+ * While MOSS is speaking, shows a subtle mic-reactive outer listening halo without
+ * interrupting the speaking face/mouth animation; fades out cleanly if rejected.
+ */
+void orb_moss_push_user_speaking(bool active);
+
 #ifdef __cplusplus
 }
 #endif

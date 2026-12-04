@@ -450,10 +450,10 @@ static int run_interactive_sdl(bool live_mode, uint16_t web_port)
 static void print_usage(const char *argv0)
 {
     printf("Usage:\n"
-           "  %s [--fake|--live] [--web-port <port>] [--mic-file <wav>] # Interactive 466x466 SDL2 window (default: live)\n"
-           "  %s --script <file> --out <dir> [--fake|--live] [--web-port <port>] [--mic-file <wav>]\n"
-           "                                                            # Headless capture (default: fake; --live for real cloud)\n"
-           "  %s --audio-selftest [--audio-out <wav>] [--mic-file <wav>] # 3s record + WAV + playback test\n",
+           "  %s [--fake|--live] [--no-aec] [--web-port <port>] [--mic-file <wav>] # Interactive 466x466 SDL2 window (default: live, macOS VPIO AEC)\n"
+           "  %s --script <file> --out <dir> [--fake|--live] [--no-aec] [--web-port <port>] [--mic-file <wav>]\n"
+           "                                                                       # Headless capture (default: fake; --live for real cloud)\n"
+           "  %s --audio-selftest [--no-aec] [--audio-out <wav>] [--mic-file <wav>] # 3s record + WAV + playback test\n",
            argv0, argv0, argv0);
 }
 
@@ -478,6 +478,8 @@ int main(int argc, char **argv)
             mode_override = -1;
         } else if (strcmp(argv[i], "--live") == 0) {
             mode_override = 1;
+        } else if (strcmp(argv[i], "--no-aec") == 0) {
+            sim_audio_set_aec_enabled(false);
         } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
             int p = atoi(argv[++i]);
             if (p >= 0 && p <= 65535) web_port = (uint16_t)p;
