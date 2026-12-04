@@ -1,0 +1,102 @@
+# moss-orb-badge Task B (Power, Sleep, Burn-in Protection & Battery UI) Verification Script
+# Run from repo root:
+#   ./sim/build/orb_sim --script sim/scripts/p2_power_capture.txt --out docs/screenshots/p2pre/power
+
+# 1. Boot on Home (100% brightness, 86% normal battery -> clean, no battery badge)
+wait 64
+power_status
+shot 01_home_normal.png
+
+# 2. 30s idle -> dimmed to 30% brightness
+fast_forward 31000
+power_status
+shot 02_home_dimmed_30.png
+
+# 3. 60s total idle -> screen OFF (pure black AMOLED)
+fast_forward 31000
+power_status
+shot 03_home_sleep_off.png
+
+# 4. First touch directly on center MOSS orb (233, 204): MUST ONLY wake, NOT enter MOSS!
+tap 233 204 64
+wait 160
+power_status
+shot 04_home_woken_touch.png
+
+# 5. Face-down -> immediate screen OFF
+key F
+wait 650
+power_status
+shot 05_home_facedown_sleep.png
+
+# 6. Flip back up -> immediate wake
+key F
+wait 650
+power_status
+shot 06_home_flipup_wake.png
+
+# 7. Low battery (<15%) indicator on Home (restrained coral pill at top arc)
+power_battery 12 0 0
+wait 64
+power_status
+shot 07_home_low_battery.png
+
+# 8. Charging indicator on Home (restrained emerald pill with lightning bolt)
+power_battery 68 1 1
+wait 64
+power_status
+shot 08_home_charging.png
+
+# Restore normal 86% battery (pill hides)
+power_battery 86 0 1
+wait 64
+
+# 9. Enter Electronic Frame (pos 1) -> stays awake w/ burn-in shift
+down 360 233
+drag_to 110 233 140
+up
+wait 420
+tap 233 233 64
+wait 420
+power_status
+shot 09_frame_shift_before.png
+
+# 10. Fast-forward 5.2 minutes (2 burn-in hops -> shift = (+4, +2) px, smooth 4s glide complete)
+fast_forward 310000
+power_status
+shot 10_frame_shift_after.png
+
+# 11. SNTP nighttime (23:30) -> Frame brightness drops to 35%
+power_time 23 30 1
+power_status
+shot 11_frame_night_35.png
+
+# 12. 4 hours continuous on without interaction -> Frame auto screen-off
+fast_forward 14410000
+power_status
+shot 12_frame_4h_sleep.png
+
+# 13. Pick up (gentle IMU motion) -> wakes Frame cleanly
+power_pickup
+wait 120
+power_status
+
+# 14. Return Home, enter MOSS, start fake Live call, then face-down -> disconnects MOSS + sleeps
+power_time 14 0 1
+key H
+wait 420
+down 110 233
+drag_to 360 233 140
+up
+wait 420
+tap 233 233 64
+wait 420
+tap 233 210 64
+wait 900
+power_status
+key F
+wait 650
+power_status
+key F
+wait 650
+power_status

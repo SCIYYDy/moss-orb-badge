@@ -13,15 +13,15 @@
 #define KV_MAX_VAL 256
 
 typedef struct {
-    char   key[KV_MAX_KEY];
+    char    key[KV_MAX_KEY];
     uint8_t data[KV_MAX_VAL];
-    size_t len;
-    bool   used;
+    size_t  len;
+    bool    used;
 } kv_entry_t;
 
 static bool      s_headless = false;
 static uint32_t  s_virtual_ms = 0;
-static uint64_t  s_boot_ticks = 0;
+static uint32_t  s_time_scale = 1;
 
 /* Button FIFO */
 static orb_btn_event_t s_btn_q[BTN_QUEUE_CAP];
@@ -34,12 +34,23 @@ static float    s_tilt_y = 0.0f;
 static bool     s_flipped = false;
 static int32_t  s_shake_remain_ms = 0;
 static float    s_shake_phase = 0.0f;
+static int32_t  s_pickup_remain_ms = 0;
+static float    s_pickup_phase = 0.0f;
 
 /* In-memory KV store */
 static kv_entry_t s_kv[KV_MAX_ENTRIES];
-static uint8_t    s_brightness = 100;
 
-/* Audio playback & capture delegated to sim_audio.c (unified 16 kHz SDL2 mixer) */
+/* Simulated display & power state */
+static uint8_t  s_brightness = 100;
+static bool     s_screen_off = false;
+static bool     s_display_dirty = false;
+static orb_power_status_t s_batt = { .percent = 86, .charging = false, .usb_present = true };
+
+/* Simulated SNTP wall-clock override */
+static bool     s_wall_override = false;
+static bool     s_wall_valid = false;
+static int      s_wall_hour = 14;
+static int      s_wall_min = 0;
 
 void sim_platform_shutdown(void)
 {
@@ -50,7 +61,7 @@ void sim_platform_init(bool headless)
 {
     s_headless = headless;
     s_virtual_ms = 0;
-    s_boot_ticks = headless ? 0 : SDL_GetTicks64();
+    s_time_scale = 1;
     s_btn_head = 0;
     s_btn_tail = 0;
     s_tilt_x = 0.0f;
@@ -58,6 +69,21 @@ void sim_platform_init(bool headless)
     s_flipped = false;
     s_shake_remain_ms = 0;
     s_shake_phase = 0.0f;
+    s_pickup_remain_ms = 0;
+    s_pickup_phase = 0.0f;
+    s_brightness = 100;
+    s_screen_off = false;
+    s_display_dirty = true;
+    s_batt.percent = 86;
+    s_batt.charging = false;
+    s_batt.usb_present = true;
+
+    /* Headless scripts default to unsynced daytime clock for 100% deterministic brightness */
+    s_wall_override = headless;
+    s_wall_valid = false;
+    s_wall_hour = 14;
+    s_wall_min = 0;
+
     memset(s_kv, 0, sizeof(s_kv));
     sim_audio_init(headless);
 }
@@ -71,10 +97,18 @@ void sim_platform_advance_ms(uint32_t dt_ms)
 
 void sim_platform_tick(uint32_t dt_ms)
 {
+    if (!s_headless) {
+        s_virtual_ms += dt_ms * s_time_scale;
+    }
     if (s_shake_remain_ms > 0) {
         s_shake_remain_ms -= (int32_t)dt_ms;
         if (s_shake_remain_ms < 0) s_shake_remain_ms = 0;
         s_shake_phase += (float)dt_ms * 0.06f;
+    }
+    if (s_pickup_remain_ms > 0) {
+        s_pickup_remain_ms -= (int32_t)dt_ms;
+        if (s_pickup_remain_ms < 0) s_pickup_remain_ms = 0;
+        s_pickup_phase += (float)dt_ms * 0.04f;
     }
 }
 
@@ -104,9 +138,72 @@ void sim_platform_trigger_shake(void)
     s_shake_phase = 0.0f;
 }
 
+void sim_platform_trigger_pickup(void)
+{
+    s_pickup_remain_ms = 120;
+    s_pickup_phase = 0.0f;
+}
+
 void sim_platform_trigger_flip(void)
 {
     s_flipped = !s_flipped;
+}
+
+uint8_t sim_platform_get_brightness(void)
+{
+    return s_brightness;
+}
+
+bool sim_platform_is_screen_off(void)
+{
+    return s_screen_off;
+}
+
+void sim_platform_set_screen_off(bool off)
+{
+    if (s_screen_off != off) {
+        s_screen_off = off;
+        s_display_dirty = true;
+    }
+}
+
+bool sim_platform_consume_display_dirty(void)
+{
+    bool d = s_display_dirty;
+    s_display_dirty = false;
+    return d;
+}
+
+void sim_platform_set_battery(int percent, bool charging, bool usb_present)
+{
+    if (percent < -1) percent = -1;
+    if (percent > 100) percent = 100;
+    s_batt.percent = percent;
+    s_batt.charging = charging;
+    s_batt.usb_present = usb_present;
+}
+
+void sim_platform_set_wall_time(int hour, int minute, bool valid)
+{
+    s_wall_override = true;
+    s_wall_valid = valid;
+    s_wall_hour = (hour >= 0 && hour <= 23) ? hour : 0;
+    s_wall_min = (minute >= 0 && minute <= 59) ? minute : 0;
+}
+
+void sim_platform_clear_wall_time_override(void)
+{
+    s_wall_override = false;
+}
+
+void sim_platform_set_time_scale(uint32_t scale)
+{
+    s_time_scale = (scale >= 1u && scale <= 100u) ? scale : 1u;
+}
+
+uint32_t sim_platform_get_time_scale(void)
+{
+    return s_time_scale;
 }
 
 /* ---- orb_platform.h Implementation ---- */
@@ -125,6 +222,12 @@ bool orb_platform_imu_read(orb_imu_data_t *out)
         ay += 1.5f * cosf(s_shake_phase * 2.5f);
         gx = 220.0f * sinf(s_shake_phase);
         gy = 180.0f * cosf(s_shake_phase);
+    } else if (s_pickup_remain_ms > 0) {
+        /* Gentle pick-up (~0.42g delta, ~75 deg/s) — wakes without triggering shake/dizzy */
+        ax += 0.32f * sinf(s_pickup_phase * 3.14159f + 0.5f);
+        ay += 0.28f * cosf(s_pickup_phase * 2.0f);
+        gx = 75.0f;
+        gy = 40.0f;
     }
 
     out->ax = ax;
@@ -157,15 +260,24 @@ void orb_platform_play_tone(uint32_t freq_hz, uint32_t duration_ms)
 
 uint32_t orb_platform_uptime_ms(void)
 {
-    if (s_headless) {
-        return s_virtual_ms;
-    }
-    return (uint32_t)(SDL_GetTicks64() - s_boot_ticks);
+    return s_virtual_ms;
 }
 
 bool orb_platform_wall_time(orb_wall_time_t *out)
 {
     if (!out) return false;
+    if (s_wall_override) {
+        memset(out, 0, sizeof(*out));
+        out->year = 2026;
+        out->month = 12;
+        out->day = 4;
+        out->hour = s_wall_hour;
+        out->minute = s_wall_min;
+        out->second = 0;
+        out->valid = s_wall_valid;
+        return s_wall_valid;
+    }
+
     time_t now = time(NULL);
     struct tm tm_local;
     if (!localtime_r(&now, &tm_local)) {
@@ -259,13 +371,15 @@ bool orb_platform_kv_erase(const char *key)
 bool orb_platform_power_read(orb_power_status_t *out)
 {
     if (!out) return false;
-    out->percent = 86;
-    out->charging = false;
-    out->usb_present = true;
+    *out = s_batt;
     return true;
 }
 
 void orb_platform_set_brightness(uint8_t percent)
 {
-    s_brightness = percent > 100 ? 100 : percent;
+    uint8_t clamped = percent > 100 ? 100 : percent;
+    if (s_brightness != clamped) {
+        s_brightness = clamped;
+        s_display_dirty = true;
+    }
 }

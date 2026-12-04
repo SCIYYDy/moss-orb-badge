@@ -1,6 +1,7 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
 #include "orb_platform.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "hourglass/hg_sand.h"
 #include <math.h>
@@ -106,6 +107,7 @@ static void update_ring_progress(void)
 
 static void sync_labels_for_state(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_HOURGLASS, s_h.state == HG_STATE_RUNNING);
     lv_obj_set_style_arc_width(s_h.ring, 8, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(s_h.ring, orb_color_hex(ORB_ACCENT_HOURGLASS_1), LV_PART_INDICATOR);
     lv_obj_set_style_arc_opa(s_h.ring, LV_OPA_COVER, LV_PART_INDICATOR);
@@ -404,6 +406,7 @@ static void hourglass_on_enter(lv_obj_t *parent)
 
 static void hourglass_on_exit(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_HOURGLASS, false);
     hg_sand_deinit(&s_h.sand);
     lv_memzero(&s_h, sizeof(s_h));
 }
@@ -430,6 +433,7 @@ static void hourglass_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
             update_time_label(true);
             update_ring_progress();
             sync_labels_for_state();
+            orb_power_notify_activity(ORB_POWER_ACT_APP);
             orb_feedback(ORB_FB_SUCCESS, s_h.time_lbl);
         }
     }

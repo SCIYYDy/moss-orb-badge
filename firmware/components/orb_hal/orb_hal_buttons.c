@@ -3,13 +3,15 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 
-#define BTN_DEBOUNCE_MS   30
-#define BTN_LONG_PRESS_MS 800
+#define BTN_DEBOUNCE_MS        30
+#define BTN_PWR_LONG_PRESS_MS  3000
+#define BTN_BOOT_LONG_PRESS_MS 800
 
 typedef struct {
     gpio_num_t   gpio;
     orb_btn_id_t id;
     int          active_level;
+    uint32_t     long_press_ms;
     bool         stable_pressed;
     bool         raw_last;
     bool         long_sent;
@@ -28,8 +30,8 @@ static const char *TAG = "orb_hal_btn";
  *           `examples/esp-idf/04_Immersive_block/main/main.c`).
  */
 static btn_state_t s_btns[2] = {
-    { .gpio = ORB_GPIO_BTN_PWR,  .id = ORB_BTN_PWR,  .active_level = 1 },
-    { .gpio = ORB_GPIO_BTN_BOOT, .id = ORB_BTN_BOOT, .active_level = 0 },
+    { .gpio = ORB_GPIO_BTN_PWR,  .id = ORB_BTN_PWR,  .active_level = 1, .long_press_ms = BTN_PWR_LONG_PRESS_MS },
+    { .gpio = ORB_GPIO_BTN_BOOT, .id = ORB_BTN_BOOT, .active_level = 0, .long_press_ms = BTN_BOOT_LONG_PRESS_MS },
 };
 
 static bool s_btns_ready = false;
@@ -112,7 +114,7 @@ bool orb_hal_buttons_poll(orb_btn_event_t *out)
             }
         }
 
-        if (b->stable_pressed && !b->long_sent && (t - b->press_start_ms) >= BTN_LONG_PRESS_MS) {
+        if (b->stable_pressed && !b->long_sent && (t - b->press_start_ms) >= b->long_press_ms) {
             b->long_sent = true;
             out->id = b->id;
             out->type = ORB_BTN_EVT_LONG_PRESS;
@@ -122,4 +124,10 @@ bool orb_hal_buttons_poll(orb_btn_event_t *out)
     }
 
     return false;
+}
+
+bool orb_hal_buttons_pwr_is_pressed(void)
+{
+    if (!s_btns_ready) return false;
+    return gpio_get_level(ORB_GPIO_BTN_PWR) == s_btns[0].active_level;
 }

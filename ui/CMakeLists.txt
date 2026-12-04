@@ -27,6 +27,7 @@ set(ORB_UI_SRCS
     "apps/frame/orb_frame_live.c"
     "fonts/orb_fonts.c"
     "apps/moss/orb_moss_emotion_rules.c"
+    "orb_power.c"
 )
 
 if(ESP_PLATFORM)

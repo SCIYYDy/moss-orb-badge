@@ -40,23 +40,34 @@ esp_err_t orb_hal_display_init(void);
 bool      orb_hal_display_lock(uint32_t timeout_ms);
 void      orb_hal_display_unlock(void);
 esp_err_t orb_hal_display_set_brightness(uint8_t percent);
+esp_err_t orb_hal_display_set_sleep(bool sleep, bool deep_standby);
 
 /* ---- IMU (QMI8658 over shared BSP I2C) ---- */
 esp_err_t orb_hal_imu_init(void);
 bool      orb_hal_imu_read(orb_imu_data_t *out);
+esp_err_t orb_hal_imu_set_low_power_wom(bool enable);
+bool      orb_hal_imu_clear_wom_status(void);
+esp_err_t orb_hal_imu_power_down(void);
 
-/* ---- Power / PMIC (AXP2101 over shared BSP I2C) ---- */
+/* ---- Power / PMIC (AXP2101 over shared BSP I2C) & ESP32-S3 PM ---- */
 esp_err_t orb_hal_power_init(void);
 bool      orb_hal_power_read(orb_power_status_t *out);
+esp_err_t orb_hal_power_configure_pm(void);
+void      orb_hal_power_apply_wifi_ps(bool screen_off);
+void      orb_hal_power_request_screen_off(bool due_to_facedown);
+void      orb_hal_power_request_power_off(void);
+void      orb_hal_power_service_sleep_wait(void);
 
 /* ---- Buttons (GPIO3 PWR + GPIO0 BOOT) ---- */
 esp_err_t orb_hal_buttons_init(void);
 bool      orb_hal_buttons_poll(orb_btn_event_t *out);
+bool      orb_hal_buttons_pwr_is_pressed(void);
 
 /* ---- Audio (ES8311 speaker PA=GPIO46 + ES7210 dual-mic + MIC3 AEC ref) ---- */
 esp_err_t orb_hal_audio_init(void);
 esp_err_t orb_hal_audio_play_tone(uint32_t freq_hz, uint32_t duration_ms);
 esp_err_t orb_hal_audio_read_mic(void *dst, size_t bytes, size_t *bytes_read);
+void      orb_hal_audio_force_pa_off(void);
 
 #ifdef __cplusplus
 }

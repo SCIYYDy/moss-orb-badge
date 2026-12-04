@@ -64,6 +64,7 @@ add_executable(orb_sim
     src/sim_web.c
     src/sim_live_cli.c
     src/sim_fonts.c
+    src/sim_power_cli.c
 )
 
 target_include_directories(orb_sim PRIVATE

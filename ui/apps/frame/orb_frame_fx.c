@@ -125,6 +125,8 @@ struct orb_frame_fx {
     float         t_sec;
     float         tilt_x;
     float         tilt_y;
+    float         burnin_x;
+    float         burnin_y;
 
     /* Performance stats & auto-degrade governor */
     orb_frame_fx_stats_t stats;
@@ -1874,6 +1876,17 @@ static void update_auto_degrade(orb_frame_fx_t *fx, uint32_t total_us)
     }
 }
 
+void orb_frame_fx_set_burnin_offset(orb_frame_fx_t *fx, float dx_px, float dy_px)
+{
+    if (!fx) return;
+    if (dx_px < -12.0f) dx_px = -12.0f;
+    if (dx_px >  12.0f) dx_px =  12.0f;
+    if (dy_px < -12.0f) dy_px = -12.0f;
+    if (dy_px >  12.0f) dy_px =  12.0f;
+    fx->burnin_x = dx_px;
+    fx->burnin_y = dy_px;
+}
+
 void orb_frame_fx_render(orb_frame_fx_t *fx,
                          const uint16_t *src_512,
                          uint16_t *dst_466,
@@ -1896,11 +1909,17 @@ void orb_frame_fx_render(orb_frame_fx_t *fx,
     fx->tilt_x += (imu_tilt_x - fx->tilt_x) * alpha;
     fx->tilt_y += (imu_tilt_y - fx->tilt_y) * alpha;
 
-    /* Fast bypass when master FX toggle is OFF: center 466x466 direct copy */
+    /* Fast bypass when master FX toggle is OFF: center 466x466 direct copy (+ burn-in shift) */
     if (!cfg->enabled) {
+        int bx = SRC_MARGIN + (int)lroundf(fx->burnin_x);
+        int by = SRC_MARGIN + (int)lroundf(fx->burnin_y);
+        if (bx < 0) bx = 0;
+        if (bx > SRC_S - FW) bx = SRC_S - FW;
+        if (by < 0) by = 0;
+        if (by > SRC_S - FH) by = SRC_S - FH;
         for (int y = 0; y < FH; y++) {
             memcpy(dst_466 + (size_t)y * dst_stride_px,
-                   src_512 + (size_t)(y + SRC_MARGIN) * SRC_S + SRC_MARGIN,
+                   src_512 + (size_t)(y + by) * SRC_S + (size_t)bx,
                    FW * sizeof(uint16_t));
         }
         if (draw_strokes_overlay) {
@@ -1927,8 +1946,12 @@ void orb_frame_fx_render(orb_frame_fx_t *fx,
     const bool sheen_on = cfg->sheen.on && (cfg->sheen.strength > 0.005f);
 
     float par_mul = cfg->parallax.on ? cfg->parallax.depth : 0.0f;
-    float ox_f = (float)SRC_MARGIN + fx->tilt_x * -9.0f * par_mul;
-    float oy_f = (float)SRC_MARGIN + fx->tilt_y * -9.0f * par_mul;
+    float ox_f = (float)SRC_MARGIN + fx->tilt_x * -9.0f * par_mul + fx->burnin_x;
+    float oy_f = (float)SRC_MARGIN + fx->tilt_y * -9.0f * par_mul + fx->burnin_y;
+    if (ox_f < 0.0f) ox_f = 0.0f;
+    if (ox_f > (float)(SRC_S - FW)) ox_f = (float)(SRC_S - FW);
+    if (oy_f < 0.0f) oy_f = 0.0f;
+    if (oy_f > (float)(SRC_S - FH)) oy_f = (float)(SRC_S - FH);
     int32_t ox_q8 = (int32_t)lroundf(ox_f * 256.0f);
     int32_t oy_q8 = (int32_t)lroundf(oy_f * 256.0f);
 

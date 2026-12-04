@@ -5,6 +5,7 @@
 #include "orb_theme.h"
 #include "orb_orb_art.h"
 #include "orb_platform.h"
+#include "orb_power.h"
 #include "apps/orb_apps.h"
 #include <math.h>
 #include <stdlib.h>
@@ -48,6 +49,10 @@ typedef struct {
     float           prev_ax, prev_ay, prev_az;
     uint32_t        last_shake_ms;
     uint32_t        last_flip_ms;
+
+    /* Applied burn-in micro-shift on app_host */
+    int32_t         app_shift_x;
+    int32_t         app_shift_y;
 } ui_mgr_t;
 
 static ui_mgr_t s_ui;
@@ -199,6 +204,8 @@ static void finish_exit_to_home(void)
     lv_obj_add_flag(s_ui.app_host, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_ui.back_edge_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_set_pos(s_ui.app_host, 0, 0);
+    s_ui.app_shift_x = 0;
+    s_ui.app_shift_y = 0;
     lv_obj_set_style_opa(s_ui.app_host, LV_OPA_COVER, 0);
 
     lv_obj_remove_flag(s_ui.home_layer, LV_OBJ_FLAG_HIDDEN);
@@ -247,6 +254,8 @@ static void app_enter_ready_cb(lv_anim_t *a)
 {
     (void)a;
     lv_obj_set_pos(s_ui.app_host, 0, 0);
+    s_ui.app_shift_x = 0;
+    s_ui.app_shift_y = 0;
     lv_obj_set_style_opa(s_ui.app_host, LV_OPA_COVER, 0);
     lv_obj_add_flag(s_ui.home_layer, LV_OBJ_FLAG_HIDDEN);
     s_ui.state = UI_STATE_APP;
@@ -376,6 +385,11 @@ static void process_pointer(uint32_t now_ms)
     if (!indev) return;
 
     bool pressed = (lv_indev_get_state(indev) == LV_INDEV_STATE_PRESSED);
+    if (!orb_power_on_pointer(pressed, indev, now_ms)) {
+        s_ui.ptr_was_pressed = false;
+        s_ui.back_dragging = false;
+        return;
+    }
     lv_point_t pt;
     lv_indev_get_point(indev, &pt);
 
@@ -485,11 +499,13 @@ void orb_ui_tick(void)
     if (dt_ms > 200) dt_ms = 200;
     s_ui.last_tick_ms = now_ms;
 
-    /* 1. Poll physical buttons */
+    /* 1. Poll physical buttons (power manager handles wake & PWR 3s power-off) */
     orb_btn_event_t evt;
     while (orb_platform_btn_poll(&evt)) {
-        if (evt.id == ORB_BTN_PWR &&
-            (evt.type == ORB_BTN_EVT_SHORT_CLICK || evt.type == ORB_BTN_EVT_PRESS)) {
+        if (!orb_power_on_button(&evt, now_ms)) {
+            continue;
+        }
+        if (evt.id == ORB_BTN_PWR && evt.type == ORB_BTN_EVT_SHORT_CLICK) {
             if (s_ui.state != UI_STATE_HOME) {
                 orb_ui_go_home(true);
             }
@@ -504,16 +520,40 @@ void orb_ui_tick(void)
     /* 2. Sample IMU & detect tilt/shake/flip */
     update_imu(now_ms);
 
-    /* 3. Process pointer gestures (Home carousel or global right-swipe back) */
+    /* 3. Process pointer gestures (also wakes on tap and swallows first wake touch) */
     process_pointer(now_ms);
 
-    /* 4. Tick Home or active app */
+    /* 4. If already asleep, only check IMU wake and skip UI animations */
+    if (orb_power_is_sleeping()) {
+        orb_power_on_imu(&s_ui.imu, now_ms);
+        orb_power_tick(now_ms);
+        return;
+    }
+
+    /* 5. Tick Home or active app */
     if (s_ui.state == UI_STATE_HOME) {
         orb_launcher_tick(now_ms);
     } else if (s_ui.state == UI_STATE_APP && s_ui.active_idx >= 0 && !s_ui.back_dragging) {
         const orb_app_desc_t *app = s_ui.apps[s_ui.active_idx];
         if (app && app->on_tick) {
             app->on_tick(dt_ms, &s_ui.imu);
+        }
+    }
+
+    /* 6. Update power state machine (face-down sleep, idle dim/sleep, burn-in shift) */
+    orb_power_on_imu(&s_ui.imu, now_ms);
+    orb_power_tick(now_ms);
+
+    /* 7. Apply subtle burn-in micro-shift (+/-2 px) to static app containers (except Frame) */
+    if (!orb_power_is_sleeping() && s_ui.state == UI_STATE_APP && !s_ui.back_dragging) {
+        int32_t sx = 0, sy = 0;
+        if ((orb_power_get_holds() & ORB_POWER_HOLD_FRAME) == 0u) {
+            orb_power_get_ui_shift(&sx, &sy);
+        }
+        if (sx != s_ui.app_shift_x || sy != s_ui.app_shift_y) {
+            s_ui.app_shift_x = sx;
+            s_ui.app_shift_y = sy;
+            lv_obj_set_pos(s_ui.app_host, sx, sy);
         }
     }
 }
@@ -551,6 +591,8 @@ bool orb_ui_init(void)
     lv_obj_set_style_bg_opa(s_ui.back_edge_pill, LV_OPA_60, 0);
     lv_obj_remove_flag(s_ui.back_edge_pill, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_ui.back_edge_pill, LV_OBJ_FLAG_HIDDEN);
+
+    orb_power_init(s_ui.root_scr);
 
     s_ui.last_tick_ms = orb_platform_uptime_ms();
     s_ui.tick_timer = lv_timer_create(ui_timer_cb, 16, NULL);

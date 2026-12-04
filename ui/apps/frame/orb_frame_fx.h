@@ -70,6 +70,9 @@ bool orb_frame_fx_is_rebuilding(const orb_frame_fx_t *fx);
 /** Reset time / tilt smoothing / particles / auto-degrade state (e.g. on new image load). */
 void orb_frame_fx_reset(orb_frame_fx_t *fx);
 
+/** Set smooth AMOLED burn-in pixel shift offset in source pixels (clamped to [-12, +12]). */
+void orb_frame_fx_set_burnin_offset(orb_frame_fx_t *fx, float dx_px, float dy_px);
+
 /**
  * Render one 466x466 RGB565 frame from 512x512 RGB565 source `src_512` into `dst_466`.
  * `dst_stride_px` is the row stride of `dst_466` in uint16_t pixels (typically 466).

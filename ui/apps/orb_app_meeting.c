@@ -1,5 +1,6 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "meeting/orb_meeting.h"
 
@@ -578,6 +579,10 @@ static void apply_ui_state(orb_meeting_state_t next)
     orb_meeting_state_t prev = s_mt.state;
     s_mt.state = next;
     orb_app_set_back_gesture_enabled(next != ORB_MEETING_STATE_SUMMARY);
+    bool keep_awake = (next == ORB_MEETING_STATE_RECORDING ||
+                       next == ORB_MEETING_STATE_RECONNECTING ||
+                       next == ORB_MEETING_STATE_GENERATING);
+    orb_power_hold(ORB_POWER_HOLD_MEETING, keep_awake);
 
     lv_obj_add_flag(s_mt.page_idle, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_mt.page_live, LV_OBJ_FLAG_HIDDEN);
@@ -1488,6 +1493,7 @@ static void meeting_on_enter(lv_obj_t *parent)
 
 static void meeting_on_exit(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_MEETING, false);
     const orb_meeting_backend_t *be = orb_meeting_get_backend();
     if (be == &orb_meeting_fake_backend) {
         orb_meeting_fake_reset();

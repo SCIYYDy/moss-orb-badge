@@ -1,22 +1,48 @@
 #include "orb_hal.h"
+#include "orb_power.h"
 #include "bsp/esp-bsp.h"
+#include "driver/gpio.h"
 #include "driver/i2c_master.h"
+#include "driver/rtc_io.h"
 #include "esp_log.h"
+#include "esp_pm.h"
+#include "esp_sleep.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
 
 /*
  * AXP2101 register reference:
  * Waveshare `examples/esp-idf/01_AXP2101/main/axp2101_registers.h`
  */
-#define AXP2101_I2C_ADDR         0x34
-#define AXP2101_CHIP_ID_EXPECTED 0x4A
-#define AXP2101_REG_STATUS1      0x00
-#define AXP2101_REG_STATUS2      0x01
-#define AXP2101_REG_IC_TYPE      0x03
-#define AXP2101_REG_BAT_PERCENT  0xA4
+#define AXP2101_I2C_ADDR         0x34u
+#define AXP2101_CHIP_ID_EXPECTED 0x4Au
+#define AXP2101_REG_STATUS1      0x00u
+#define AXP2101_REG_STATUS2      0x01u
+#define AXP2101_REG_IC_TYPE      0x03u
+#define AXP2101_REG_COMMON_CFG   0x10u /* bit 0 = POWER_OFF (volatile software shutdown) */
+#define AXP2101_REG_BAT_PERCENT  0xA4u
+
+#define WAKE_BIT_TOUCH (1u << 0)
+#define WAKE_BIT_IMU   (1u << 1)
+#define WAKE_BIT_PWR   (1u << 2)
 
 static const char *TAG = "orb_hal_pwr";
 static i2c_master_dev_handle_t s_axp_dev = NULL;
 static bool                    s_pwr_ready = false;
+
+#if CONFIG_PM_ENABLE
+static esp_pm_lock_handle_t    s_no_ls_lock = NULL;
+static bool                    s_no_ls_held = false;
+#endif
+
+static SemaphoreHandle_t       s_ctrl_sem = NULL;
+static SemaphoreHandle_t       s_wake_sem = NULL;
+static volatile bool           s_req_sleep = false;
+static volatile bool           s_req_facedown = false;
+static volatile bool           s_req_poweroff = false;
+static volatile uint32_t       s_wake_bits = 0;
 
 static esp_err_t axp_read_reg(uint8_t reg, uint8_t *val)
 {
@@ -24,8 +50,143 @@ static esp_err_t axp_read_reg(uint8_t reg, uint8_t *val)
     return i2c_master_transmit_receive(s_axp_dev, &reg, 1, val, 1, 50);
 }
 
+static esp_err_t axp_write_reg(uint8_t reg, uint8_t val)
+{
+    if (!s_axp_dev) return ESP_ERR_INVALID_STATE;
+    uint8_t buf[2] = { reg, val };
+    return i2c_master_transmit(s_axp_dev, buf, sizeof(buf), 50);
+}
+
+static void IRAM_ATTR wake_gpio_isr(void *arg)
+{
+    uint32_t bit = (uint32_t)(uintptr_t)arg;
+    s_wake_bits |= bit;
+
+    if (bit == WAKE_BIT_TOUCH) {
+        gpio_intr_disable(BSP_LCD_TOUCH_INT);
+    } else if (bit == WAKE_BIT_IMU) {
+        gpio_intr_disable(ORB_GPIO_IMU_INT1);
+    } else if (bit == WAKE_BIT_PWR) {
+        gpio_intr_disable(ORB_GPIO_BTN_PWR);
+    }
+
+    if (s_wake_sem) {
+        BaseType_t hpw = pdFALSE;
+        xSemaphoreGiveFromISR(s_wake_sem, &hpw);
+        if (hpw) portYIELD_FROM_ISR();
+    }
+}
+
+static void pm_set_no_light_sleep(bool hold)
+{
+#if CONFIG_PM_ENABLE
+    if (!s_no_ls_lock) return;
+    if (hold && !s_no_ls_held) {
+        if (esp_pm_lock_acquire(s_no_ls_lock) == ESP_OK) {
+            s_no_ls_held = true;
+        }
+    } else if (!hold && s_no_ls_held) {
+        if (esp_pm_lock_release(s_no_ls_lock) == ESP_OK) {
+            s_no_ls_held = false;
+        }
+    }
+#else
+    (void)hold;
+#endif
+}
+
+static void arm_wake_gpios(bool enable)
+{
+    if (enable) {
+        esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
+            ESP_LOGW(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
+        }
+
+        s_wake_bits = 0;
+
+        /* CST9217 Touch INT (GPIO11, active-low) */
+        gpio_set_intr_type(BSP_LCD_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+        gpio_isr_handler_add(BSP_LCD_TOUCH_INT, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_TOUCH);
+        gpio_wakeup_enable(BSP_LCD_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
+        gpio_intr_enable(BSP_LCD_TOUCH_INT);
+
+        /* QMI8658 IMU INT1 WoM (GPIO21, active-high) */
+        gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+        gpio_isr_handler_add(ORB_GPIO_IMU_INT1, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_IMU);
+        gpio_wakeup_enable(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+        gpio_intr_enable(ORB_GPIO_IMU_INT1);
+
+        /* PWR button (GPIO3, active-high) */
+        gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_HIGH_LEVEL);
+        gpio_isr_handler_add(ORB_GPIO_BTN_PWR, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_PWR);
+        gpio_wakeup_enable(ORB_GPIO_BTN_PWR, GPIO_INTR_HIGH_LEVEL);
+        gpio_intr_enable(ORB_GPIO_BTN_PWR);
+
+        (void)esp_sleep_enable_gpio_wakeup();
+    } else {
+        gpio_intr_disable(BSP_LCD_TOUCH_INT);
+        gpio_intr_disable(ORB_GPIO_IMU_INT1);
+        gpio_intr_disable(ORB_GPIO_BTN_PWR);
+        gpio_isr_handler_remove(BSP_LCD_TOUCH_INT);
+        gpio_isr_handler_remove(ORB_GPIO_IMU_INT1);
+        gpio_isr_handler_remove(ORB_GPIO_BTN_PWR);
+        gpio_wakeup_disable(BSP_LCD_TOUCH_INT);
+        gpio_wakeup_disable(ORB_GPIO_IMU_INT1);
+        gpio_wakeup_disable(ORB_GPIO_BTN_PWR);
+        gpio_set_intr_type(BSP_LCD_TOUCH_INT, GPIO_INTR_DISABLE);
+        gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_DISABLE);
+        gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_DISABLE);
+    }
+}
+
+esp_err_t orb_hal_power_configure_pm(void)
+{
+    if (!s_ctrl_sem) s_ctrl_sem = xSemaphoreCreateBinary();
+    if (!s_wake_sem) s_wake_sem = xSemaphoreCreateBinary();
+
+#if CONFIG_PM_ENABLE
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz       = 240,
+        .min_freq_mhz       = 80,
+        .light_sleep_enable = true,
+    };
+    esp_err_t err = esp_pm_configure(&pm_cfg);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_pm_configure(80..240MHz, light_sleep) failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    if (!s_no_ls_lock) {
+        err = esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "orb_screen_on", &s_no_ls_lock);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "esp_pm_lock_create failed: %s", esp_err_to_name(err));
+            return err;
+        }
+    }
+    pm_set_no_light_sleep(true);
+    ESP_LOGI(TAG, "ESP32-S3 PM configured: DFS 80-240 MHz + tickless auto light sleep (gated by screen)");
+    return ESP_OK;
+#else
+    ESP_LOGW(TAG, "CONFIG_PM_ENABLE is disabled");
+    return ESP_ERR_NOT_SUPPORTED;
+#endif
+}
+
+void orb_hal_power_apply_wifi_ps(bool screen_off)
+{
+    wifi_ps_type_t ps = screen_off ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+    esp_err_t err = esp_wifi_set_ps(ps);
+    if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
+        ESP_LOGD(TAG, "esp_wifi_set_ps(%d): %s", (int)ps, esp_err_to_name(err));
+    }
+}
+
 esp_err_t orb_hal_power_init(void)
 {
+    if (!s_ctrl_sem) s_ctrl_sem = xSemaphoreCreateBinary();
+    if (!s_wake_sem) s_wake_sem = xSemaphoreCreateBinary();
+
     if (s_pwr_ready) {
         return ESP_OK;
     }
@@ -55,12 +216,6 @@ esp_err_t orb_hal_power_init(void)
     }
 
     ESP_LOGI(TAG, "AXP2101 detected (IC_TYPE=0x%02X, expected 0x%02X)", chip_id, AXP2101_CHIP_ID_EXPECTED);
-
-    /*
-     * TODO(hardware): Verify power rail voltages (ALDO/BLDO/DLDO for AMOLED & audio),
-     * charge current/termination limits, ADC fuel-gauge enable (REG 0x30), and
-     * PWRON key IRQ routing against `01_AXP2101/main/port_axp2101.cpp` on real hardware.
-     */
     s_pwr_ready = true;
     return ESP_OK;
 }
@@ -90,4 +245,152 @@ bool orb_hal_power_read(orb_power_status_t *out)
         out->percent = (int)pct;
     }
     return true;
+}
+
+void orb_hal_power_request_screen_off(bool due_to_facedown)
+{
+    s_req_facedown = due_to_facedown;
+    s_req_sleep = true;
+    if (s_ctrl_sem) {
+        xSemaphoreGive(s_ctrl_sem);
+    }
+}
+
+void orb_hal_power_request_power_off(void)
+{
+    s_req_poweroff = true;
+    if (s_ctrl_sem) {
+        xSemaphoreGive(s_ctrl_sem);
+    }
+}
+
+static void execute_power_off_sequence(void)
+{
+    ESP_LOGI(TAG, "Executing PWR 3s shutdown sequence...");
+
+    /* Wait up to 2 s for PWR button release to prevent instant ext1 re-wake */
+    for (int i = 0; i < 40 && orb_hal_buttons_pwr_is_pressed(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+
+    (void)orb_hal_display_set_sleep(true, true); /* CO5300 DISPOFF + SLPIN + DSTBON */
+    orb_hal_audio_force_pa_off();
+    (void)orb_hal_imu_power_down();
+    (void)esp_wifi_stop();
+
+    /*
+     * Strategy (detailed in docs/power.md):
+     *   - Primary on battery: AXP2101 software shutdown (REG 0x10 bit 0 = 1) cuts all
+     *     DCDC/LDO rails (~30-50 uA total standby; physical PWR button wakes via PWRON).
+     *   - Fallback (USB attached, AXP2101 absent, or if rails stay powered): ESP32-S3
+     *     Deep Sleep with ext1 wakeup on GPIO3 (RTC_GPIO3, active-high, pull-down).
+     */
+    orb_power_status_t st = { .percent = -1, .charging = false, .usb_present = false };
+    bool have_axp = orb_hal_power_read(&st);
+    if (have_axp && !st.usb_present) {
+        uint8_t cfg = 0;
+        if (axp_read_reg(AXP2101_REG_COMMON_CFG, &cfg) == ESP_OK) {
+            ESP_LOGI(TAG, "Issuing AXP2101 software power-off (REG 0x10 |= 0x01)");
+            (void)axp_write_reg(AXP2101_REG_COMMON_CFG, (uint8_t)(cfg | 0x01u));
+            vTaskDelay(pdMS_TO_TICKS(150));
+        }
+    }
+
+    ESP_LOGI(TAG, "Entering ESP32-S3 Deep Sleep (wake source: ext1 GPIO%d ANY_HIGH)", ORB_GPIO_BTN_PWR);
+    (void)rtc_gpio_init(ORB_GPIO_BTN_PWR);
+    (void)rtc_gpio_set_direction(ORB_GPIO_BTN_PWR, RTC_GPIO_MODE_INPUT_ONLY);
+    (void)rtc_gpio_pullup_dis(ORB_GPIO_BTN_PWR);
+    (void)rtc_gpio_pulldown_en(ORB_GPIO_BTN_PWR);
+    (void)esp_sleep_enable_ext1_wakeup_io(1ULL << ORB_GPIO_BTN_PWR, ESP_EXT1_WAKEUP_ANY_HIGH);
+    esp_deep_sleep_start();
+}
+
+static void execute_screen_off_sleep_cycle(bool facedown)
+{
+    /* Allow LVGL task one beat to flush the black wake_shield before pausing */
+    vTaskDelay(pdMS_TO_TICKS(35));
+
+    (void)orb_hal_display_set_sleep(true, false);
+    orb_hal_audio_force_pa_off();
+    (void)orb_hal_imu_set_low_power_wom(true);
+    orb_hal_power_apply_wifi_ps(true);
+
+    /* Clear any stale wake semaphore token before arming wake GPIOs */
+    if (s_wake_sem) {
+        (void)xSemaphoreTake(s_wake_sem, 0);
+    }
+
+    orb_power_activity_t wake_src = ORB_POWER_ACT_TOUCH;
+
+    for (;;) {
+        arm_wake_gpios(true);
+        pm_set_no_light_sleep(false); /* Tickless idle now enters automatic light sleep */
+
+        if (s_wake_sem) {
+            (void)xSemaphoreTake(s_wake_sem, portMAX_DELAY);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(200));
+        }
+
+        pm_set_no_light_sleep(true);
+        uint32_t bits = s_wake_bits;
+        arm_wake_gpios(false);
+
+        if ((bits & WAKE_BIT_PWR) != 0u) {
+            wake_src = ORB_POWER_ACT_BUTTON;
+            break;
+        }
+        if ((bits & WAKE_BIT_TOUCH) != 0u) {
+            wake_src = ORB_POWER_ACT_TOUCH;
+            break;
+        }
+        if ((bits & WAKE_BIT_IMU) != 0u) {
+            (void)orb_hal_imu_clear_wom_status();
+            if (facedown) {
+                /* When face-down, ignore desk bumps; only wake once flipped away from face-down */
+                orb_imu_data_t sample;
+                if (orb_hal_imu_read(&sample) && sample.valid && sample.az < -0.55f) {
+                    continue;
+                }
+                wake_src = ORB_POWER_ACT_FLIP_UP;
+            } else {
+                wake_src = ORB_POWER_ACT_IMU_MOTION;
+            }
+            break;
+        }
+        break;
+    }
+
+    /* Restore active peripherals */
+    orb_hal_power_apply_wifi_ps(false);
+    (void)orb_hal_imu_set_low_power_wom(false);
+    (void)orb_hal_display_set_sleep(false, false);
+
+    if (orb_hal_display_lock(1000)) {
+        orb_power_wake(wake_src);
+        orb_hal_display_unlock();
+    }
+}
+
+void orb_hal_power_service_sleep_wait(void)
+{
+    if (!s_ctrl_sem) {
+        vTaskDelay(pdMS_TO_TICKS(1000));
+        return;
+    }
+
+    (void)xSemaphoreTake(s_ctrl_sem, pdMS_TO_TICKS(1000));
+
+    if (s_req_poweroff) {
+        s_req_poweroff = false;
+        s_req_sleep = false;
+        execute_power_off_sequence();
+        return;
+    }
+
+    if (s_req_sleep) {
+        bool fd = s_req_facedown;
+        s_req_sleep = false;
+        execute_screen_off_sleep_cycle(fd);
+    }
 }

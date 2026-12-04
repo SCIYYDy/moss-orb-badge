@@ -4,13 +4,18 @@
 #include "orb_theme.h"
 #include "orb_orb_art.h"
 #include "orb_platform.h"
+#include "orb_power.h"
 #include <math.h>
+#include <stdio.h>
 #include <stdlib.h>
 
 #define LAUNCHER_ORB_CY      204
 #define LAUNCHER_TITLE_Y     312
 #define LAUNCHER_HINT_Y      360
 #define LAUNCHER_DOTS_Y      424
+#define LAUNCHER_BATT_Y      34
+#define LAUNCHER_BATT_W      108
+#define LAUNCHER_BATT_H      28
 #define LAUNCHER_SLIDE_STRIDE 340
 
 typedef struct {
@@ -29,6 +34,20 @@ typedef struct {
 
     lv_obj_t *dots_row;
     lv_obj_t *dots[ORB_MAX_APPS];
+
+    /* Restrained top-arc battery indicator (only shown on <15% low battery or charging) */
+    lv_obj_t *batt_pill;
+    lv_obj_t *batt_body;
+    lv_obj_t *batt_cap;
+    lv_obj_t *batt_fill;
+    lv_obj_t *batt_bolt;
+    lv_obj_t *batt_lbl;
+    int32_t   batt_last_pct;
+    int8_t    batt_last_mode; /* 0=hidden, 1=low, 2=charging */
+
+    /* Burn-in micro-shift for static launcher elements */
+    int32_t   shift_x;
+    int32_t   shift_y;
 
     orb_launcher_select_cb_t on_select;
 
@@ -111,10 +130,11 @@ static void update_dots(uint32_t active_idx, float transition_t, uint32_t target
         if (i + 1 < n) total_w += gap;
     }
 
-    int32_t x = (ORB_SCREEN_W - total_w) / 2;
+    int32_t x = (ORB_SCREEN_W - total_w) / 2 + s_l.shift_x;
+    int32_t y = LAUNCHER_DOTS_Y + s_l.shift_y;
     for (uint32_t i = 0; i < n; i++) {
         lv_obj_t *d = s_l.dots[i];
-        lv_obj_set_pos(d, x, LAUNCHER_DOTS_Y);
+        lv_obj_set_pos(d, x, y);
         lv_obj_set_size(d, widths[i], 10);
 
         float opa_f = 0.26f;
@@ -169,8 +189,8 @@ static void apply_layout(int32_t offset_px)
     lv_obj_set_style_opa(s_l.hero_curr, curr_opa, 0);
 
     /* Current title */
-    int32_t title_dx = (int32_t)lroundf((float)offset_px * 0.42f);
-    lv_obj_set_pos(s_l.title_curr, title_dx, LAUNCHER_TITLE_Y);
+    int32_t title_dx = (int32_t)lroundf((float)offset_px * 0.42f) + s_l.shift_x;
+    lv_obj_set_pos(s_l.title_curr, title_dx, LAUNCHER_TITLE_Y + s_l.shift_y);
     float title_curr_opa = 1.0f - progress * 1.45f;
     if (title_curr_opa < 0.0f) title_curr_opa = 0.0f;
     lv_obj_set_style_text_opa(s_l.title_curr, (lv_opa_t)lroundf(title_curr_opa * 255.0f), 0);
@@ -277,6 +297,76 @@ static void animate_to_offset(int32_t target_px, bool commit)
     lv_anim_start(&a);
 }
 
+static void update_battery_indicator(uint32_t now_ms, bool force)
+{
+    if (!s_l.batt_pill) return;
+
+    orb_power_status_t st;
+    int8_t mode = 0; /* 0 = hidden (normal 15..100%), 1 = low (<15%), 2 = charging */
+    int32_t pct = -1;
+
+    if (orb_power_get_battery(&st)) {
+        pct = st.percent;
+        if (st.charging) {
+            mode = 2;
+        } else if (st.percent >= 0 && st.percent < ORB_POWER_LOW_BATT_PERCENT) {
+            mode = 1;
+        }
+    }
+
+    if (force || mode != s_l.batt_last_mode || pct != s_l.batt_last_pct) {
+        s_l.batt_last_mode = mode;
+        s_l.batt_last_pct = pct;
+
+        if (mode == 0) {
+            lv_obj_add_flag(s_l.batt_pill, LV_OBJ_FLAG_HIDDEN);
+            return;
+        }
+
+        lv_obj_remove_flag(s_l.batt_pill, LV_OBJ_FLAG_HIDDEN);
+        char buf[16];
+        if (mode == 1) {
+            /* Restrained warm coral low-battery pill */
+            lv_obj_set_style_bg_color(s_l.batt_pill, orb_color_hex(0x1E0D10), 0);
+            lv_obj_set_style_border_color(s_l.batt_pill, orb_color_hex(0xFF5A65), 0);
+            lv_obj_set_style_border_opa(s_l.batt_pill, 128, 0);
+            lv_obj_set_style_text_color(s_l.batt_lbl, orb_color_hex(0xFF8A94), 0);
+            lv_obj_remove_flag(s_l.batt_body, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_l.batt_cap, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_l.batt_bolt, LV_OBJ_FLAG_HIDDEN);
+
+            int32_t fill_w = (pct * 14 + 50) / 100;
+            if (fill_w < 2) fill_w = 2;
+            if (fill_w > 14) fill_w = 14;
+            lv_obj_set_width(s_l.batt_fill, fill_w);
+            lv_obj_set_style_bg_color(s_l.batt_fill, orb_color_hex(0xFF5A65), 0);
+            snprintf(buf, sizeof(buf), "%d%%", (int)pct);
+        } else {
+            /* Restrained emerald charging pill */
+            lv_obj_set_style_bg_color(s_l.batt_pill, orb_color_hex(0x0B1D16), 0);
+            lv_obj_set_style_border_color(s_l.batt_pill, orb_color_hex(0x34D399), 0);
+            lv_obj_set_style_border_opa(s_l.batt_pill, 120, 0);
+            lv_obj_set_style_text_color(s_l.batt_lbl, orb_color_hex(0x6EE7B7), 0);
+            lv_obj_add_flag(s_l.batt_body, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_l.batt_cap, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_remove_flag(s_l.batt_bolt, LV_OBJ_FLAG_HIDDEN);
+            if (pct >= 0) {
+                snprintf(buf, sizeof(buf), "%d%%", (int)pct);
+            } else {
+                snprintf(buf, sizeof(buf), "充电");
+            }
+        }
+        lv_label_set_text(s_l.batt_lbl, buf);
+    }
+
+    /* Gentle breathing opacity on charging bolt / low-battery fill */
+    if (mode == 2 && s_l.batt_bolt) {
+        float phase = (float)(now_ms % 2200u) / 2200.0f;
+        lv_opa_t opa = (lv_opa_t)(165 + (int32_t)lroundf(90.0f * (0.5f + 0.5f * sinf(phase * 6.2831853f))));
+        lv_obj_set_style_line_opa(s_l.batt_bolt, opa, 0);
+    }
+}
+
 void orb_launcher_create(lv_obj_t *parent, orb_launcher_select_cb_t on_select)
 {
     lv_memzero(&s_l, sizeof(s_l));
@@ -345,14 +435,90 @@ void orb_launcher_create(lv_obj_t *parent, orb_launcher_select_cb_t on_select)
         lv_obj_remove_flag(s_l.dots[i], LV_OBJ_FLAG_CLICKABLE);
     }
 
+    /* Restrained top-arc battery indicator (hidden unless <15% or charging) */
+    s_l.batt_last_pct = -2;
+    s_l.batt_last_mode = -1;
+    s_l.batt_pill = lv_obj_create(parent);
+    orb_theme_style_clean(s_l.batt_pill);
+    lv_obj_set_size(s_l.batt_pill, LAUNCHER_BATT_W, LAUNCHER_BATT_H);
+    lv_obj_set_pos(s_l.batt_pill, (ORB_SCREEN_W - LAUNCHER_BATT_W) / 2, LAUNCHER_BATT_Y);
+    lv_obj_set_style_radius(s_l.batt_pill, ORB_RADIUS_PILL, 0);
+    lv_obj_set_style_bg_opa(s_l.batt_pill, 224, 0);
+    lv_obj_set_style_border_width(s_l.batt_pill, 1, 0);
+    lv_obj_remove_flag(s_l.batt_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_l.batt_pill, LV_OBJ_FLAG_HIDDEN);
+
+    s_l.batt_body = lv_obj_create(s_l.batt_pill);
+    orb_theme_style_clean(s_l.batt_body);
+    lv_obj_set_size(s_l.batt_body, 18, 10);
+    lv_obj_set_pos(s_l.batt_body, 14, 9);
+    lv_obj_set_style_radius(s_l.batt_body, 2, 0);
+    lv_obj_set_style_bg_opa(s_l.batt_body, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(s_l.batt_body, 1, 0);
+    lv_obj_set_style_border_color(s_l.batt_body, orb_color_hex(0xFF7A85), 0);
+    lv_obj_set_style_border_opa(s_l.batt_body, 210, 0);
+    lv_obj_remove_flag(s_l.batt_body, LV_OBJ_FLAG_CLICKABLE);
+
+    s_l.batt_fill = lv_obj_create(s_l.batt_body);
+    orb_theme_style_clean(s_l.batt_fill);
+    lv_obj_set_size(s_l.batt_fill, 3, 6);
+    lv_obj_set_pos(s_l.batt_fill, 1, 1);
+    lv_obj_set_style_radius(s_l.batt_fill, 1, 0);
+    lv_obj_set_style_bg_opa(s_l.batt_fill, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(s_l.batt_fill, LV_OBJ_FLAG_CLICKABLE);
+
+    s_l.batt_cap = lv_obj_create(s_l.batt_pill);
+    orb_theme_style_clean(s_l.batt_cap);
+    lv_obj_set_size(s_l.batt_cap, 2, 4);
+    lv_obj_set_pos(s_l.batt_cap, 33, 12);
+    lv_obj_set_style_radius(s_l.batt_cap, 1, 0);
+    lv_obj_set_style_bg_color(s_l.batt_cap, orb_color_hex(0xFF7A85), 0);
+    lv_obj_set_style_bg_opa(s_l.batt_cap, 200, 0);
+    lv_obj_remove_flag(s_l.batt_cap, LV_OBJ_FLAG_CLICKABLE);
+
+    static const lv_point_precise_t bolt_pts[4] = {
+        { 24, 6 }, { 18, 15 }, { 25, 15 }, { 19, 22 }
+    };
+    s_l.batt_bolt = lv_line_create(s_l.batt_pill);
+    lv_line_set_points(s_l.batt_bolt, bolt_pts, 4);
+    lv_obj_set_style_line_width(s_l.batt_bolt, 2, 0);
+    lv_obj_set_style_line_color(s_l.batt_bolt, orb_color_hex(0x34D399), 0);
+    lv_obj_set_style_line_rounded(s_l.batt_bolt, true, 0);
+    lv_obj_add_flag(s_l.batt_bolt, LV_OBJ_FLAG_HIDDEN);
+
+    s_l.batt_lbl = lv_label_create(s_l.batt_pill);
+    lv_obj_set_width(s_l.batt_lbl, 60);
+    lv_obj_set_pos(s_l.batt_lbl, 38, 3);
+    lv_obj_set_style_text_align(s_l.batt_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_l.batt_lbl, ORB_FONT_BODY, 0);
+    lv_label_set_text(s_l.batt_lbl, "");
+
     bind_static_neighbors();
     apply_layout(0);
+    update_battery_indicator(0, true);
 }
 
 void orb_launcher_tick(uint32_t now_ms)
 {
     if (!s_l.root || lv_obj_has_flag(s_l.root, LV_OBJ_FLAG_HIDDEN)) {
         return;
+    }
+
+    /* Update restrained battery/charging pill */
+    update_battery_indicator(now_ms, false);
+
+    /* Apply subtle burn-in pixel shift (+/-2 px) to static Home elements */
+    if (!s_l.dragging && !s_l.animating && s_l.drag_offset == 0) {
+        int32_t sx = 0, sy = 0;
+        orb_power_get_ui_shift(&sx, &sy);
+        if (sx != s_l.shift_x || sy != s_l.shift_y) {
+            s_l.shift_x = sx;
+            s_l.shift_y = sy;
+            lv_obj_set_pos(s_l.title_curr, sx, LAUNCHER_TITLE_Y + sy);
+            lv_obj_set_pos(s_l.hint_label, sx, LAUNCHER_HINT_Y + sy);
+            lv_obj_set_pos(s_l.batt_pill, (ORB_SCREEN_W - LAUNCHER_BATT_W) / 2 + sx, LAUNCHER_BATT_Y + sy);
+            update_dots(s_l.current_idx, 0.0f, s_l.current_idx);
+        }
     }
 
     /* Gentle localized breathing float when idle (only touches hero orb y) */

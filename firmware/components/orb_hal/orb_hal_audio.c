@@ -1104,6 +1104,20 @@ bool orb_audio_pa_is_enabled(void)
     return s_pa_enabled;
 }
 
+void orb_hal_audio_force_pa_off(void)
+{
+    if (s_play_mtx && xSemaphoreTake(s_play_mtx, pdMS_TO_TICKS(100)) == pdTRUE) {
+        s_play_head  = 0;
+        s_play_tail  = 0;
+        s_play_count = 0;
+        s_sfx_pos    = s_sfx_len;
+        s_play_rms   = 0.0f;
+        xSemaphoreGive(s_play_mtx);
+    }
+    gpio_set_level(BSP_POWER_AMP_IO, 0);
+    s_pa_enabled = false;
+}
+
 /* ---- Hardware Bring-Up Self-Test (Serial Command: `audio_selftest` / `selftest`) ---- */
 
 typedef struct {

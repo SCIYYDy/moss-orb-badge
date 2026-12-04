@@ -1,5 +1,6 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "moss/orb_moss.h"
 #include "moss/orb_moss_face.h"
@@ -272,6 +273,9 @@ void orb_moss_push_state(orb_moss_state_t state)
         orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
     }
 
+    bool live_active = (state != ORB_MOSS_STATE_IDLE && state != ORB_MOSS_STATE_ERROR);
+    orb_power_hold(ORB_POWER_HOLD_MOSS, live_active);
+
     update_status_hint();
 }
 
@@ -377,6 +381,27 @@ static void create_subtitle_label(subtitle_slot_t *slot, lv_obj_t *parent,
     lv_label_set_text(slot->lbl, "");
 }
 
+static void moss_on_power_sleep(void *user_ctx)
+{
+    (void)user_ctx;
+    if (!s_m.active) return;
+    /* Always disconnect MOSS Live on screen-off to avoid idle billing */
+    const orb_moss_backend_t *be = orb_moss_get_backend();
+    if (s_m.state != ORB_MOSS_STATE_IDLE && s_m.state != ORB_MOSS_STATE_ERROR) {
+        if (be && be->stop) {
+            be->stop(be->ctx);
+        }
+        s_m.state = ORB_MOSS_STATE_IDLE;
+        s_m.inactivity_ms = 0;
+        if (s_m.face) {
+            orb_moss_face_set_state(s_m.face, ORB_MOSS_STATE_IDLE);
+            orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
+        }
+        update_status_hint();
+    }
+    orb_power_hold(ORB_POWER_HOLD_MOSS, false);
+}
+
 static void moss_on_enter(lv_obj_t *parent)
 {
     lv_memzero(&s_m, sizeof(s_m));
@@ -407,11 +432,14 @@ static void moss_on_enter(lv_obj_t *parent)
     lv_obj_set_style_text_font(s_m.status_lbl, ORB_FONT_BODY, 0);
     lv_obj_remove_flag(s_m.status_lbl, LV_OBJ_FLAG_CLICKABLE);
 
+    orb_power_register_sleep_cb(moss_on_power_sleep, NULL);
     update_status_hint();
 }
 
 static void moss_on_exit(void)
 {
+    orb_power_unregister_sleep_cb(moss_on_power_sleep);
+    orb_power_hold(ORB_POWER_HOLD_MOSS, false);
     /* Always disconnect active Live session on exit to prevent idle billing */
     const orb_moss_backend_t *be = orb_moss_get_backend();
     if (s_m.state != ORB_MOSS_STATE_IDLE && be && be->stop) {
@@ -501,6 +529,7 @@ static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
             s_m.intensity = 0.65f;
             orb_moss_face_set_state(s_m.face, ORB_MOSS_STATE_IDLE);
             orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
+            orb_power_hold(ORB_POWER_HOLD_MOSS, false);
             if (!s_m.sleeping && s_m.dizzy_remain_ms == 0) {
                 apply_expression(MOSS_TRANSITION_MS);
             }

@@ -196,6 +196,7 @@ void app_main(void)
     if (orb_net_init() != ORB_NET_OK) {
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
+    orb_hal_power_apply_wifi_ps(false);
 
     mount_font_assets();
 
@@ -225,8 +226,8 @@ void app_main(void)
 
     log_mem_snapshot("boot_after_ui");
 
-    /* UI timers and display refresh run inside esp_lv_adapter task */
+    /* UI timers and display refresh run inside esp_lv_adapter task; main services sleep/wake */
     while (true) {
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        orb_hal_power_service_sleep_wait();
     }
 }

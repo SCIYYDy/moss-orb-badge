@@ -14,6 +14,9 @@ idf_component_register(
         waveshare__qmi8658
         driver
         esp_timer
+        esp_pm
+        esp_wifi
+        esp_lcd
         nvs_flash
         fatfs
         wear_levelling

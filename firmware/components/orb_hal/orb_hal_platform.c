@@ -1,5 +1,6 @@
 #include "orb_hal.h"
 #include "orb_platform.h"
+#include "orb_power.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -9,6 +10,22 @@
 
 static const char *TAG = "orb_hal";
 static const char *ORB_NVS_NS = "orb";
+
+static void hal_on_screen_off(bool due_to_facedown)
+{
+    orb_hal_power_request_screen_off(due_to_facedown);
+}
+
+static void hal_on_power_off(void)
+{
+    orb_hal_power_request_power_off();
+}
+
+static const orb_power_platform_ops_t s_hal_power_ops = {
+    .on_screen_off = hal_on_screen_off,
+    .on_screen_on  = NULL, /* Hardware already restored before orb_power_wake() */
+    .on_power_off  = hal_on_power_off,
+};
 
 esp_err_t orb_hal_init(void)
 {
@@ -42,6 +59,9 @@ esp_err_t orb_hal_init(void)
     if (orb_hal_audio_init() != ESP_OK) {
         ESP_LOGW(TAG, "Continuing without audio codecs");
     }
+
+    (void)orb_hal_power_configure_pm();
+    orb_power_set_platform_ops(&s_hal_power_ops);
 
     return ESP_OK;
 }

@@ -8,6 +8,7 @@
 #include "sim_png.h"
 #include "sim_net_cli.h"
 #include "sim_live_cli.h"
+#include "sim_power_cli.h"
 
 #include <SDL.h>
 #include <ctype.h>
@@ -99,6 +100,7 @@ static void init_lvgl_common(bool live_mode, uint16_t web_port)
         exit(1);
     }
 
+    sim_power_cli_init();
     sim_live_init(live_mode, web_port);
     sim_live_lvgl_unlock();
 }
@@ -271,6 +273,8 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             }
         } else if (sim_live_cli_handle_script(cmd, p, headless_step_ms)) {
             /* handled */
+        } else if (sim_power_cli_handle_script(cmd, p, headless_step_ms)) {
+            /* handled */
         } else if (sim_fonts_handle_script(cmd, p)) {
             sim_live_lvgl_lock(UINT32_MAX);
             lv_timer_handler();
@@ -332,6 +336,10 @@ static int run_interactive_sdl(bool live_mode, uint16_t web_port)
            "  H                : PWR key (Home)\n"
            "  B                : BOOT key\n"
            "  M                : Toggle feedback mute\n"
+           "  T                : Toggle 10x power/idle time scale\n"
+           "  L                : Cycle battery (normal / 12%% low / charging)\n"
+           "  K                : Toggle SNTP night time (23:00 / 14:00)\n"
+           "  U                : Simulate IMU pick-up wake\n"
            "  P                : Save screenshot to sim_shot.png\n"
            "  Esc              : Quit\n");
 
@@ -381,7 +389,9 @@ static int run_interactive_sdl(bool live_mode, uint16_t web_port)
                         break;
                     default:
                         sim_live_lvgl_lock(UINT32_MAX);
-                        (void)sim_net_cli_handle_key((int)ev.key.keysym.sym);
+                        if (!sim_net_cli_handle_key((int)ev.key.keysym.sym)) {
+                            (void)sim_power_cli_handle_key((int)ev.key.keysym.sym);
+                        }
                         sim_live_lvgl_unlock();
                         break;
                 }
@@ -406,7 +416,7 @@ static int run_interactive_sdl(bool live_mode, uint16_t web_port)
         lv_timer_handler();
         sim_live_lvgl_unlock();
 
-        if (s_fb_dirty) {
+        if (s_fb_dirty || sim_platform_consume_display_dirty()) {
             s_fb_dirty = false;
             sim_apply_circle_mask_argb(s_panel_fb, s_argb_buf, SIM_W, SIM_H);
             SDL_UpdateTexture(tex, NULL, s_argb_buf, SIM_W * (int)sizeof(uint32_t));

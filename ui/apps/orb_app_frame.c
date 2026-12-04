@@ -3,6 +3,7 @@
 #include "orb_orb_art.h"
 #include "orb_platform.h"
 #include "orb_platform_fs.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "media/orb_media.h"
 #include "apps/frame/orb_frame.h"
@@ -1468,6 +1469,10 @@ static void render_current_frame(uint32_t dt_ms, float tx, float ty)
                                         ? &s_f.cur_stroke
                                         : NULL;
 
+    float shift_x = 0.0f, shift_y = 0.0f;
+    orb_power_get_frame_shift(&shift_x, &shift_y);
+    orb_frame_fx_set_burnin_offset(s_f.fx, shift_x, shift_y);
+
     uint32_t stride_px = s_f.canvas_buf->header.stride / (uint32_t)sizeof(uint16_t);
     orb_frame_fx_render(s_f.fx,
                         src,
@@ -1526,12 +1531,14 @@ static void frame_on_enter(lv_obj_t *parent)
     build_error_toast(parent);
 
     /* Render initial living frame immediately (pure view: zero controls visible) */
+    orb_power_hold(ORB_POWER_HOLD_FRAME, true);
     enter_state(FRAME_STATE_VIEW);
     render_current_frame(16u, 0.0f, 0.0f);
 }
 
 static void frame_on_exit(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_FRAME, false);
     if (s_f.state == FRAME_STATE_RECORDING ||
         s_f.state == FRAME_STATE_RECOGNIZING ||
         s_f.state == FRAME_STATE_GENERATING) {

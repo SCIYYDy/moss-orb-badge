@@ -1,6 +1,7 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
 #include "orb_platform.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "snake/snake_engine.h"
 #include <stdio.h>
@@ -60,6 +61,7 @@ static void update_hud_scores(void)
 
 static void sync_overlays(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_SNAKE, s_s.state == SNAKE_STATE_PLAYING);
     lv_obj_add_flag(s_s.ready_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_s.pause_card, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_s.over_card, LV_OBJ_FLAG_HIDDEN);
@@ -297,6 +299,7 @@ static void snake_on_enter(lv_obj_t *parent)
 
 static void snake_on_exit(void)
 {
+    orb_power_hold(ORB_POWER_HOLD_SNAKE, false);
     snake_engine_deinit(&s_s.eng);
     lv_memzero(&s_s, sizeof(s_s));
 }
