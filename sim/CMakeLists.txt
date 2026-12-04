@@ -164,3 +164,64 @@ target_link_libraries(test_moss_emotion_rules PRIVATE lvgl Threads::Threads m)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(test_moss_emotion_rules PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
+# Offline C unit tests & CTest registration (P2 Task A)
+enable_testing()
+add_test(NAME orb_media COMMAND test_orb_media WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+add_executable(test_svc_live
+    tests/test_svc_live.c
+    tests/mock_orb_net.c
+    ../svc/svc_live.c
+)
+target_include_directories(test_svc_live PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_svc_live PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_svc_live PRIVATE ${CJSON_LIBRARIES} Threads::Threads m)
+target_compile_definitions(test_svc_live PRIVATE ORB_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_svc_live PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME svc_live COMMAND test_svc_live WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+add_executable(test_svc_asr_rt
+    tests/test_svc_asr_rt.c
+    tests/mock_orb_net.c
+    ../svc/svc_asr_rt.c
+    ../svc/svc_base64.c
+)
+target_include_directories(test_svc_asr_rt PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_svc_asr_rt PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_svc_asr_rt PRIVATE ${CJSON_LIBRARIES} m)
+target_compile_definitions(test_svc_asr_rt PRIVATE ORB_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_svc_asr_rt PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME svc_asr_rt COMMAND test_svc_asr_rt WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+add_executable(test_ribbon_v5
+    tests/test_ribbon_v5.c
+    ../ui/media/orb_media.c
+    src/sim_fs.c
+)
+target_include_directories(test_ribbon_v5 PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/frame"
+)
+target_link_libraries(test_ribbon_v5 PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_ribbon_v5 PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME ribbon_v5 COMMAND test_ribbon_v5 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# Register Task D emotion-rule tests with CTest (must follow enable_testing)
+add_test(NAME moss_emotion_rules COMMAND test_moss_emotion_rules WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

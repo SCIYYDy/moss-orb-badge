@@ -1,0 +1,261 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - p2pre
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # Fail firmware job if static internal DIRAM usage exceeds this percentage (docs/memory-budget.md)
+  DIRAM_MAX_PCT: "75.0"
+
+jobs:
+  firmware:
+    name: Firmware (ESP32-S3 / IDF v5.5.5)
+    runs-on: ubuntu-latest
+    container:
+      image: espressif/idf:v5.5.5
+    env:
+      IDF_COMPONENT_CACHE_PATH: ${{ github.workspace }}/.cache/idf-components
+      IDF_CCACHE_ENABLE: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_MAXSIZE: "512M"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure git safe.directory inside container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Cache IDF managed components
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.IDF_COMPONENT_CACHE_PATH }}
+            firmware/managed_components
+          key: idf-v5.5.5-components-${{ hashFiles('firmware/dependencies.lock', 'firmware/**/idf_component.yml') }}
+          restore-keys: |
+            idf-v5.5.5-components-
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: idf-v5.5.5-ccache-${{ github.ref_name }}-${{ github.sha }}
+          restore-keys: |
+            idf-v5.5.5-ccache-${{ github.ref_name }}-
+            idf-v5.5.5-ccache-
+
+      - name: Build ESP32-S3 firmware (with 1 retry for component registry hiccups)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${IDF_COMPONENT_CACHE_PATH}" "${CCACHE_DIR}"
+          . /opt/esp/idf/export.sh
+          cd firmware
+          if ! idf.py build; then
+            echo "::warning::idf.py build failed on attempt 1 (possibly transient IDF component registry empty JSON); clearing empty cache files and retrying once..."
+            find "${IDF_COMPONENT_CACHE_PATH}" -type f -size 0 -delete 2>/dev/null || true
+            sleep 10
+            idf.py build
+          fi
+
+      - name: Check DIRAM budget and write size summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /opt/esp/idf/export.sh
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          max_pct = float(os.environ.get("DIRAM_MAX_PCT", "75.0"))
+          map_file = Path("firmware/build/orb_badge.map")
+          if not map_file.is_file():
+              print("::error::Missing firmware/build/orb_badge.map")
+              sys.exit(1)
+
+          table_txt = subprocess.check_output(
+              [sys.executable, "-m", "esp_idf_size", str(map_file)],
+              text=True,
+          )
+          size_json = json.loads(
+              subprocess.check_output(
+                  [sys.executable, "-m", "esp_idf_size", "--format", "json", str(map_file)],
+                  text=True,
+              )
+          )
+
+          used_diram = int(size_json["used_diram"])
+          diram_total = int(size_json["diram_total"])
+          diram_remain = int(size_json["diram_remain"])
+          diram_pct = float(size_json["used_diram_ratio"]) * 100.0
+          flash_code = int(size_json["flash_code"])
+          flash_rodata = int(size_json["flash_rodata"])
+          total_size = int(size_json["total_size"])
+
+          def fmt_bin(p: str) -> str:
+              fp = Path(p)
+              return f"{fp.stat().st_size:,} B ({fp.stat().st_size / 1024:.1f} KiB)" if fp.is_file() else "missing"
+
+          status_badge = "PASS" if diram_pct <= max_pct else "FAIL"
+          summary_md = f"""## Firmware Size Summary (ESP32-S3)
+
+          | Metric | Value | Notes |
+          | --- | ---: | --- |
+          | **DIRAM Used** | **{used_diram:,} / {diram_total:,} B ({diram_pct:.2f}%)** | Threshold: `<= {max_pct:.1f}%` (**{status_badge}**) |
+          | DIRAM Remain | {diram_remain:,} B | `.text={size_json['diram_text']:,}`, `.data={size_json['diram_data']:,}`, `.bss={size_json['diram_bss']:,}`, `.vectors={size_json['diram_vectors']:,}` |
+          | Flash Code (`.text`) | {flash_code:,} B | |
+          | Flash Data (`.rodata`) | {flash_rodata:,} B | |
+          | Total Image Size | {total_size:,} B | |
+          | `orb_badge.bin` | {fmt_bin('firmware/build/orb_badge.bin')} | `ota_0` partition: 3.5 MiB |
+          | `assets.bin` | {fmt_bin('firmware/build/assets.bin')} | `assets` partition: 2.0 MiB |
+          | `bootloader.bin` | {fmt_bin('firmware/build/bootloader/bootloader.bin')} | |
+          | `partition-table.bin` | {fmt_bin('firmware/build/partition_table/partition-table.bin')} | |
+
+          <details>
+          <summary>Full <code>idf.py size</code> table</summary>
+
+          ```text
+          {table_txt.strip()}
+          ```
+          </details>
+          """
+
+          print(table_txt)
+          print(f"DIRAM usage: {used_diram:,} / {diram_total:,} B ({diram_pct:.2f}%), threshold <= {max_pct:.1f}%")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as sf:
+                  sf.write(summary_md + "\n")
+
+          if diram_pct > max_pct:
+              print(f"::error::Static DIRAM usage {diram_pct:.2f}% exceeds limit {max_pct:.1f}%!")
+              sys.exit(1)
+          PY
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: firmware-esp32s3
+          if-no-files-found: error
+          retention-days: 14
+          path: |
+            firmware/build/orb_badge.bin
+            firmware/build/assets.bin
+            firmware/build/bootloader/bootloader.bin
+            firmware/build/partition_table/partition-table.bin
+            firmware/build/flash_args
+
+  simulator:
+    # Runs on macos-latest (Apple Silicon) to match the project's primary simulator platform,
+    # Homebrew /opt/homebrew include paths (sim/CMakeLists.txt), AppleClang, and cJSON/libwebsockets bottles.
+    name: Simulator, Unit Tests & Headless Screenshots (macOS)
+    runs-on: macos-latest
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_CLEANUP: "1"
+      HOMEBREW_NO_ENV_HINTS: "1"
+      SDL_VIDEODRIVER: dummy
+      SDL_AUDIODRIVER: dummy
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Homebrew downloads
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: ${{ runner.os }}-${{ runner.arch }}-brew-sim-v1
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-brew-sim-
+
+      - name: Install simulator dependencies via Homebrew
+        run: |
+          brew install cmake ninja pkg-config sdl2 libpng libwebsockets cjson jpeg-turbo
+
+      - name: Cache LVGL v9.5.0 source tree
+        id: cache-lvgl
+        uses: actions/cache@v4
+        with:
+          path: .cache/lvgl-9.5.0
+          key: lvgl-src-v9.5.0
+
+      - name: Fetch LVGL v9.5.0 if not cached
+        if: steps.cache-lvgl.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p .cache/lvgl-9.5.0
+          curl -fLsS --retry 3 --retry-delay 5 \
+            https://github.com/lvgl/lvgl/archive/refs/tags/v9.5.0.tar.gz \
+            | tar -xz --strip-components=1 -C .cache/lvgl-9.5.0
+
+      - name: Configure and build simulator + unit tests
+        run: |
+          cmake -G Ninja -B sim/build sim \
+            -DORB_LVGL_DIR="${{ github.workspace }}/.cache/lvgl-9.5.0"
+          cmake --build sim/build -j
+
+      - name: Run C unit tests (ctest)
+        run: |
+          ctest --test-dir sim/build --output-on-failure -V
+
+      - name: Run all non-net headless screenshot scripts (offline fake backend)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf ci-screenshots
+          mkdir -p ci-screenshots
+
+          ran=0
+          total_png=0
+          for script in sim/scripts/*.txt; do
+            name="$(basename "$script" .txt)"
+            case "$name" in
+              *net*)
+                echo "Skipping net script: $script"
+                continue
+                ;;
+            esac
+            echo "=== Running $script ==="
+            out_dir="ci-screenshots/$name"
+            ./sim/build/orb_sim --fake --script "$script" --out "$out_dir"
+            cnt="$(find "$out_dir" -maxdepth 1 -name '*.png' | wc -l | tr -d ' ')"
+            if [ "$cnt" -eq 0 ]; then
+              echo "::error::Script $script produced 0 screenshots!"
+              exit 1
+            fi
+            ran=$((ran + 1))
+            total_png=$((total_png + cnt))
+          done
+
+          echo "Completed $ran non-net screenshot scripts ($total_png PNGs total)."
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "## Simulator Unit Tests & Headless Screenshots"
+              echo ""
+              echo "- **Unit tests**: \`ctest\` passed (all offline C suites)"
+              echo "- **Headless scripts**: $ran non-net scripts completed, **$total_png PNGs** archived"
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload headless screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-screenshots
+          if-no-files-found: error
+          retention-days: 14
+          path: ci-screenshots/

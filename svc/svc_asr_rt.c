@@ -1,4 +1,5 @@
 #include "svc_asr_rt.h"
+#include "svc_asr_rt_internal.h"
 #include "svc_base64.h"
 #include "orb_platform_net.h"
 
@@ -6,6 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define ASR_RT_MAX_TRACKED_SEGS 32
+
+typedef struct {
+    bool     used;
+    bool     finalized;
+    int      last_revision;
+    uint32_t touch_seq;
+    char     segment_id[32];
+} asr_seg_track_t;
 
 struct svc_asr_rt {
     orb_ws_t              *ws;
@@ -22,10 +33,63 @@ struct svc_asr_rt {
     int    done_seg_count;
     double done_duration_s;
 
+    /* Per-segment revision & finalization tracker (allocated in PSRAM with struct) */
+    asr_seg_track_t segs[ASR_RT_MAX_TRACKED_SEGS];
+    uint32_t        seg_touch_seq;
+
     /* 50ms PCM staging buffer */
     uint8_t pcm_buf[SVC_ASR_RT_CHUNK_BYTES];
     size_t  pcm_len;
 };
+
+static asr_seg_track_t *asr_find_or_alloc_seg(svc_asr_rt_t *asr, const char *segment_id)
+{
+    if (!asr || !segment_id || !segment_id[0]) return NULL;
+
+    int free_idx = -1;
+    for (int i = 0; i < ASR_RT_MAX_TRACKED_SEGS; i++) {
+        if (asr->segs[i].used) {
+            if (strcmp(asr->segs[i].segment_id, segment_id) == 0) {
+                asr->segs[i].touch_seq = ++asr->seg_touch_seq;
+                return &asr->segs[i];
+            }
+        } else if (free_idx < 0) {
+            free_idx = i;
+        }
+    }
+
+    int slot = free_idx;
+    if (slot < 0) {
+        /* Evict oldest finalized segment first; fall back to oldest slot overall */
+        int best_fin = -1;
+        int best_any = 0;
+        for (int i = 0; i < ASR_RT_MAX_TRACKED_SEGS; i++) {
+            if (asr->segs[i].touch_seq < asr->segs[best_any].touch_seq) {
+                best_any = i;
+            }
+            if (asr->segs[i].finalized &&
+                (best_fin < 0 || asr->segs[i].touch_seq < asr->segs[best_fin].touch_seq)) {
+                best_fin = i;
+            }
+        }
+        slot = (best_fin >= 0) ? best_fin : best_any;
+    }
+
+    asr_seg_track_t *tr = &asr->segs[slot];
+    memset(tr, 0, sizeof(*tr));
+    tr->used = true;
+    tr->finalized = false;
+    tr->last_revision = -1;
+    tr->touch_seq = ++asr->seg_touch_seq;
+    snprintf(tr->segment_id, sizeof(tr->segment_id), "%s", segment_id);
+    return tr;
+}
+
+const char *svc_asr_rt_stop_payload(void)
+{
+    /* CRITICAL (docs/api-notes.md §2.2): session.stop MUST NOT include event_id! */
+    return "{\"type\":\"session.stop\"}";
+}
 
 static int send_audio_chunk(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
 {
@@ -56,6 +120,102 @@ static int send_audio_chunk(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
     return rc;
 }
 
+void svc_asr_rt_handle_text_event(svc_asr_rt_t *asr, const char *json, size_t len)
+{
+    if (!asr || !json || len == 0) return;
+
+    cJSON *root = cJSON_ParseWithLength(json, len);
+    if (!root) return;
+
+    const cJSON *jtype = cJSON_GetObjectItemCaseSensitive(root, "type");
+    const char *kind = (cJSON_IsString(jtype) && jtype->valuestring) ? jtype->valuestring : "";
+
+    if (strcmp(kind, "session.created") == 0) {
+        const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
+        const cJSON *jtid = cJSON_GetObjectItemCaseSensitive(root, "task_id");
+        if (cJSON_IsString(jsid) && jsid->valuestring) {
+            snprintf(asr->session_id, sizeof(asr->session_id), "%s", jsid->valuestring);
+        }
+        if (cJSON_IsString(jtid) && jtid->valuestring) {
+            snprintf(asr->task_id, sizeof(asr->task_id), "%s", jtid->valuestring);
+        }
+        asr->ready = true;
+        if (asr->cbs.on_ready) {
+            asr->cbs.on_ready(asr->session_id, asr->task_id, asr->user_data);
+        }
+    } else if (strcmp(kind, "transcript.segment.partial") == 0 ||
+               strcmp(kind, "transcript.segment.done") == 0) {
+        svc_asr_segment_t seg;
+        memset(&seg, 0, sizeof(seg));
+        seg.is_final = (strcmp(kind, "transcript.segment.done") == 0);
+
+        const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "segment_id");
+        const cJSON *jrev = cJSON_GetObjectItemCaseSensitive(root, "revision");
+        const cJSON *jstart = cJSON_GetObjectItemCaseSensitive(root, "start");
+        const cJSON *jend = cJSON_GetObjectItemCaseSensitive(root, "end");
+        const cJSON *jspk = cJSON_GetObjectItemCaseSensitive(root, "speaker");
+        const cJSON *jspk_st = cJSON_GetObjectItemCaseSensitive(root, "speaker_status");
+        const cJSON *jtxt = cJSON_GetObjectItemCaseSensitive(root, "text");
+
+        if (cJSON_IsString(jsid) && jsid->valuestring) {
+            snprintf(seg.segment_id, sizeof(seg.segment_id), "%s", jsid->valuestring);
+        }
+        bool has_rev = cJSON_IsNumber(jrev);
+        if (has_rev) seg.revision = jrev->valueint;
+        if (cJSON_IsNumber(jstart)) seg.start_s = jstart->valuedouble;
+        if (cJSON_IsNumber(jend)) seg.end_s = jend->valuedouble;
+        if (cJSON_IsString(jspk) && jspk->valuestring) {
+            snprintf(seg.speaker, sizeof(seg.speaker), "%s", jspk->valuestring);
+        }
+        if (cJSON_IsString(jspk_st) && jspk_st->valuestring) {
+            snprintf(seg.speaker_status, sizeof(seg.speaker_status), "%s", jspk_st->valuestring);
+        }
+        seg.text = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+
+        bool accept = true;
+        asr_seg_track_t *tr = asr_find_or_alloc_seg(asr, seg.segment_id);
+        if (tr) {
+            if (!seg.is_final) {
+                /* Partial updates must be strictly newer and never follow done */
+                if (tr->finalized || (has_rev && seg.revision <= tr->last_revision)) {
+                    accept = false;
+                } else if (has_rev) {
+                    tr->last_revision = seg.revision;
+                }
+            } else {
+                /* Done always overwrites prior partials and locks the segment */
+                tr->finalized = true;
+                if (has_rev && seg.revision > tr->last_revision) {
+                    tr->last_revision = seg.revision;
+                }
+            }
+        }
+
+        if (accept && asr->cbs.on_segment) {
+            asr->cbs.on_segment(&seg, asr->user_data);
+        }
+    } else if (strcmp(kind, "transcript.done") == 0) {
+        const cJSON *jcnt = cJSON_GetObjectItemCaseSensitive(root, "segment_count");
+        const cJSON *jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_seconds");
+        if (cJSON_IsNumber(jcnt)) asr->done_seg_count = jcnt->valueint;
+        if (cJSON_IsNumber(jdur)) asr->done_duration_s = jdur->valuedouble;
+    } else if (strcmp(kind, "session.completed") == 0) {
+        asr->completed = true;
+        if (asr->cbs.on_completed) {
+            asr->cbs.on_completed(asr->done_seg_count, asr->done_duration_s, asr->user_data);
+        }
+    } else if (strcmp(kind, "error") == 0) {
+        const cJSON *jcode = cJSON_GetObjectItemCaseSensitive(root, "code");
+        const cJSON *jmsg = cJSON_GetObjectItemCaseSensitive(root, "message");
+        const char *code = (cJSON_IsString(jcode) && jcode->valuestring) ? jcode->valuestring : "error";
+        const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
+        if (asr->cbs.on_error) {
+            asr->cbs.on_error(code, msg, asr->user_data);
+        }
+    }
+    cJSON_Delete(root);
+}
+
 static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_data)
 {
     (void)ws;
@@ -63,80 +223,11 @@ static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_
     if (!asr || !evt) return;
 
     switch (evt->type) {
-        case ORB_WS_EVT_TEXT: {
-            if (!evt->data || evt->len == 0) break;
-            cJSON *root = cJSON_ParseWithLength((const char *)evt->data, evt->len);
-            if (!root) break;
-
-            const cJSON *jtype = cJSON_GetObjectItemCaseSensitive(root, "type");
-            const char *kind = (cJSON_IsString(jtype) && jtype->valuestring) ? jtype->valuestring : "";
-
-            if (strcmp(kind, "session.created") == 0) {
-                const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "session_id");
-                const cJSON *jtid = cJSON_GetObjectItemCaseSensitive(root, "task_id");
-                if (cJSON_IsString(jsid) && jsid->valuestring) {
-                    snprintf(asr->session_id, sizeof(asr->session_id), "%s", jsid->valuestring);
-                }
-                if (cJSON_IsString(jtid) && jtid->valuestring) {
-                    snprintf(asr->task_id, sizeof(asr->task_id), "%s", jtid->valuestring);
-                }
-                asr->ready = true;
-                if (asr->cbs.on_ready) {
-                    asr->cbs.on_ready(asr->session_id, asr->task_id, asr->user_data);
-                }
-            } else if (strcmp(kind, "transcript.segment.partial") == 0 ||
-                       strcmp(kind, "transcript.segment.done") == 0) {
-                svc_asr_segment_t seg;
-                memset(&seg, 0, sizeof(seg));
-                seg.is_final = (strcmp(kind, "transcript.segment.done") == 0);
-
-                const cJSON *jsid = cJSON_GetObjectItemCaseSensitive(root, "segment_id");
-                const cJSON *jrev = cJSON_GetObjectItemCaseSensitive(root, "revision");
-                const cJSON *jstart = cJSON_GetObjectItemCaseSensitive(root, "start");
-                const cJSON *jend = cJSON_GetObjectItemCaseSensitive(root, "end");
-                const cJSON *jspk = cJSON_GetObjectItemCaseSensitive(root, "speaker");
-                const cJSON *jspk_st = cJSON_GetObjectItemCaseSensitive(root, "speaker_status");
-                const cJSON *jtxt = cJSON_GetObjectItemCaseSensitive(root, "text");
-
-                if (cJSON_IsString(jsid) && jsid->valuestring) {
-                    snprintf(seg.segment_id, sizeof(seg.segment_id), "%s", jsid->valuestring);
-                }
-                if (cJSON_IsNumber(jrev)) seg.revision = jrev->valueint;
-                if (cJSON_IsNumber(jstart)) seg.start_s = jstart->valuedouble;
-                if (cJSON_IsNumber(jend)) seg.end_s = jend->valuedouble;
-                if (cJSON_IsString(jspk) && jspk->valuestring) {
-                    snprintf(seg.speaker, sizeof(seg.speaker), "%s", jspk->valuestring);
-                }
-                if (cJSON_IsString(jspk_st) && jspk_st->valuestring) {
-                    snprintf(seg.speaker_status, sizeof(seg.speaker_status), "%s", jspk_st->valuestring);
-                }
-                seg.text = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
-
-                if (asr->cbs.on_segment) {
-                    asr->cbs.on_segment(&seg, asr->user_data);
-                }
-            } else if (strcmp(kind, "transcript.done") == 0) {
-                const cJSON *jcnt = cJSON_GetObjectItemCaseSensitive(root, "segment_count");
-                const cJSON *jdur = cJSON_GetObjectItemCaseSensitive(root, "duration_seconds");
-                if (cJSON_IsNumber(jcnt)) asr->done_seg_count = jcnt->valueint;
-                if (cJSON_IsNumber(jdur)) asr->done_duration_s = jdur->valuedouble;
-            } else if (strcmp(kind, "session.completed") == 0) {
-                asr->completed = true;
-                if (asr->cbs.on_completed) {
-                    asr->cbs.on_completed(asr->done_seg_count, asr->done_duration_s, asr->user_data);
-                }
-            } else if (strcmp(kind, "error") == 0) {
-                const cJSON *jcode = cJSON_GetObjectItemCaseSensitive(root, "code");
-                const cJSON *jmsg = cJSON_GetObjectItemCaseSensitive(root, "message");
-                const char *code = (cJSON_IsString(jcode) && jcode->valuestring) ? jcode->valuestring : "error";
-                const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
-                if (asr->cbs.on_error) {
-                    asr->cbs.on_error(code, msg, asr->user_data);
-                }
+        case ORB_WS_EVT_TEXT:
+            if (evt->data && evt->len > 0) {
+                svc_asr_rt_handle_text_event(asr, (const char *)evt->data, evt->len);
             }
-            cJSON_Delete(root);
             break;
-        }
 
         case ORB_WS_EVT_ERROR:
             if (asr->cbs.on_error) {
@@ -264,8 +355,7 @@ int svc_asr_rt_stop(svc_asr_rt_t *asr)
         if (rc != ORB_NET_OK) return rc;
     }
 
-    /* CRITICAL (docs/api-notes.md §2.2): session.stop MUST NOT include event_id! */
-    static const char *stop_msg = "{\"type\":\"session.stop\"}";
+    const char *stop_msg = svc_asr_rt_stop_payload();
     return orb_ws_send_text(asr->ws, stop_msg, strlen(stop_msg));
 }
 

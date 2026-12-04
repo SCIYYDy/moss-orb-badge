@@ -1,4 +1,5 @@
 #include "svc_live.h"
+#include "svc_live_internal.h"
 #include "orb_platform_net.h"
 
 #include "cJSON.h"
@@ -140,6 +141,44 @@ const char *svc_live_emotion_name(svc_live_emotion_t emo)
         case SVC_EMO_SLEEPY:    return "sleepy";
         case SVC_EMO_LOVE:      return "love";
         default:                return "neutral";
+    }
+}
+
+void svc_live_parse_emotion_args(const char *args_json,
+                                 svc_live_emotion_t *out_emo,
+                                 char *out_emo_str,
+                                 size_t out_emo_str_cap,
+                                 float *out_intensity)
+{
+    const char *emo_str = "neutral";
+    float intensity = 0.5f;
+
+    cJSON *args_obj = (args_json && args_json[0]) ? cJSON_Parse(args_json) : NULL;
+    if (args_obj) {
+        const cJSON *je = cJSON_GetObjectItemCaseSensitive(args_obj, "emotion");
+        const cJSON *ji = cJSON_GetObjectItemCaseSensitive(args_obj, "intensity");
+        if (cJSON_IsString(je) && je->valuestring && je->valuestring[0]) {
+            emo_str = je->valuestring;
+        }
+        if (cJSON_IsNumber(ji)) {
+            intensity = (float)ji->valuedouble;
+        }
+    }
+    if (intensity < 0.0f) intensity = 0.0f;
+    if (intensity > 1.0f) intensity = 1.0f;
+
+    if (out_emo) {
+        *out_emo = svc_live_parse_emotion(emo_str);
+    }
+    if (out_emo_str && out_emo_str_cap > 0) {
+        snprintf(out_emo_str, out_emo_str_cap, "%s", emo_str);
+    }
+    if (out_intensity) {
+        *out_intensity = intensity;
+    }
+
+    if (args_obj) {
+        cJSON_Delete(args_obj);
     }
 }
 
@@ -509,22 +548,15 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
         if (call_id && !call_already_handled(live, call_id)) {
             mark_call_handled(live, call_id);
-            const char *emo_str = "neutral";
+            svc_live_emotion_t emo = SVC_EMO_NEUTRAL;
+            char emo_str[32];
             float intensity = 0.5f;
-            cJSON *args_obj = (cJSON_IsString(jargs) && jargs->valuestring)
-                              ? cJSON_Parse(jargs->valuestring)
-                              : NULL;
-            if (args_obj) {
-                const cJSON *je = cJSON_GetObjectItemCaseSensitive(args_obj, "emotion");
-                const cJSON *ji = cJSON_GetObjectItemCaseSensitive(args_obj, "intensity");
-                if (cJSON_IsString(je) && je->valuestring) emo_str = je->valuestring;
-                if (cJSON_IsNumber(ji)) intensity = (float)ji->valuedouble;
-            }
-            if (intensity < 0.0f) intensity = 0.0f;
-            if (intensity > 1.0f) intensity = 1.0f;
+            const char *args_raw = (cJSON_IsString(jargs) && jargs->valuestring)
+                                   ? jargs->valuestring : NULL;
+            svc_live_parse_emotion_args(args_raw, &emo, emo_str, sizeof(emo_str), &intensity);
 
             if (strcmp(name, "set_emotion") == 0 && live->cbs.on_emotion) {
-                live->cbs.on_emotion(svc_live_parse_emotion(emo_str), emo_str, intensity, live->user_data);
+                live->cbs.on_emotion(emo, emo_str, intensity, live->user_data);
             }
 
             /* Immediately reply with function_call_output (non-blocking for audio) */
@@ -532,7 +564,6 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             snprintf(out_str, sizeof(out_str),
                      "{\"status\":\"applied\",\"emotion\":\"%s\",\"intensity\":%.2f}",
                      emo_str, (double)intensity);
-            if (args_obj) cJSON_Delete(args_obj);
 
             add_pending_call(live, call_id);
             cJSON *reply = cJSON_CreateObject();
