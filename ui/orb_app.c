@@ -7,6 +7,7 @@
 #include "orb_platform.h"
 #include "orb_power.h"
 #include "apps/orb_apps.h"
+#include "sys/orb_sys_setup.h"
 #include <math.h>
 #include <stdlib.h>
 
@@ -506,7 +507,7 @@ void orb_ui_tick(void)
             continue;
         }
         if (evt.id == ORB_BTN_PWR && evt.type == ORB_BTN_EVT_SHORT_CLICK) {
-            if (s_ui.state != UI_STATE_HOME) {
+            if (s_ui.state != UI_STATE_HOME && !orb_sys_is_home_blocked()) {
                 orb_ui_go_home(true);
             }
         } else if (s_ui.state == UI_STATE_APP && s_ui.active_idx >= 0) {
@@ -517,11 +518,24 @@ void orb_ui_tick(void)
         }
     }
 
+    /* 1b. Tick onboarding / OTA overlay coordinator */
+    orb_sys_tick(now_ms);
+
     /* 2. Sample IMU & detect tilt/shake/flip */
     update_imu(now_ms);
 
-    /* 3. Process pointer gestures (also wakes on tap and swallows first wake touch) */
-    process_pointer(now_ms);
+    /* 3. Process pointer gestures (wakes on tap, swallows first wake touch).
+     *    While the system overlay covers lv_layer_top, only feed the power
+     *    manager so touches still wake the screen and reset the idle timer. */
+    if (!orb_sys_is_overlay_active()) {
+        process_pointer(now_ms);
+    } else {
+        lv_indev_t *ov_indev = find_pointer_indev();
+        if (ov_indev) {
+            (void)orb_power_on_pointer(lv_indev_get_state(ov_indev) == LV_INDEV_STATE_PRESSED,
+                                       ov_indev, now_ms);
+        }
+    }
 
     /* 4. If already asleep, only check IMU wake and skip UI animations */
     if (orb_power_is_sleeping()) {

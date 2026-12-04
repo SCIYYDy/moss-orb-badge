@@ -1,4 +1,5 @@
 #include "orb_sys_prov.h"
+#include "apps/settings/orb_settings.h"
 #include "orb_feedback.h"
 #include "orb_platform_net.h"
 #include "orb_theme.h"
@@ -46,6 +47,10 @@ static prov_ui_t s_p;
 
 static void prov_touch_cb(lv_event_t *e)
 {
+    if (orb_settings_is_onboarding()) {
+        /* During first-use onboarding without Wi-Fi, stay on BLE provisioning until connected */
+        return;
+    }
     lv_event_code_t code = lv_event_get_code(e);
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
@@ -355,8 +360,13 @@ void orb_sys_prov_show(bool start_ble_prov)
         memset(&s_p, 0, sizeof(s_p));
         s_p.last_state = (orb_net_wifi_state_t)-1;
 
-        s_p.root = lv_obj_create(lv_layer_top());
+        lv_obj_t *top = lv_layer_top();
+        lv_obj_remove_flag(top, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_scroll_to(top, 0, 0, LV_ANIM_OFF);
+
+        s_p.root = lv_obj_create(top);
         orb_theme_style_screen(s_p.root);
+        lv_obj_remove_flag(s_p.root, LV_OBJ_FLAG_SCROLL_CHAIN);
         lv_obj_add_flag(s_p.root, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(s_p.root, prov_touch_cb, LV_EVENT_ALL, NULL);
 
@@ -376,8 +386,11 @@ void orb_sys_prov_hide(void)
         s_p.poll_timer = NULL;
     }
     if (s_p.root) {
-        lv_obj_delete(s_p.root);
+        lv_obj_t *old = s_p.root;
         s_p.root = NULL;
+        lv_obj_add_flag(old, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_remove_flag(old, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_delete_async(old);
     }
     memset(&s_p, 0, sizeof(s_p));
 }

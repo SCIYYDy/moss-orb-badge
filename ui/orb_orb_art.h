@@ -22,6 +22,7 @@ typedef enum {
     ORB_ART_HOURGLASS,
     ORB_ART_SNAKE,
     ORB_ART_MEETING,
+    ORB_ART_SETTINGS,
     ORB_ART_COUNT
 } orb_art_id_t;
 

@@ -167,6 +167,12 @@ static void ensure_sntp_started(void)
 
 /* ---- Unified Credentials Storage (NVS via orb_platform KV) ---- */
 
+static void secure_zero(void *p, size_t n)
+{
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) *vp++ = 0;
+}
+
 bool orb_net_get_api_key(char *buf, size_t buf_size)
 {
     if (!buf || buf_size < 2) return false;
@@ -176,8 +182,19 @@ bool orb_net_get_api_key(char *buf, size_t buf_size)
 
 bool orb_net_set_api_key(const char *api_key)
 {
-    if (!api_key || api_key[0] == '\0') return false;
-    bool ok = orb_platform_kv_set_str(ORB_API_KEY_KV, api_key);
+    if (!api_key) return false;
+    while (*api_key && isspace((unsigned char)*api_key)) api_key++;
+    size_t len = strlen(api_key);
+    while (len > 0 && isspace((unsigned char)api_key[len - 1])) len--;
+    if (len == 0 || len >= 255) return false;
+
+    char trimmed[256];
+    memcpy(trimmed, api_key, len);
+    trimmed[len] = '\0';
+
+    bool ok = orb_platform_kv_set_str(ORB_API_KEY_KV, trimmed);
+    secure_zero(trimmed, sizeof(trimmed));
+
     lock_state();
     s_status.has_api_key = ok || orb_net_has_api_key();
     unlock_state();
@@ -189,11 +206,49 @@ bool orb_net_has_api_key(void)
 {
     char tmp[256];
     bool ok = orb_net_get_api_key(tmp, sizeof(tmp));
-    memset(tmp, 0, sizeof(tmp));
+    secure_zero(tmp, sizeof(tmp));
     return ok;
 }
 
-/* ---- Custom BLE Provisioning Endpoint ("orb-config") for API Key ---- */
+bool orb_net_clear_api_key(void)
+{
+    bool ok = orb_platform_kv_erase(ORB_API_KEY_KV);
+    lock_state();
+    s_status.has_api_key = false;
+    unlock_state();
+    ESP_LOGI(TAG, "MOSS API Key erased from NVS");
+    emit_status();
+    return ok;
+}
+
+bool orb_net_clear_wifi(void)
+{
+    if (s_prov_mgr_inited) {
+        wifi_prov_mgr_stop_provisioning();
+        wifi_prov_mgr_reset_provisioning();
+        wifi_prov_mgr_deinit();
+        s_prov_mgr_inited = false;
+    }
+    (void)esp_wifi_disconnect();
+    esp_err_t err = esp_wifi_restore();
+    lock_state();
+    s_prov.active = false;
+    s_status.state = ORB_WIFI_DISCONNECTED;
+    s_status.ssid[0] = '\0';
+    s_status.ip[0] = '\0';
+    s_status.rssi = 0;
+    unlock_state();
+    ESP_LOGI(TAG, "Wi-Fi credentials cleared (%s)", esp_err_to_name(err));
+    emit_status();
+    return (err == ESP_OK);
+}
+
+/*
+ * Optional legacy BLE custom endpoint ("orb-config") for CLI tools (esp_prov.py).
+ * NOTE: Espressif's stock App Store / Play Store "ESP BLE Provisioning" app does NOT
+ * expose UI to write arbitrary custom endpoints; therefore BLE provisioning is Wi-Fi-only
+ * as the primary path, and MOSS API Key onboarding goes through LAN HTTP `/setup?token=...`.
+ */
 
 static esp_err_t prov_custom_api_key_handler(uint32_t session_id,
                                              const uint8_t *inbuf, ssize_t inlen,
@@ -388,6 +443,8 @@ int orb_net_init(void)
     wifi_config_t stored = {0};
     if (esp_wifi_get_config(WIFI_IF_STA, &stored) == ESP_OK && stored.sta.ssid[0] != '\0') {
         snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)stored.sta.ssid);
+        /* Reflect connecting state immediately so boot onboarding does not start BLE prov */
+        s_status.state = ORB_WIFI_CONNECTING;
         /* Already provisioned: reclaim BLE controller/NimBLE DRAM for Wi-Fi/TLS/AFE */
         release_ble_memory_once("already_provisioned");
         ESP_ERROR_CHECK(esp_wifi_start());
@@ -480,8 +537,12 @@ int orb_net_start_provisioning(bool force_reset)
         return ORB_NET_OK;
     }
 
-    /* Register custom BLE endpoint for MOSS API key before starting provisioning */
+    /* BLE provisioning primary path: Wi-Fi credentials only (compatible with stock
+     * Espressif ESP BLE Provisioning App). Legacy custom endpoint "orb-config" is kept
+     * registered strictly as a secondary fallback for esp_prov.py CLI development. */
+#ifndef ORB_NET_DISABLE_LEGACY_BLE_KEY_EP
     wifi_prov_mgr_endpoint_create(ORB_CUSTOM_EP);
+#endif
 
     err = wifi_prov_mgr_start_provisioning(
         WIFI_PROV_SECURITY_1,
@@ -496,7 +557,9 @@ int orb_net_start_provisioning(bool force_reset)
         return ORB_NET_ERR_IO;
     }
 
+#ifndef ORB_NET_DISABLE_LEGACY_BLE_KEY_EP
     wifi_prov_mgr_endpoint_register(ORB_CUSTOM_EP, prov_custom_api_key_handler, NULL);
+#endif
 
     lock_state();
     s_prov.active = true;

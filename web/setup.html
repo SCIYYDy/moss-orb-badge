@@ -1,0 +1,684 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<title>小圆屏 · 设备设置与升级</title>
+<style>
+:root {
+  --bg: #000000;
+  --surface: #111116;
+  --surface2: #191922;
+  --surface3: #22222e;
+  --border: #262632;
+  --text: #ffffff;
+  --sub: #b8b8c4;
+  --mut: #7a7a88;
+  --moss1: #7c5cff;
+  --moss2: #2fd3ff;
+  --ok: #4ade80;
+  --amber: #ffb84d;
+  --warn: #ff4d5e;
+  --radius-card: 22px;
+  --radius-pill: 999px;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body {
+  margin: 0; padding: 0;
+  background: var(--bg); color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100dvh;
+  overflow-x: hidden;
+}
+body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
+.ambient-bg {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(circle at 22% 10%, rgba(124,92,255,0.18) 0%, transparent 48%),
+    radial-gradient(circle at 82% 24%, rgba(47,211,255,0.14) 0%, transparent 46%),
+    radial-gradient(circle at 50% 88%, rgba(74,222,128,0.06) 0%, transparent 50%);
+}
+.app {
+  position: relative; z-index: 1;
+  max-width: 460px; margin: 0 auto;
+  padding: calc(14px + env(safe-area-inset-top)) 16px 24px;
+}
+.topbar {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 10px; margin-bottom: 16px;
+}
+.brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.brand-orb {
+  width: 28px; height: 28px; border-radius: 50%; flex-shrink: 0;
+  background: radial-gradient(circle at 30% 28%, #dff8ff 0%, var(--moss2) 34%, var(--moss1) 76%, #2b1d66 100%);
+  box-shadow: 0 0 18px rgba(47,211,255,0.5);
+}
+.brand-title { font-size: 16px; font-weight: 600; letter-spacing: 0.2px; }
+.brand-sub { font-size: 11px; color: var(--mut); margin-top: 1px; }
+.status-pill {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 11px; border-radius: var(--radius-pill);
+  background: rgba(25,25,34,0.88); border: 1px solid var(--border);
+  font-size: 11.5px; color: var(--sub); max-width: 52%;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px var(--ok); flex-shrink: 0; }
+.dot.warn { background: var(--amber); box-shadow: 0 0 8px var(--amber); }
+.dot.err { background: var(--warn); box-shadow: 0 0 8px var(--warn); }
+
+.card {
+  background: rgba(17,17,22,0.92);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  padding: 16px;
+  margin-bottom: 14px;
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+}
+.card-head {
+  display: flex; align-items: center; justify-content: space-between;
+  gap: 8px; margin-bottom: 12px;
+}
+.card-title { font-size: 15px; font-weight: 600; }
+.badge {
+  display: inline-flex; align-items: center; gap: 5px;
+  padding: 3px 10px; border-radius: var(--radius-pill);
+  font-size: 11.5px; font-weight: 500;
+  background: var(--surface2); border: 1px solid var(--border); color: var(--sub);
+}
+.badge.ok { border-color: rgba(74,222,128,0.4); color: var(--ok); background: rgba(74,222,128,0.1); }
+.badge.warn { border-color: rgba(255,184,77,0.4); color: var(--amber); background: rgba(255,184,77,0.1); }
+
+.field-label { display: block; font-size: 12px; color: var(--sub); margin: 0 0 6px; }
+.input-wrap { position: relative; display: flex; align-items: center; gap: 8px; }
+.input {
+  width: 100%; padding: 11px 13px; border-radius: 14px;
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--text); font-size: 14px; outline: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.input:focus { border-color: var(--moss2); box-shadow: 0 0 0 3px rgba(47,211,255,0.14); }
+.input-btn {
+  padding: 10px 12px; border-radius: 14px;
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--sub); font-size: 12px; cursor: pointer; flex-shrink: 0;
+}
+
+.btn-primary {
+  width: 100%; margin-top: 12px; padding: 12px 16px;
+  border: none; border-radius: var(--radius-pill);
+  background: linear-gradient(135deg, var(--moss1), var(--moss2));
+  color: #ffffff; font-size: 14.5px; font-weight: 600;
+  cursor: pointer; transition: opacity 0.15s, transform 0.1s;
+}
+.btn-primary:active { transform: scale(0.985); }
+.btn-primary:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-secondary {
+  width: 100%; margin-top: 10px; padding: 10px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--surface2); border: 1px solid var(--border);
+  color: var(--text); font-size: 13.5px; font-weight: 500; cursor: pointer;
+}
+.btn-secondary:disabled { opacity: 0.45; cursor: not-allowed; }
+.btn-danger {
+  width: 100%; margin-top: 10px; padding: 11px 16px;
+  border: none; border-radius: var(--radius-pill);
+  background: linear-gradient(135deg, #22c55e, #14b8a6);
+  color: #04130b; font-size: 14px; font-weight: 700; cursor: pointer;
+}
+
+.notice {
+  margin-top: 10px; padding: 9px 12px; border-radius: 12px;
+  font-size: 12px; line-height: 1.5; color: var(--sub);
+  background: rgba(255,255,255,0.03); border: 1px solid var(--border);
+}
+.msg {
+  margin-top: 10px; padding: 10px 12px; border-radius: 12px;
+  font-size: 12.5px; line-height: 1.5; display: none;
+}
+.msg.show { display: block; }
+.msg.ok { background: rgba(74,222,128,0.12); border: 1px solid rgba(74,222,128,0.35); color: #bbf7d0; }
+.msg.err { background: rgba(255,77,94,0.12); border: 1px solid rgba(255,77,94,0.38); color: #fecdd3; }
+.msg.info { background: rgba(47,211,255,0.10); border: 1px solid rgba(47,211,255,0.32); color: #bae6fd; }
+
+.seg {
+  display: grid; grid-template-columns: 1fr 1fr; gap: 6px;
+  padding: 4px; border-radius: 14px;
+  background: var(--surface2); border: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.seg button {
+  padding: 8px 10px; border: none; border-radius: 10px;
+  background: transparent; color: var(--sub); font-size: 13px; font-weight: 500;
+  cursor: pointer; transition: 0.15s;
+}
+.seg button.active {
+  background: linear-gradient(135deg, rgba(124,92,255,0.35), rgba(47,211,255,0.28));
+  color: #ffffff; border: 1px solid rgba(47,211,255,0.35);
+}
+
+.dropzone {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 12px 14px; border-radius: 14px;
+  background: var(--surface2); border: 1px dashed #39394a;
+  cursor: pointer;
+}
+.dropzone-name { font-size: 13.5px; font-weight: 500; word-break: break-all; }
+.dropzone-sub { font-size: 11.5px; color: var(--mut); margin-top: 3px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+.prog-wrap { margin-top: 12px; display: none; }
+.prog-wrap.show { display: block; }
+.prog-meta { display: flex; justify-content: space-between; font-size: 12px; color: var(--sub); margin-bottom: 6px; }
+.prog-bar {
+  width: 100%; height: 8px; border-radius: 99px;
+  background: var(--surface3); overflow: hidden;
+}
+.prog-fill {
+  height: 100%; width: 0%; border-radius: 99px;
+  background: linear-gradient(90deg, var(--moss1), var(--moss2));
+  transition: width 0.18s ease;
+}
+
+.kv-list { display: flex; flex-direction: column; gap: 8px; }
+.kv-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  font-size: 13px; padding-bottom: 8px; border-bottom: 1px solid rgba(38,38,50,0.75);
+}
+.kv-row:last-child { padding-bottom: 0; border-bottom: none; }
+.kv-k { color: var(--mut); flex-shrink: 0; }
+.kv-v { color: var(--text); text-align: right; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12.5px; word-break: break-all; }
+
+.footer-links {
+  display: flex; justify-content: center; gap: 14px;
+  margin-top: 6px; font-size: 12.5px;
+}
+.footer-links a { color: var(--moss2); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="ambient-bg"></div>
+<main class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-orb"></div>
+      <div>
+        <div class="brand-title">小圆屏 · 设备设置</div>
+        <div class="brand-sub" id="subtitle">MOSS Orb Badge</div>
+      </div>
+    </div>
+    <div class="status-pill" id="topPill">
+      <span class="dot" id="topDot"></span>
+      <span id="topVer">读取中…</span>
+    </div>
+  </header>
+
+  <!-- 1. MOSS API Key Card -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">MOSS API Key</div>
+      <span class="badge warn" id="keyBadge">未配置</span>
+    </div>
+    <label class="field-label" for="apiKeyInput">输入新的 MOSS API Key（校验使用非计费 GET /v1/models）</label>
+    <div class="input-wrap">
+      <input class="input" id="apiKeyInput" type="password" autocomplete="off" spellcheck="false" placeholder="sk-...">
+      <button type="button" class="input-btn" id="toggleKeyBtn">显示</button>
+    </div>
+    <button type="button" class="btn-primary" id="saveKeyBtn">校验并保存 Key</button>
+    <div class="msg" id="keyMsg"></div>
+    <div class="notice">
+      安全提示：此页面通过当前局域网明文 HTTP 与设备通信，受一次性扫码令牌与仅局域网来源校验保护。仅在可信家庭/个人热点 Wi-Fi 下提交；已保存的 Key 仅回显后 4 位。
+    </div>
+  </section>
+
+  <!-- 2. Local OTA Upload Card -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">固件 / 字库本地升级</div>
+      <span class="badge" id="slotBadge">slot</span>
+    </div>
+    <div class="seg" role="tablist">
+      <button type="button" class="active" id="tabApp">固件 (orb_badge.bin)</button>
+      <button type="button" id="tabAssets">字库 (assets.bin)</button>
+    </div>
+    <input type="file" id="otaFile" accept=".bin" style="display:none">
+    <div class="dropzone" id="dropzone">
+      <div>
+        <div class="dropzone-name" id="fileName">选择本地 .bin 文件</div>
+        <div class="dropzone-sub" id="fileMeta">自动计算 SHA-256 并流式写入</div>
+      </div>
+      <span class="input-btn">选择</span>
+    </div>
+    <div style="margin-top:10px;">
+      <label class="field-label" for="shaInput">期望 SHA-256（可选，默认自动计算文件摘要）</label>
+      <input class="input" id="shaInput" type="text" autocomplete="off" spellcheck="false" placeholder="64 位十六进制 SHA-256">
+    </div>
+    <button type="button" class="btn-primary" id="uploadOtaBtn" disabled>上传并升级</button>
+    <div class="prog-wrap" id="otaProgWrap">
+      <div class="prog-meta">
+        <span id="otaStage">准备中…</span>
+        <span id="otaPct">0%</span>
+      </div>
+      <div class="prog-bar"><div class="prog-fill" id="otaFill"></div></div>
+    </div>
+    <button type="button" class="btn-danger" id="rebootBtn" style="display:none">升级完成 · 立即重启设备</button>
+    <div class="msg" id="otaMsg"></div>
+  </section>
+
+  <!-- 3. Online Manifest Check Card -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">在线检查更新</div>
+      <span class="badge" id="onlineBadge">Manifest</span>
+    </div>
+    <label class="field-label" for="manifestInput">Manifest JSON 地址（默认指向 GitHub Releases latest）</label>
+    <input class="input" id="manifestInput" type="url" autocomplete="off" spellcheck="false" placeholder="https://github.com/.../manifest.json">
+    <button type="button" class="btn-secondary" id="checkUpdateBtn">检查新版本</button>
+    <div class="msg" id="manifestMsg"></div>
+    <button type="button" class="btn-primary" id="applyOnlineBtn" style="display:none">下载并安装此版本</button>
+  </section>
+
+  <!-- 4. Device Information Card -->
+  <section class="card">
+    <div class="card-head">
+      <div class="card-title">设备信息</div>
+      <span class="badge" id="rbBadge">已确认</span>
+    </div>
+    <div class="kv-list">
+      <div class="kv-row"><span class="kv-k">Wi-Fi</span><span class="kv-v" id="infoSsid">--</span></div>
+      <div class="kv-row"><span class="kv-k">IP 地址</span><span class="kv-v" id="infoIp">--</span></div>
+      <div class="kv-row"><span class="kv-k">固件版本</span><span class="kv-v" id="infoVer">--</span></div>
+      <div class="kv-row"><span class="kv-k">字库资源</span><span class="kv-v" id="infoAssets">--</span></div>
+      <div class="kv-row"><span class="kv-k">媒体可用空间</span><span class="kv-v" id="infoSpace">--</span></div>
+    </div>
+  </section>
+
+  <div class="footer-links">
+    <a href="/" id="frameLink">前往电子挂画上传页 →</a>
+  </div>
+</main>
+
+<script>
+(() => {
+  const qs = new URLSearchParams(location.search);
+  let token = qs.get('token') || '';
+  let rebootToken = '';
+  let otaTarget = 'app';
+  let selectedFile = null;
+  let computedSha256 = '';
+  let pollTimer = null;
+
+  const $ = (id) => document.getElementById(id);
+
+  function showMsg(el, kind, text) {
+    el.className = 'msg show ' + kind;
+    el.textContent = text;
+  }
+  function hideMsg(el) {
+    el.className = 'msg';
+    el.textContent = '';
+  }
+  function fmtBytes(n) {
+    if (!Number.isFinite(n)) return '--';
+    if (n >= 1048576) return (n / 1048576).toFixed(2) + ' MB';
+    if (n >= 1024) return (n / 1024).toFixed(1) + ' KB';
+    return n + ' B';
+  }
+
+  /* Pure-JS SHA-256 (works over plain LAN HTTP where WebCrypto crypto.subtle is unavailable) */
+  function sha256Bytes(bytes) {
+    const K = new Uint32Array([
+      0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+      0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+      0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+      0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+      0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+      0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+      0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+      0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+    ]);
+    const H = new Uint32Array([
+      0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19
+    ]);
+    const len = bytes.length;
+    const total = ((len + 9 + 63) >> 6) << 6;
+    const buf = new Uint8Array(total);
+    buf.set(bytes);
+    buf[len] = 0x80;
+    const bitHi = Math.floor(len / 0x20000000);
+    const bitLo = (len << 3) >>> 0;
+    const dv = new DataView(buf.buffer);
+    dv.setUint32(total - 8, bitHi, false);
+    dv.setUint32(total - 4, bitLo, false);
+    const W = new Uint32Array(64);
+    for (let off = 0; off < total; off += 64) {
+      for (let i = 0; i < 16; i++) W[i] = dv.getUint32(off + i * 4, false);
+      for (let i = 16; i < 64; i++) {
+        const x = W[i - 15], y = W[i - 2];
+        const s0 = ((x >>> 7) | (x << 25)) ^ ((x >>> 18) | (x << 14)) ^ (x >>> 3);
+        const s1 = ((y >>> 17) | (y << 15)) ^ ((y >>> 19) | (y << 13)) ^ (y >>> 10);
+        W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+      }
+      let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+      for (let i = 0; i < 64; i++) {
+        const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
+        const ch = (e & f) ^ (~e & g);
+        const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+        const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
+        const maj = (a & b) ^ (a & c) ^ (b & c);
+        const t2 = (S0 + maj) >>> 0;
+        h = g; g = f; f = e; e = (d + t1) >>> 0;
+        d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+      }
+      H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+      H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+    }
+    let hex = '';
+    for (let i = 0; i < 8; i++) hex += H[i].toString(16).padStart(8, '0');
+    return hex;
+  }
+
+  function updateProgress(pct, stage) {
+    $('otaProgWrap').classList.add('show');
+    $('otaPct').textContent = Math.round(pct) + '%';
+    $('otaFill').style.width = Math.max(0, Math.min(100, pct)) + '%';
+    if (stage) $('otaStage').textContent = stage;
+  }
+
+  async function refreshStatus() {
+    try {
+      const r = await fetch('/api/setup/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const d = await r.json();
+      $('subtitle').textContent = d.device_name || 'moss-orb-badge';
+      $('topVer').textContent = d.firmware_version || 'dev';
+      $('topDot').className = 'dot';
+      $('infoSsid').textContent = d.ssid || '--';
+      $('infoIp').textContent = d.ip || location.hostname;
+      $('infoVer').textContent = d.firmware_version || '--';
+      $('slotBadge').textContent = '当前 ' + (d.ota_running_partition || '--');
+      $('rbBadge').textContent = d.ota_pending_verify ? '待自检确认' : '固件已确认';
+      $('rbBadge').className = d.ota_pending_verify ? 'badge warn' : 'badge ok';
+      if (d.assets_valid) {
+        const crcHex = d.assets_crc32 ? ('0x' + Number(d.assets_crc32).toString(16).padStart(8, '0')) : '--';
+        $('infoAssets').textContent = 'v' + (d.assets_version || 1) + ' · ' + crcHex;
+      } else {
+        $('infoAssets').textContent = '未校验/缺失';
+      }
+      $('infoSpace').textContent = fmtBytes(d.free_bytes) + ' / ' + fmtBytes(d.total_bytes);
+
+      if (d.has_api_key) {
+        $('keyBadge').textContent = '已配置 ' + (d.api_key_masked || '****');
+        $('keyBadge').className = 'badge ok';
+      } else {
+        $('keyBadge').textContent = '未配置';
+        $('keyBadge').className = 'badge warn';
+      }
+      if (!$('manifestInput').value && d.manifest_url) {
+        $('manifestInput').value = d.manifest_url;
+      }
+      if (d.ota_reboot_required) {
+        $('rebootBtn').style.display = 'block';
+      }
+    } catch (e) {
+      $('topVer').textContent = '离线';
+      $('topDot').className = 'dot err';
+    }
+  }
+
+  if (token) {
+    $('frameLink').href = '/?token=' + encodeURIComponent(token);
+  }
+
+  $('toggleKeyBtn').addEventListener('click', () => {
+    const inp = $('apiKeyInput');
+    const isPw = inp.type === 'password';
+    inp.type = isPw ? 'text' : 'password';
+    $('toggleKeyBtn').textContent = isPw ? '隐藏' : '显示';
+  });
+
+  $('saveKeyBtn').addEventListener('click', async () => {
+    const key = $('apiKeyInput').value.trim();
+    if (!key) {
+      showMsg($('keyMsg'), 'err', '请先输入 MOSS API Key');
+      return;
+    }
+    if (!token) {
+      showMsg($('keyMsg'), 'err', '缺少一次性扫码令牌，请在设备「设置 → API Key」重新扫码打开');
+      return;
+    }
+    $('saveKeyBtn').disabled = true;
+    showMsg($('keyMsg'), 'info', '正在通过 GET /v1/models 校验 Key…');
+    try {
+      const r = await fetch('/api/setup/key', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Orb-Token': token },
+        body: JSON.stringify({ api_key: key })
+      });
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok) {
+        $('apiKeyInput').value = '';
+        token = ''; /* One-time token consumed on success */
+        const mcnt = data.models_count ? ('（已验证，可用模型 ' + data.models_count + ' 个）') : '（已验证）';
+        showMsg($('keyMsg'), 'ok', 'Key 保存成功 ' + (data.key_masked || '****') + mcnt + '，设备已同步更新。如需再次操作请重新扫码。');
+        refreshStatus();
+      } else {
+        showMsg($('keyMsg'), 'err', data.message || ('校验失败 (HTTP ' + r.status + ')'));
+      }
+    } catch (e) {
+      showMsg($('keyMsg'), 'err', '请求设备失败：' + e.message);
+    } finally {
+      $('saveKeyBtn').disabled = false;
+    }
+  });
+
+  /* OTA Target Tabs */
+  $('tabApp').addEventListener('click', () => {
+    otaTarget = 'app';
+    $('tabApp').classList.add('active');
+    $('tabAssets').classList.remove('active');
+  });
+  $('tabAssets').addEventListener('click', () => {
+    otaTarget = 'assets';
+    $('tabAssets').classList.add('active');
+    $('tabApp').classList.remove('active');
+  });
+
+  $('dropzone').addEventListener('click', () => $('otaFile').click());
+  $('otaFile').addEventListener('change', async () => {
+    const f = $('otaFile').files && $('otaFile').files[0];
+    selectedFile = f || null;
+    computedSha256 = '';
+    $('uploadOtaBtn').disabled = !selectedFile;
+    if (!selectedFile) {
+      $('fileName').textContent = '选择本地 .bin 文件';
+      $('fileMeta').textContent = '自动计算 SHA-256 并流式写入';
+      return;
+    }
+    $('fileName').textContent = selectedFile.name;
+    $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · 正在计算 SHA-256…';
+    if (selectedFile.name.toLowerCase().includes('assets')) {
+      otaTarget = 'assets';
+      $('tabAssets').classList.add('active');
+      $('tabApp').classList.remove('active');
+    } else if (selectedFile.name.toLowerCase().includes('orb_badge')) {
+      otaTarget = 'app';
+      $('tabApp').classList.add('active');
+      $('tabAssets').classList.remove('active');
+    }
+    try {
+      const buf = new Uint8Array(await selectedFile.arrayBuffer());
+      computedSha256 = sha256Bytes(buf);
+      $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · sha256 ' + computedSha256.slice(0, 16) + '…';
+      if (!$('shaInput').value.trim()) {
+        $('shaInput').value = computedSha256;
+      }
+    } catch (_) {
+      $('fileMeta').textContent = fmtBytes(selectedFile.size);
+    }
+  });
+
+  $('uploadOtaBtn').addEventListener('click', () => {
+    if (!selectedFile) return;
+    if (!token) {
+      showMsg($('otaMsg'), 'err', '缺少一次性令牌，请在设备「设置 → 固件升级」重新扫码');
+      return;
+    }
+    hideMsg($('otaMsg'));
+    $('uploadOtaBtn').disabled = true;
+    $('rebootBtn').style.display = 'none';
+    updateProgress(0, '正在上传到设备…');
+
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/ota', true);
+    xhr.setRequestHeader('X-Orb-Token', token);
+    xhr.setRequestHeader('X-Orb-Target', otaTarget);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    const sha = ($('shaInput').value.trim() || computedSha256).toLowerCase();
+    if (/^[0-9a-f]{64}$/.test(sha)) {
+      xhr.setRequestHeader('X-Orb-Sha256', sha);
+    }
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        const pct = Math.min(95, (ev.loaded / ev.total) * 95);
+        updateProgress(pct, otaTarget === 'app' ? '正在流式写入固件分区…' : '正在暂存并校验字库…');
+      }
+    };
+    xhr.onload = () => {
+      $('uploadOtaBtn').disabled = false;
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
+        token = '';
+        if (data.reboot_token) rebootToken = data.reboot_token;
+        updateProgress(100, '校验通过，等待重启');
+        showMsg($('otaMsg'), 'ok', '升级包校验通过（版本 ' + (data.version || '--') + '），请点击下方按钮重启设备以生效。');
+        $('rebootBtn').style.display = 'block';
+        refreshStatus();
+      } else {
+        updateProgress(0, '升级失败');
+        showMsg($('otaMsg'), 'err', data.message || ('上传失败 (HTTP ' + xhr.status + ')'));
+      }
+    };
+    xhr.onerror = () => {
+      $('uploadOtaBtn').disabled = false;
+      showMsg($('otaMsg'), 'err', '网络中断，旧固件不受影响');
+    };
+    xhr.send(selectedFile);
+  });
+
+  function startOtaPolling() {
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(async () => {
+      try {
+        const r = await fetch('/api/ota/status', { cache: 'no-store' });
+        if (!r.ok) return;
+        const d = await r.json();
+        updateProgress(d.progress_pct || 0, d.stage || d.state);
+        if (d.state === 'ready_reboot') {
+          clearInterval(pollTimer); pollTimer = null;
+          showMsg($('otaMsg'), 'ok', '在线升级包校验通过，请点击下方按钮重启设备。');
+          $('rebootBtn').style.display = 'block';
+          $('applyOnlineBtn').disabled = false;
+          refreshStatus();
+        } else if (d.state === 'error') {
+          clearInterval(pollTimer); pollTimer = null;
+          showMsg($('otaMsg'), 'err', d.error || '在线升级失败');
+          $('applyOnlineBtn').disabled = false;
+        }
+      } catch (_) {}
+    }, 650);
+  }
+
+  $('checkUpdateBtn').addEventListener('click', async () => {
+    const url = $('manifestInput').value.trim();
+    $('checkUpdateBtn').disabled = true;
+    $('applyOnlineBtn').style.display = 'none';
+    showMsg($('manifestMsg'), 'info', '正在请求 manifest.json…');
+    try {
+      const hdrs = { 'Content-Type': 'application/json' };
+      if (token) hdrs['X-Orb-Token'] = token;
+      const r = await fetch('/api/ota/check', {
+        method: 'POST', headers: hdrs,
+        body: JSON.stringify({ manifest_url: url })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.ok) {
+        const asNote = d.assets_update_needed ? '（含字库 assets.bin 同步更新）' : '（无需更新字库）';
+        if (d.update_available) {
+          showMsg($('manifestMsg'), 'ok',
+            '发现新版本 ' + d.version + '（当前 ' + d.current_version + '）' + asNote +
+            (d.notes ? ('\n' + d.notes) : ''));
+          $('applyOnlineBtn').style.display = 'block';
+        } else {
+          showMsg($('manifestMsg'), 'info',
+            '当前已是最新版本 ' + d.current_version + '（远端 ' + d.version + '）' + asNote);
+        }
+      } else {
+        showMsg($('manifestMsg'), 'err', d.message || ('检查失败 (HTTP ' + r.status + ')'));
+      }
+    } catch (e) {
+      showMsg($('manifestMsg'), 'err', '检查更新失败：' + e.message);
+    } finally {
+      $('checkUpdateBtn').disabled = false;
+    }
+  });
+
+  $('applyOnlineBtn').addEventListener('click', async () => {
+    if (!token) {
+      showMsg($('otaMsg'), 'err', '缺少一次性令牌，请重新扫码');
+      return;
+    }
+    $('applyOnlineBtn').disabled = true;
+    updateProgress(2, '启动在线下载…');
+    try {
+      const r = await fetch('/api/ota/apply', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Orb-Token': token },
+        body: JSON.stringify({ manifest_url: $('manifestInput').value.trim() })
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok && d.ok) {
+        token = '';
+        if (d.reboot_token) rebootToken = d.reboot_token;
+        showMsg($('otaMsg'), 'info', '设备正在后台下载并校验，屏幕同步显示进度…');
+        startOtaPolling();
+      } else {
+        $('applyOnlineBtn').disabled = false;
+        showMsg($('otaMsg'), 'err', d.message || ('启动失败 (HTTP ' + r.status + ')'));
+      }
+    } catch (e) {
+      $('applyOnlineBtn').disabled = false;
+      showMsg($('otaMsg'), 'err', '请求失败：' + e.message);
+    }
+  });
+
+  $('rebootBtn').addEventListener('click', async () => {
+    const useTok = rebootToken || token;
+    if (!useTok) {
+      showMsg($('otaMsg'), 'err', '缺少重启令牌');
+      return;
+    }
+    $('rebootBtn').disabled = true;
+    try {
+      const r = await fetch('/api/ota/reboot', {
+        method: 'POST',
+        headers: { 'X-Orb-Token': useTok }
+      });
+      if (r.ok) {
+        showMsg($('otaMsg'), 'ok', '设备正在重启并自检新固件，请稍候…');
+      } else {
+        $('rebootBtn').disabled = false;
+        showMsg($('otaMsg'), 'err', '触发重启失败 (HTTP ' + r.status + ')');
+      }
+    } catch (_) {
+      showMsg($('otaMsg'), 'ok', '设备已开始重启。');
+    }
+  });
+
+  refreshStatus();
+})();
+</script>
+</body>
+</html>

@@ -116,6 +116,7 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
         case ORB_ART_HOURGLASS: halo_col = rgb_hex(0xFFB84D); break;
         case ORB_ART_SNAKE:     halo_col = rgb_hex(0x4ADE80); break;
         case ORB_ART_MEETING:   halo_col = rgb_hex(0xFF4D5E); break;
+        case ORB_ART_SETTINGS:  halo_col = rgb_hex(0xB8C7D9); break;
         default:                halo_col = white; break;
     }
 
@@ -153,6 +154,9 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 } else if (id == ORB_ART_MEETING) {
                     float mix_v = clampf((u + 1.0f) * 0.5f, 0.0f, 1.0f);
                     h = rgb_lerp(rgb_hex(0x7C5CFF), rgb_hex(0xFF4D5E), mix_v);
+                } else if (id == ORB_ART_SETTINGS) {
+                    float mix_s = clampf((-u - v + 1.4f) * 0.35f, 0.0f, 1.0f);
+                    h = rgb_lerp(rgb_hex(0x94A3B8), rgb_hex(0xE2E8F0), mix_s);
                 }
                 put_argb(buf, x, y, h, halo_alpha);
                 continue;
@@ -317,6 +321,37 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 float rglow = expf(-rd * rd * 42.0f) * 0.80f;
                 col = rgb_add_scaled(col, rgb_hex(0xFF4D5E), rglow);
                 col = rgb_lerp(col, rgb_hex(0xFF6B79), rdot);
+            } else if (id == ORB_ART_SETTINGS) {
+                /* Cool brushed titanium / silver-slate luminous sphere */
+                float diag = clampf((u * 0.6f + v * 0.8f + 1.0f) * 0.5f, 0.0f, 1.0f);
+                rgb_f_t s_top = rgb_hex(0x364152);
+                rgb_f_t s_mid = rgb_hex(0x1E2530);
+                rgb_f_t s_bot = rgb_hex(0x0E1218);
+                col = (diag < 0.5f) ? rgb_lerp(s_top, s_mid, diag * 2.0f)
+                                    : rgb_lerp(s_mid, s_bot, (diag - 0.5f) * 2.0f);
+                col = rgb_lerp(col, rgb_hex(0x090C11), smoothstep(0.55f, 1.0f, r_norm) * 0.45f);
+
+                /* Precision minimalist 8-tooth silver gear emblem */
+                float ang = atan2f(v, u);
+                float tooth_wave = cosf(ang * 8.0f);
+                float gear_r_outer = 0.41f + 0.075f * smoothstep(0.15f, 0.55f, tooth_wave);
+                float gear_r_inner = 0.21f;
+                float gear_out = 1.0f - smoothstep(gear_r_outer - 0.018f, gear_r_outer + 0.018f, r_norm);
+                float gear_hole = smoothstep(gear_r_inner - 0.018f, gear_r_inner + 0.018f, r_norm);
+                float gear_fill = gear_out * gear_hole;
+
+                /* Soft luminous silver halo around gear */
+                float d_gear = fabsf(r_norm - 0.34f);
+                float gear_glow = expf(-d_gear * d_gear * 42.0f) * 0.28f;
+                col = rgb_add_scaled(col, rgb_hex(0xCBD5E1), gear_glow);
+
+                /* Metallic silver shading across gear surface */
+                rgb_f_t gear_col = rgb_lerp(rgb_hex(0xF1F5F9), rgb_hex(0x94A3B8), diag);
+                col = rgb_lerp(col, gear_col, gear_fill);
+
+                /* Fine luminous center hub dot */
+                float hub = 1.0f - smoothstep(0.075f, 0.098f, r_norm);
+                col = rgb_lerp(col, rgb_hex(0xE2E8F0), hub * 0.92f);
             }
 
             /* Universal subtle top-left glass specular highlight (at 32%, 28%) */
@@ -368,9 +403,13 @@ static void render_peek_orb(orb_art_id_t id, lv_draw_buf_t *buf)
             c2 = rgb_hex(0x16A34A);
             break;
         case ORB_ART_MEETING:
-        default:
             c1 = rgb_hex(0xFF4D5E);
             c2 = rgb_hex(0x7C5CFF);
+            break;
+        case ORB_ART_SETTINGS:
+        default:
+            c1 = rgb_hex(0xCBD5E1);
+            c2 = rgb_hex(0x64748B);
             break;
     }
 

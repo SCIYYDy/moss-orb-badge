@@ -11,6 +11,8 @@
 #include "apps/orb_live_async.h"
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
+#include "orb_platform_ota.h"
+#include "sys/orb_sys_setup.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -55,16 +57,30 @@ void sim_live_lvgl_unlock(void)
 
 typedef struct {
     char upload_url[128];
+    char setup_url[128];
+    char masked_key[32];
+    char key_err[128];
     bool reload_media;
+    bool notify_key_saved;
+    bool notify_key_failed;
 } sim_web_sync_msg_t;
 
 static void sim_web_sync_async_cb(void *arg)
 {
     sim_web_sync_msg_t *msg = (sim_web_sync_msg_t *)arg;
     if (!msg) return;
-    orb_frame_push_upload_url(msg->upload_url);
+    if (msg->upload_url[0] || !msg->notify_key_failed) {
+        orb_frame_push_upload_url(msg->upload_url);
+        orb_sys_set_setup_url(msg->setup_url);
+    }
     if (msg->reload_media) {
         orb_frame_reload_media();
+    }
+    if (msg->notify_key_saved) {
+        orb_sys_setup_notify_key_saved(msg->masked_key);
+    }
+    if (msg->notify_key_failed) {
+        orb_sys_setup_notify_key_failed(msg->key_err);
     }
     free(msg);
 }
@@ -75,12 +91,61 @@ static void on_sim_web_media_updated(void *user_ctx)
     sim_web_sync_msg_t *msg = (sim_web_sync_msg_t *)calloc(1, sizeof(*msg));
     if (!msg) return;
     sim_web_get_upload_url(msg->upload_url, sizeof(msg->upload_url));
+    sim_web_get_setup_url(msg->setup_url, sizeof(msg->setup_url));
     msg->reload_media = true;
     printf("[sim_web] upload accepted -> rotating QR token & reloading Frame (new url=%s)\n",
            msg->upload_url);
     fflush(stdout);
     if (!orb_live_async_call(sim_web_sync_async_cb, msg)) {
         free(msg);
+    }
+}
+
+static void on_sim_web_key_updated(const char *masked_key, void *user_ctx)
+{
+    (void)user_ctx;
+    sim_web_sync_msg_t *msg = (sim_web_sync_msg_t *)calloc(1, sizeof(*msg));
+    if (!msg) return;
+    sim_web_get_upload_url(msg->upload_url, sizeof(msg->upload_url));
+    sim_web_get_setup_url(msg->setup_url, sizeof(msg->setup_url));
+    snprintf(msg->masked_key, sizeof(msg->masked_key), "%s", masked_key ? masked_key : "****");
+    msg->notify_key_saved = true;
+    printf("[sim_web] API key validated & saved (%s) -> rotating QR token\n", msg->masked_key);
+    fflush(stdout);
+    if (!orb_live_async_call(sim_web_sync_async_cb, msg)) {
+        free(msg);
+    }
+}
+
+static void on_sim_web_key_failed(const char *reason, void *user_ctx)
+{
+    (void)user_ctx;
+    sim_web_sync_msg_t *msg = (sim_web_sync_msg_t *)calloc(1, sizeof(*msg));
+    if (!msg) return;
+    snprintf(msg->key_err, sizeof(msg->key_err), "%s", reason ? reason : "API Key 校验失败");
+    msg->notify_key_failed = true;
+    if (!orb_live_async_call(sim_web_sync_async_cb, msg)) {
+        free(msg);
+    }
+}
+
+static void sim_ota_prog_async_cb(void *arg)
+{
+    orb_ota_status_t *st = (orb_ota_status_t *)arg;
+    if (!st) return;
+    orb_sys_setup_show_ota(st);
+    free(st);
+}
+
+static void on_sim_ota_progress(const orb_ota_status_t *status, void *user_ctx)
+{
+    (void)user_ctx;
+    if (!status) return;
+    orb_ota_status_t *cp = (orb_ota_status_t *)malloc(sizeof(*cp));
+    if (!cp) return;
+    *cp = *status;
+    if (!orb_live_async_call(sim_ota_prog_async_cb, cp)) {
+        free(cp);
     }
 }
 
@@ -109,15 +174,21 @@ void sim_live_init(bool live_mode, uint16_t web_port)
     orb_live_register_all();
 
     if (sim_web_start(web_port, true, on_sim_web_media_updated, NULL)) {
+        sim_web_set_key_updated_cb(on_sim_web_key_updated, NULL);
+        sim_web_set_key_failed_cb(on_sim_web_key_failed, NULL);
+        orb_ota_set_progress_cb(on_sim_ota_progress, NULL);
         char base_url[64] = "";
         char upload_url[128] = "";
+        char setup_url[128] = "";
         sim_web_get_base_url(base_url, sizeof(base_url));
         sim_web_get_upload_url(upload_url, sizeof(upload_url));
+        sim_web_get_setup_url(setup_url, sizeof(setup_url));
         orb_meeting_live_set_base_url(base_url);
         orb_frame_push_upload_url(upload_url);
-        printf("[sim_live] real backends active | api_key=%s | web=%s | upload_qr=%s\n",
+        orb_sys_set_setup_url(setup_url);
+        printf("[sim_live] real backends active | api_key=%s | web=%s | setup_qr=%s\n",
                orb_net_has_api_key() ? "present" : "MISSING",
-               base_url, upload_url);
+               base_url, setup_url);
         fflush(stdout);
     } else {
         fprintf(stderr, "[sim_live] WARN: sim_web_start failed\n");

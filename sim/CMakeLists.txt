@@ -65,6 +65,7 @@ add_executable(orb_sim
     src/sim_live_cli.c
     src/sim_fonts.c
     src/sim_power_cli.c
+    src/sim_ota.c
 )
 
 target_include_directories(orb_sim PRIVATE
@@ -226,3 +227,64 @@ add_test(NAME ribbon_v5 COMMAND test_ribbon_v5 WORKING_DIRECTORY "${CMAKE_CURREN
 
 # Register Task D emotion-rule tests with CTest (must follow enable_testing)
 add_test(NAME moss_emotion_rules COMMAND test_moss_emotion_rules WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+# Firmware version string from `git describe` (matches ESP-IDF esp_app_desc_t.version)
+find_package(Git QUIET)
+set(ORB_GIT_VERSION "dev-sim")
+if(Git_FOUND)
+    execute_process(
+        COMMAND "${GIT_EXECUTABLE}" describe --tags --always --dirty
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/.."
+        OUTPUT_VARIABLE _orb_git_desc
+        OUTPUT_STRIP_TRAILING_WHITESPACE
+        ERROR_QUIET
+    )
+    if(_orb_git_desc)
+        set(ORB_GIT_VERSION "${_orb_git_desc}")
+    endif()
+endif()
+target_compile_definitions(orb_sim PRIVATE ORB_APP_VERSION="${ORB_GIT_VERSION}")
+
+# Unit & loopback integration tests for OTA, Setup (/setup, /api/setup/*, /api/ota*), and Notes Retention
+add_executable(test_orb_ota_setup
+    tests/test_orb_ota_setup.c
+    src/sim_ota.c
+    src/sim_web.c
+    src/sim_net.c
+    src/sim_platform.c
+    src/sim_audio.c
+    src/sim_fs.c
+    src/sim_fonts.c
+)
+target_compile_definitions(test_orb_ota_setup PRIVATE ORB_APP_VERSION="${ORB_GIT_VERSION}")
+target_include_directories(test_orb_ota_setup PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    ${LWS_INCLUDE_DIRS}
+    ${CJSON_INCLUDE_DIRS}
+    ${JPEG_INCLUDE_DIRS}
+)
+target_link_directories(test_orb_ota_setup PRIVATE
+    ${LWS_LIBRARY_DIRS}
+    ${CJSON_LIBRARY_DIRS}
+)
+target_link_libraries(test_orb_ota_setup PRIVATE
+    orb_ui
+    orb_svc
+    lvgl
+    SDL2::SDL2
+    PNG::PNG
+    CURL::libcurl
+    JPEG::JPEG
+    ${LWS_LIBRARIES}
+    ${CJSON_LIBRARIES}
+    Threads::Threads
+    m
+)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_orb_ota_setup PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+
+# Register Settings/OTA onboarding tests with CTest
+add_test(NAME orb_ota_setup COMMAND test_orb_ota_setup WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")

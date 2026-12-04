@@ -90,6 +90,13 @@ static bool map_path(const char *vpath, char *out, size_t out_cap)
     return true;
 }
 
+bool orb_platform_fs_sim_resolve_path(const char *vpath, char *out, size_t out_cap)
+{
+    if (!vpath || !out || out_cap == 0) return false;
+    (void)orb_platform_fs_init();
+    return map_path(vpath, out, out_cap);
+}
+
 bool orb_platform_fs_init(void)
 {
     if (s_ready) return true;

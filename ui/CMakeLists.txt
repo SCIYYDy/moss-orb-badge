@@ -28,6 +28,8 @@ set(ORB_UI_SRCS
     "fonts/orb_fonts.c"
     "apps/moss/orb_moss_emotion_rules.c"
     "orb_power.c"
+    "sys/orb_sys_setup.c"
+    "apps/orb_app_settings.c"
 )
 
 if(ESP_PLATFORM)
@@ -35,7 +37,7 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
-        PRIV_REQUIRES svc orb_net
+        PRIV_REQUIRES svc orb_net orb_ota
     )
     set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()

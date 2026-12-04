@@ -79,6 +79,7 @@ static orb_net_prov_info_t s_prov = {
 };
 static orb_net_status_cb_t s_status_cb = NULL;
 static void               *s_status_cb_ud = NULL;
+static bool                s_api_key_erased = false;
 
 static void notify_status_locked(void)
 {
@@ -155,6 +156,10 @@ bool orb_net_get_api_key(char *buf, size_t buf_size)
         return true;
     }
 
+    if (s_api_key_erased) {
+        return false;
+    }
+
     /* 2. Check environment variable */
     const char *env = getenv("MOSS_API_KEY");
     if (env && env[0] != '\0' && strlen(env) < buf_size) {
@@ -172,6 +177,7 @@ bool orb_net_get_api_key(char *buf, size_t buf_size)
 bool orb_net_set_api_key(const char *api_key)
 {
     if (!api_key || api_key[0] == '\0') return false;
+    s_api_key_erased = false;
     bool ok = orb_platform_kv_set_str(SIM_API_KEY_KV_NAME, api_key);
     pthread_mutex_lock(&s_net_mu);
     s_status.has_api_key = ok || orb_net_has_api_key();
@@ -186,6 +192,30 @@ bool orb_net_has_api_key(void)
     bool ok = orb_net_get_api_key(tmp, sizeof(tmp));
     memset(tmp, 0, sizeof(tmp));
     return ok;
+}
+
+bool orb_net_clear_api_key(void)
+{
+    (void)orb_platform_kv_erase(SIM_API_KEY_KV_NAME);
+    pthread_mutex_lock(&s_net_mu);
+    s_api_key_erased = true;
+    s_status.has_api_key = false;
+    notify_status_locked();
+    pthread_mutex_unlock(&s_net_mu);
+    return true;
+}
+
+bool orb_net_clear_wifi(void)
+{
+    pthread_mutex_lock(&s_net_mu);
+    s_prov.active = false;
+    s_status.state = ORB_WIFI_DISCONNECTED;
+    s_status.ssid[0] = '\0';
+    s_status.ip[0] = '\0';
+    s_status.rssi = 0;
+    notify_status_locked();
+    pthread_mutex_unlock(&s_net_mu);
+    return true;
 }
 
 int orb_net_init(void)

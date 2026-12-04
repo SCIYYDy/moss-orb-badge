@@ -1,10 +1,16 @@
 #include "orb_web.h"
-#include "orb_web_fs.h"
+#include "media/orb_media.h"
+#include "orb_platform_fs.h"
+#include "orb_platform_net.h"
+#include "orb_platform_ota.h"
+#include "sys/orb_notes_policy.h"
+#include "sys/orb_sys_setup.h"
 
 #include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_random.h"
+#include "esp_vfs_fat.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "lwip/sockets.h"
@@ -15,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 static const char *TAG = "orb_web";
@@ -24,11 +31,15 @@ extern const unsigned char orb_web_index_html_gz[];
 extern const unsigned int  orb_web_index_html_gz_len;
 extern const unsigned char orb_web_notes_html_gz[];
 extern const unsigned int  orb_web_notes_html_gz_len;
+extern const unsigned char orb_web_setup_html_gz[];
+extern const unsigned int  orb_web_setup_html_gz_len;
 
 #define ORB_WEB_TOKEN_LEN       12
 #define ORB_WEB_PATH_MAX        192
 #define ORB_WEB_RX_BUF_SIZE     4096
 #define ORB_WEB_NOTE_CHUNK_SIZE 2048
+#define ORB_WEB_JSON_MAX_BODY   2048
+#define ORB_WEB_FALLBACK_QUOTA  (6500u * 1024u)
 
 static struct {
     httpd_handle_t             server;
@@ -37,10 +48,13 @@ static struct {
     char                       media_dir[64];
     char                       notes_dir[96];
     char                       token[ORB_WEB_TOKEN_LEN + 1];
+    char                       reboot_token[ORB_WEB_TOKEN_LEN + 1];
     SemaphoreHandle_t          token_mux;
     SemaphoreHandle_t          upload_mux;
     atomic_bool                uploading;
     orb_web_media_updated_cb_t updated_cb;
+    orb_web_key_updated_cb_t   key_updated_cb;
+    orb_web_key_failed_cb_t    key_failed_cb;
     void                      *updated_ctx;
 } s_web;
 
@@ -71,15 +85,18 @@ static bool const_time_eq(const char *a, const char *b)
     return diff == 0;
 }
 
-static uint32_t crc32_ieee_step(uint32_t crc, const uint8_t *data, size_t len)
+static bool query_media_space(const char *media_dir, uint64_t *out_total, uint64_t *out_free)
 {
-    for (size_t i = 0; i < len; i++) {
-        crc ^= data[i];
-        for (int k = 0; k < 8; k++) {
-            crc = (crc & 1u) ? ((crc >> 1) ^ 0xEDB88320u) : (crc >> 1);
-        }
+    (void)orb_platform_fs_init();
+    uint64_t total = 0, free_b = 0;
+    if (media_dir && esp_vfs_fat_info(media_dir, &total, &free_b) == ESP_OK && total > 0) {
+        if (out_total) *out_total = total;
+        if (out_free) *out_free = free_b;
+        return true;
     }
-    return crc;
+    if (out_total) *out_total = ORB_WEB_FALLBACK_QUOTA;
+    if (out_free) *out_free = ORB_WEB_FALLBACK_QUOTA;
+    return false;
 }
 
 static bool is_ipv4_lan(uint32_t host_ip)
@@ -110,7 +127,6 @@ static bool is_lan_peer(httpd_req_t *req)
     if (ss.ss_family == AF_INET6) {
         const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&ss;
         const uint8_t *b = s6->sin6_addr.s6_addr;
-        /* IPv4-mapped IPv6 ::ffff:a.b.c.d */
         if (b[0] == 0 && b[1] == 0 && b[2] == 0 && b[3] == 0 &&
             b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 &&
             b[8] == 0 && b[9] == 0 && b[10] == 0xFF && b[11] == 0xFF) {
@@ -118,7 +134,6 @@ static bool is_lan_peer(httpd_req_t *req)
                           ((uint32_t)b[14] << 8)  | (uint32_t)b[15];
             return is_ipv4_lan(v4);
         }
-        /* Loopback ::1, Link-local fe80::/10, ULA fc00::/7 */
         static const uint8_t lo[16] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1};
         if (memcmp(b, lo, 16) == 0) return true;
         if (b[0] == 0xFE && (b[1] & 0xC0) == 0x80) return true;
@@ -158,6 +173,69 @@ static bool verify_request_token(httpd_req_t *req)
     return ok;
 }
 
+static bool consume_reboot_or_main_token(httpd_req_t *req)
+{
+    char provided[64] = {0};
+    if (!extract_request_token(req, provided, sizeof(provided))) {
+        return false;
+    }
+    bool ok = false;
+    if (xSemaphoreTake(s_web.token_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        if (s_web.reboot_token[0] != '\0' && const_time_eq(provided, s_web.reboot_token)) {
+            s_web.reboot_token[0] = '\0';
+            ok = true;
+        } else if (const_time_eq(provided, s_web.token)) {
+            if (s_web.cfg.one_time_token) {
+                generate_token_locked(s_web.token, sizeof(s_web.token));
+            }
+            ok = true;
+        }
+        xSemaphoreGive(s_web.token_mux);
+    }
+    return ok;
+}
+
+static void rotate_token_if_one_time(void)
+{
+    if (!s_web.cfg.one_time_token) return;
+    if (xSemaphoreTake(s_web.token_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        generate_token_locked(s_web.token, sizeof(s_web.token));
+        xSemaphoreGive(s_web.token_mux);
+    }
+}
+
+static void issue_reboot_token(char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    if (xSemaphoreTake(s_web.token_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        generate_token_locked(s_web.reboot_token, sizeof(s_web.reboot_token));
+        snprintf(out, out_sz, "%s", s_web.reboot_token);
+        xSemaphoreGive(s_web.token_mux);
+    }
+}
+
+static esp_err_t send_json_obj(httpd_req_t *req, const char *status, cJSON *root, bool close_conn)
+{
+    char *json = root ? cJSON_PrintUnformatted(root) : NULL;
+    if (root) cJSON_Delete(root);
+
+    if (status) httpd_resp_set_status(req, status);
+    httpd_resp_set_type(req, "application/json; charset=utf-8");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    if (close_conn) {
+        httpd_resp_set_hdr(req, "Connection", "close");
+    }
+    esp_err_t err = httpd_resp_sendstr(req, json ? json : "{}");
+    if (json) cJSON_free(json);
+
+    if (close_conn) {
+        int sock = httpd_req_to_sockfd(req);
+        if (sock >= 0) httpd_sess_trigger_close(s_web.server, sock);
+    }
+    return err;
+}
+
 static esp_err_t send_json_error(httpd_req_t *req, const char *status, const char *err_code,
                                  const char *message, bool close_conn)
 {
@@ -166,28 +244,33 @@ static esp_err_t send_json_error(httpd_req_t *req, const char *status, const cha
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
-    cJSON_AddStringToObject(root, "error", err_code);
+    cJSON_AddBoolToObject(root, "ok", false);
+    cJSON_AddStringToObject(root, "error", err_code ? err_code : "error");
     if (message) cJSON_AddStringToObject(root, "message", message);
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
+    return send_json_obj(req, status, root, close_conn);
+}
 
-    httpd_resp_set_status(req, status);
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    if (close_conn) {
-        httpd_resp_set_hdr(req, "Connection", "close");
+static char *recv_json_body(httpd_req_t *req, size_t max_len)
+{
+    if (req->content_len <= 0 || (size_t)req->content_len > max_len) {
+        return NULL;
     }
-    if (json) {
-        httpd_resp_sendstr(req, json);
-        cJSON_free(json);
-    } else {
-        httpd_resp_sendstr(req, "{\"error\":\"error\"}");
+    size_t len = (size_t)req->content_len;
+    char *buf = (char *)calloc(1, len + 1);
+    if (!buf) return NULL;
+
+    size_t got_total = 0;
+    while (got_total < len) {
+        int got = httpd_req_recv(req, buf + got_total, len - got_total);
+        if (got <= 0) {
+            if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            free(buf);
+            return NULL;
+        }
+        got_total += (size_t)got;
     }
-    if (close_conn) {
-        int sock = httpd_req_to_sockfd(req);
-        if (sock >= 0) httpd_sess_trigger_close(s_web.server, sock);
-    }
-    return ESP_OK;
+    buf[got_total] = '\0';
+    return buf;
 }
 
 static bool is_valid_note_id(const char *id, size_t len)
@@ -200,6 +283,28 @@ static bool is_valid_note_id(const char *id, size_t len)
         }
     }
     return true;
+}
+
+static const char *ota_state_str(orb_ota_state_t st)
+{
+    switch (st) {
+        case ORB_OTA_STATE_CHECKING:     return "checking";
+        case ORB_OTA_STATE_DOWNLOADING:  return "downloading";
+        case ORB_OTA_STATE_VERIFYING:    return "verifying";
+        case ORB_OTA_STATE_FLASHING:     return "flashing";
+        case ORB_OTA_STATE_READY_REBOOT: return "ready_reboot";
+        case ORB_OTA_STATE_ERROR:        return "error";
+        case ORB_OTA_STATE_IDLE:
+        default:                         return "idle";
+    }
+}
+
+static bool orbm_validator_cb(const char *path, void *ctx)
+{
+    orb_media_err_t *err_out = (orb_media_err_t *)ctx;
+    orb_media_err_t err = orb_media_verify_file(path);
+    if (err_out) *err_out = err;
+    return err == ORB_MEDIA_OK;
 }
 
 /* ---- HTTP Handlers ---- */
@@ -215,6 +320,17 @@ static esp_err_t handle_root_get(httpd_req_t *req)
     return httpd_resp_send(req, (const char *)orb_web_index_html_gz, (ssize_t)orb_web_index_html_gz_len);
 }
 
+static esp_err_t handle_setup_get(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "LAN only", true);
+    }
+    httpd_resp_set_type(req, "text/html; charset=utf-8");
+    httpd_resp_set_hdr(req, "Content-Encoding", "gzip");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, (const char *)orb_web_setup_html_gz, (ssize_t)orb_web_setup_html_gz_len);
+}
+
 static esp_err_t handle_api_info_get(httpd_req_t *req)
 {
     if (!is_lan_peer(req)) {
@@ -222,22 +338,26 @@ static esp_err_t handle_api_info_get(httpd_req_t *req)
     }
 
     uint64_t total_b = 0, free_b = 0;
-    (void)orb_web_fs_stat_media(s_web.media_dir, &total_b, &free_b);
+    (void)query_media_space(s_web.media_dir, &total_b, &free_b);
 
     char cur_path[ORB_WEB_PATH_MAX];
     snprintf(cur_path, sizeof(cur_path), "%s/current.orbm", s_web.media_dir);
-    orb_web_orbm_summary_t summary;
-    bool has_media = orb_web_fs_read_orbm_summary(cur_path, &summary);
+    orb_media_reader_t reader;
+    memset(&reader, 0, sizeof(reader));
+    bool has_media = (orb_media_open(&reader, cur_path, false) == ORB_MEDIA_OK);
+
+    char ver[32] = "";
+    orb_ota_get_version(ver, sizeof(ver));
 
     cJSON *root = cJSON_CreateObject();
     if (!root) {
-        orb_web_fs_free_summary(&summary);
+        if (has_media) orb_media_close(&reader);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
     cJSON_AddStringToObject(root, "device_name", s_web.device_name);
-    cJSON_AddStringToObject(root, "firmware_version", "0.2.0");
+    cJSON_AddStringToObject(root, "firmware_version", ver[0] ? ver : "dev");
     cJSON_AddNumberToObject(root, "free_bytes", (double)free_b);
     cJSON_AddNumberToObject(root, "total_bytes", (double)total_b);
     cJSON_AddBoolToObject(root, "has_media", has_media);
@@ -247,36 +367,420 @@ static esp_err_t handle_api_info_get(httpd_req_t *req)
     if (has_media) {
         cJSON *m = cJSON_AddObjectToObject(root, "media");
         if (m) {
-            cJSON_AddNumberToObject(m, "version", summary.version);
-            cJSON_AddNumberToObject(m, "frames", summary.frames);
-            cJSON_AddNumberToObject(m, "width", summary.width);
-            cJSON_AddNumberToObject(m, "height", summary.height);
-            cJSON_AddNumberToObject(m, "fps", summary.fps_x100 / 100.0);
-            cJSON_AddNumberToObject(m, "file_size", (double)summary.file_size);
-            if (summary.meta_json) {
-                cJSON *parsed_meta = cJSON_Parse(summary.meta_json);
-                if (parsed_meta) {
-                    cJSON_AddItemToObject(m, "meta", parsed_meta);
+            cJSON_AddNumberToObject(m, "version", reader.header.version);
+            cJSON_AddNumberToObject(m, "frames", reader.header.frame_count);
+            cJSON_AddNumberToObject(m, "width", reader.header.width);
+            cJSON_AddNumberToObject(m, "height", reader.header.height);
+            cJSON_AddNumberToObject(m, "fps", reader.header.fps_x100 / 100.0);
+            cJSON_AddNumberToObject(m, "file_size", (double)reader.file_size);
+            char *meta_buf = (char *)orb_net_malloc(4096);
+            if (meta_buf) {
+                size_t mlen = orb_media_format_meta_json(&reader.meta, meta_buf, 4096);
+                if (mlen > 0) {
+                    cJSON *parsed_meta = cJSON_Parse(meta_buf);
+                    if (parsed_meta) cJSON_AddItemToObject(m, "meta", parsed_meta);
                 }
+                orb_net_free(meta_buf);
             }
         }
+        orb_media_close(&reader);
     } else {
         cJSON_AddNullToObject(root, "media");
     }
 
-    orb_web_fs_free_summary(&summary);
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (!json) {
+    return send_json_obj(req, NULL, root, false);
+}
+
+static esp_err_t handle_api_setup_status_get(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "LAN only", true);
+    }
+
+    orb_net_status_t nst;
+    orb_net_get_status(&nst);
+
+    orb_ota_status_t ost;
+    orb_ota_get_status(&ost);
+
+    uint64_t total_b = 0, free_b = 0;
+    (void)query_media_space(s_web.media_dir, &total_b, &free_b);
+
+    char raw_key[256] = "";
+    char masked_key[16] = "";
+    bool has_key = orb_net_get_api_key(raw_key, sizeof(raw_key));
+    if (has_key) {
+        orb_setup_mask_api_key(raw_key, masked_key, sizeof(masked_key));
+    }
+    volatile uint8_t *kp = (volatile uint8_t *)raw_key;
+    for (size_t i = 0; i < sizeof(raw_key); i++) kp[i] = 0;
+
+    char manifest_url[256] = "";
+    orb_ota_get_manifest_url(manifest_url, sizeof(manifest_url));
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
-    httpd_resp_set_type(req, "application/json; charset=utf-8");
-    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-    esp_err_t err = httpd_resp_sendstr(req, json);
-    cJSON_free(json);
-    return err;
+    cJSON_AddStringToObject(root, "device_name", s_web.device_name);
+    cJSON_AddStringToObject(root, "firmware_version", ost.running_version);
+    cJSON_AddStringToObject(root, "ssid", nst.ssid);
+    cJSON_AddStringToObject(root, "ip", nst.ip);
+    cJSON_AddBoolToObject(root, "has_api_key", has_key);
+    cJSON_AddStringToObject(root, "api_key_masked", masked_key);
+    cJSON_AddStringToObject(root, "ota_running_partition", ost.running_slot);
+    cJSON_AddBoolToObject(root, "ota_pending_verify", ost.pending_verify);
+    cJSON_AddStringToObject(root, "ota_state", ota_state_str(ost.state));
+    cJSON_AddNumberToObject(root, "ota_progress", ost.progress_pct);
+    cJSON_AddStringToObject(root, "ota_stage", ost.stage);
+    cJSON_AddStringToObject(root, "ota_error", ost.error);
+    cJSON_AddBoolToObject(root, "ota_reboot_required", ost.reboot_required);
+    cJSON_AddBoolToObject(root, "assets_valid", ost.assets_valid);
+    cJSON_AddNumberToObject(root, "assets_version", ost.assets_version);
+    cJSON_AddNumberToObject(root, "assets_crc32", (double)ost.assets_crc32);
+    cJSON_AddStringToObject(root, "manifest_url", manifest_url);
+    cJSON_AddNumberToObject(root, "free_bytes", (double)free_b);
+    cJSON_AddNumberToObject(root, "total_bytes", (double)total_b);
+
+    return send_json_obj(req, NULL, root, false);
+}
+
+static esp_err_t handle_api_setup_key_post(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "仅支持局域网访问", true);
+    }
+    if (!verify_request_token(req)) {
+        return send_json_error(req, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期，请重新扫码", true);
+    }
+
+    char *body = recv_json_body(req, ORB_WEB_JSON_MAX_BODY);
+    if (!body) {
+        return send_json_error(req, "400 Bad Request", "invalid_body", "请求体无效", true);
+    }
+
+    cJSON *json = cJSON_Parse(body);
+    memset(body, 0, strlen(body));
+    free(body);
+    if (!json || !cJSON_IsObject(json)) {
+        if (json) cJSON_Delete(json);
+        return send_json_error(req, "400 Bad Request", "invalid_json", "JSON 解析失败", true);
+    }
+
+    const cJSON *jk = cJSON_GetObjectItemCaseSensitive(json, "api_key");
+    if (!cJSON_IsString(jk) || !jk->valuestring || jk->valuestring[0] == '\0') {
+        cJSON_Delete(json);
+        return send_json_error(req, "400 Bad Request", "missing_key", "请填写 API Key", false);
+    }
+
+    char candidate[256] = "";
+    snprintf(candidate, sizeof(candidate), "%s", jk->valuestring);
+    cJSON_Delete(json);
+
+    int http_status = 0;
+    int models_count = 0;
+    char err_msg[128] = "";
+    int vrc = orb_setup_validate_api_key(candidate, &http_status, &models_count,
+                                         err_msg, sizeof(err_msg));
+    if (vrc != ORB_NET_OK) {
+        volatile uint8_t *kp = (volatile uint8_t *)candidate;
+        for (size_t i = 0; i < sizeof(candidate); i++) kp[i] = 0;
+        const char *reason = err_msg[0] ? err_msg : "API Key 校验失败";
+        if (s_web.key_failed_cb) {
+            s_web.key_failed_cb(reason, s_web.updated_ctx);
+        }
+        /* Do NOT rotate one-time token on validation failure so user can fix typo and retry */
+        const char *st = (http_status == 401 || http_status == 403) ? "422 Unprocessable Entity"
+                                                                    : "502 Bad Gateway";
+        return send_json_error(req, st, "key_validation_failed", reason, false);
+    }
+
+    bool saved = orb_net_set_api_key(candidate);
+    char masked[16] = "";
+    orb_setup_mask_api_key(candidate, masked, sizeof(masked));
+    volatile uint8_t *kp = (volatile uint8_t *)candidate;
+    for (size_t i = 0; i < sizeof(candidate); i++) kp[i] = 0;
+
+    if (!saved) {
+        return send_json_error(req, "500 Internal Server Error", "nvs_write_failed",
+                               "写入 NVS 失败", false);
+    }
+
+    rotate_token_if_one_time();
+    if (s_web.key_updated_cb) {
+        s_web.key_updated_cb(masked, s_web.updated_ctx);
+    }
+
+    cJSON *ok = cJSON_CreateObject();
+    if (!ok) return send_json_error(req, "500 Internal Server Error", "oom", "OOM", false);
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "key_masked", masked);
+    cJSON_AddNumberToObject(ok, "models_count", models_count);
+    return send_json_obj(req, NULL, ok, false);
+}
+
+static esp_err_t handle_api_ota_post(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "仅支持局域网访问", true);
+    }
+    if (!verify_request_token(req)) {
+        return send_json_error(req, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期，请重新扫码", true);
+    }
+
+    if (xSemaphoreTake(s_web.upload_mux, 0) != pdTRUE) {
+        return send_json_error(req, "409 Conflict", "busy", "正在进行其他上传或升级任务", true);
+    }
+    atomic_store(&s_web.uploading, true);
+
+    esp_err_t ret = ESP_OK;
+    uint8_t *rx_buf = NULL;
+    bool stream_started = false;
+
+    if (req->content_len < 64) {
+        ret = send_json_error(req, "400 Bad Request", "invalid_length", "升级包长度异常", true);
+        goto cleanup;
+    }
+
+    char target_hdr[24] = "app";
+    (void)httpd_req_get_hdr_value_str(req, "X-Orb-Target", target_hdr, sizeof(target_hdr));
+    orb_ota_target_t target = (strcasecmp(target_hdr, "assets") == 0)
+                              ? ORB_OTA_TARGET_ASSETS : ORB_OTA_TARGET_APP;
+
+    char expect_sha[80] = "";
+    (void)httpd_req_get_hdr_value_str(req, "X-Orb-Sha256", expect_sha, sizeof(expect_sha));
+    char expect_ver[40] = "";
+    (void)httpd_req_get_hdr_value_str(req, "X-Orb-Expected-Version", expect_ver, sizeof(expect_ver));
+
+    char err_msg[96] = "";
+    int rc = orb_ota_stream_begin(target, (size_t)req->content_len,
+                                  expect_sha[0] ? expect_sha : NULL,
+                                  expect_ver[0] ? expect_ver : NULL,
+                                  err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        ret = send_json_error(req, "400 Bad Request", "ota_begin_failed",
+                              err_msg[0] ? err_msg : "OTA 初始化失败", true);
+        goto cleanup;
+    }
+    stream_started = true;
+
+    rx_buf = (uint8_t *)orb_net_malloc(ORB_WEB_RX_BUF_SIZE);
+    if (!rx_buf) {
+        orb_ota_stream_abort();
+        stream_started = false;
+        ret = send_json_error(req, "500 Internal Server Error", "oom", "内存不足", true);
+        goto cleanup;
+    }
+
+    size_t remain = (size_t)req->content_len;
+    while (remain > 0) {
+        size_t want = remain < ORB_WEB_RX_BUF_SIZE ? remain : ORB_WEB_RX_BUF_SIZE;
+        int got = httpd_req_recv(req, (char *)rx_buf, want);
+        if (got <= 0) {
+            if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            orb_ota_stream_abort();
+            stream_started = false;
+            ret = send_json_error(req, "400 Bad Request", "recv_aborted", "接收升级包中断", true);
+            goto cleanup;
+        }
+        rc = orb_ota_stream_write(rx_buf, (size_t)got, err_msg, sizeof(err_msg));
+        if (rc != ORB_OTA_OK) {
+            stream_started = false;
+            ret = send_json_error(req, "400 Bad Request", "ota_write_failed",
+                                  err_msg[0] ? err_msg : "写入或校验失败", true);
+            goto cleanup;
+        }
+        remain -= (size_t)got;
+    }
+
+    char new_ver[32] = "";
+    char got_sha[65] = "";
+    rc = orb_ota_stream_end(new_ver, sizeof(new_ver), got_sha, sizeof(got_sha),
+                            err_msg, sizeof(err_msg));
+    stream_started = false;
+    if (rc != ORB_OTA_OK) {
+        ret = send_json_error(req, "400 Bad Request", "ota_verify_failed",
+                              err_msg[0] ? err_msg : "镜像校验失败", true);
+        goto cleanup;
+    }
+
+    rotate_token_if_one_time();
+    char rb_tok[ORB_WEB_TOKEN_LEN + 1] = "";
+    issue_reboot_token(rb_tok, sizeof(rb_tok));
+
+    cJSON *ok = cJSON_CreateObject();
+    if (ok) {
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON_AddStringToObject(ok, "target", target == ORB_OTA_TARGET_ASSETS ? "assets" : "app");
+        cJSON_AddStringToObject(ok, "version", new_ver);
+        cJSON_AddStringToObject(ok, "sha256", got_sha);
+        cJSON_AddBoolToObject(ok, "reboot_required", true);
+        cJSON_AddStringToObject(ok, "reboot_token", rb_tok);
+        ret = send_json_obj(req, NULL, ok, false);
+    } else {
+        ret = httpd_resp_sendstr(req, "{\"ok\":true,\"reboot_required\":true}");
+    }
+
+cleanup:
+    if (stream_started) orb_ota_stream_abort();
+    orb_net_free(rx_buf);
+    atomic_store(&s_web.uploading, false);
+    xSemaphoreGive(s_web.upload_mux);
+    return ret;
+}
+
+static esp_err_t handle_api_ota_status_get(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "LAN only", true);
+    }
+
+    orb_ota_status_t st;
+    orb_ota_get_status(&st);
+    char murl[256] = "";
+    orb_ota_get_manifest_url(murl, sizeof(murl));
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
+        return ESP_FAIL;
+    }
+    cJSON_AddStringToObject(root, "state", ota_state_str(st.state));
+    cJSON_AddStringToObject(root, "target", st.target == ORB_OTA_TARGET_ASSETS ? "assets" : "app");
+    cJSON_AddNumberToObject(root, "progress_pct", st.progress_pct);
+    cJSON_AddNumberToObject(root, "bytes_done", (double)st.bytes_done);
+    cJSON_AddNumberToObject(root, "bytes_total", (double)st.bytes_total);
+    cJSON_AddStringToObject(root, "stage", st.stage);
+    cJSON_AddStringToObject(root, "error", st.error);
+    cJSON_AddStringToObject(root, "running_version", st.running_version);
+    cJSON_AddStringToObject(root, "target_version", st.target_version);
+    cJSON_AddStringToObject(root, "running_slot", st.running_slot);
+    cJSON_AddBoolToObject(root, "pending_verify", st.pending_verify);
+    cJSON_AddBoolToObject(root, "reboot_required", st.reboot_required);
+    cJSON_AddStringToObject(root, "manifest_url", murl);
+    return send_json_obj(req, NULL, root, false);
+}
+
+static esp_err_t handle_api_ota_check_post(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "仅支持局域网访问", true);
+    }
+
+    char custom_url[256] = "";
+    if (req->content_len > 0 && req->content_len <= ORB_WEB_JSON_MAX_BODY) {
+        char *body = recv_json_body(req, ORB_WEB_JSON_MAX_BODY);
+        if (body) {
+            cJSON *j = cJSON_Parse(body);
+            free(body);
+            if (j) {
+                const cJSON *ju = cJSON_GetObjectItemCaseSensitive(j, "manifest_url");
+                if (cJSON_IsString(ju) && ju->valuestring && ju->valuestring[0]) {
+                    snprintf(custom_url, sizeof(custom_url), "%s", ju->valuestring);
+                }
+                cJSON_Delete(j);
+            }
+        }
+    }
+
+    /* Persist manifest URL change only when request presents valid token (without consuming it) */
+    if (custom_url[0] != '\0' && verify_request_token(req)) {
+        (void)orb_ota_set_manifest_url(custom_url);
+    }
+
+    orb_ota_manifest_t man;
+    char err_msg[96] = "";
+    int rc = orb_ota_check_manifest(custom_url[0] ? custom_url : NULL, &man,
+                                    err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        return send_json_error(req, "502 Bad Gateway", "manifest_check_failed",
+                               err_msg[0] ? err_msg : "检查更新失败", false);
+    }
+
+    char cur_ver[32] = "";
+    orb_ota_get_version(cur_ver, sizeof(cur_ver));
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return send_json_error(req, "500 Internal Server Error", "oom", "OOM", false);
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddStringToObject(root, "current_version", cur_ver);
+    cJSON_AddStringToObject(root, "version", man.version);
+    cJSON_AddStringToObject(root, "published_at", man.published_at);
+    cJSON_AddStringToObject(root, "notes", man.notes);
+    cJSON_AddBoolToObject(root, "update_available", man.update_available);
+    cJSON_AddBoolToObject(root, "has_assets", man.has_assets);
+    cJSON_AddBoolToObject(root, "assets_update_needed", man.assets_update_needed);
+    cJSON_AddNumberToObject(root, "min_assets_version", man.min_assets_version);
+    cJSON_AddNumberToObject(root, "app_size", (double)man.app_size);
+    return send_json_obj(req, NULL, root, false);
+}
+
+static esp_err_t handle_api_ota_apply_post(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "仅支持局域网访问", true);
+    }
+    if (!verify_request_token(req)) {
+        return send_json_error(req, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期", true);
+    }
+
+    char custom_url[256] = "";
+    if (req->content_len > 0 && req->content_len <= ORB_WEB_JSON_MAX_BODY) {
+        char *body = recv_json_body(req, ORB_WEB_JSON_MAX_BODY);
+        if (body) {
+            cJSON *j = cJSON_Parse(body);
+            free(body);
+            if (j) {
+                const cJSON *ju = cJSON_GetObjectItemCaseSensitive(j, "manifest_url");
+                if (cJSON_IsString(ju) && ju->valuestring && ju->valuestring[0]) {
+                    snprintf(custom_url, sizeof(custom_url), "%s", ju->valuestring);
+                    (void)orb_ota_set_manifest_url(custom_url);
+                }
+                cJSON_Delete(j);
+            }
+        }
+    }
+
+    char err_msg[96] = "";
+    int rc = orb_ota_start_online_update(custom_url[0] ? custom_url : NULL, err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        return send_json_error(req, "409 Conflict", "ota_start_failed",
+                               err_msg[0] ? err_msg : "无法启动在线升级", false);
+    }
+
+    rotate_token_if_one_time();
+    char rb_tok[ORB_WEB_TOKEN_LEN + 1] = "";
+    issue_reboot_token(rb_tok, sizeof(rb_tok));
+
+    cJSON *ok = cJSON_CreateObject();
+    if (!ok) return send_json_error(req, "500 Internal Server Error", "oom", "OOM", false);
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "status", "started");
+    cJSON_AddStringToObject(ok, "reboot_token", rb_tok);
+    return send_json_obj(req, "202 Accepted", ok, false);
+}
+
+static esp_err_t handle_api_ota_reboot_post(httpd_req_t *req)
+{
+    if (!is_lan_peer(req)) {
+        return send_json_error(req, "403 Forbidden", "forbidden", "仅支持局域网访问", true);
+    }
+    if (!consume_reboot_or_main_token(req)) {
+        return send_json_error(req, "401 Unauthorized", "unauthorized", "重启令牌无效", true);
+    }
+
+    cJSON *ok = cJSON_CreateObject();
+    if (ok) {
+        cJSON_AddBoolToObject(ok, "ok", true);
+        cJSON_AddStringToObject(ok, "message", "正在重启设备");
+        send_json_obj(req, NULL, ok, true);
+    } else {
+        httpd_resp_sendstr(req, "{\"ok\":true}");
+    }
+    orb_ota_request_reboot(500);
+    return ESP_OK;
 }
 
 static esp_err_t handle_api_media_post(httpd_req_t *req)
@@ -288,14 +792,13 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         return send_json_error(req, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期", true);
     }
 
-    /* Single concurrent upload limit */
     if (xSemaphoreTake(s_web.upload_mux, 0) != pdTRUE) {
         return send_json_error(req, "409 Conflict", "busy", "正在接收另一个上传", true);
     }
     atomic_store(&s_web.uploading, true);
 
     esp_err_t ret = ESP_OK;
-    FILE *fp = NULL;
+    orb_fs_file_t *fp = NULL;
     uint8_t *rx_buf = NULL;
     char incoming_path[ORB_WEB_PATH_MAX];
     char current_path[ORB_WEB_PATH_MAX];
@@ -307,53 +810,57 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         goto cleanup;
     }
 
+    /* Pre-write storage check: reclaim oldest meeting notes if free space is tight */
     uint64_t total_b = 0, free_b = 0;
-    (void)orb_web_fs_stat_media(s_web.media_dir, &total_b, &free_b);
+    (void)query_media_space(s_web.media_dir, &total_b, &free_b);
+    const uint64_t need_b = (uint64_t)req->content_len + 32768ULL;
+    if (need_b > free_b) {
+        size_t deleted = 0;
+        size_t freed = orb_meeting_notes_reclaim_bytes((size_t)(need_b - free_b), &deleted);
+        if (deleted > 0) {
+            ESP_LOGI(TAG, "Reclaimed %zu B (%zu notes) before Frame media write", freed, deleted);
+            (void)query_media_space(s_web.media_dir, &total_b, &free_b);
+        }
+    }
     if ((uint64_t)req->content_len > free_b) {
-        ret = send_json_error(req, "413 Payload Too Large", "insufficient_space", "板端剩余存储空间不足", true);
+        ret = send_json_error(req, "413 Payload Too Large", "insufficient_space",
+                              "板端剩余存储空间不足", true);
         goto cleanup;
     }
 
-    rx_buf = (uint8_t *)malloc(ORB_WEB_RX_BUF_SIZE);
+    rx_buf = (uint8_t *)orb_net_malloc(ORB_WEB_RX_BUF_SIZE);
     if (!rx_buf) {
         ret = send_json_error(req, "500 Internal Server Error", "oom", "内存不足", true);
         goto cleanup;
     }
 
-    fp = fopen(incoming_path, "wb");
+    fp = orb_platform_fs_open(incoming_path, "wb");
     if (!fp) {
-        ESP_LOGE(TAG, "Failed to open %s (errno=%d)", incoming_path, errno);
+        ESP_LOGE(TAG, "Failed to open %s via orb_platform_fs", incoming_path);
         ret = send_json_error(req, "500 Internal Server Error", "fs_open_failed", "无法写入媒体文件", true);
         goto cleanup;
     }
 
     size_t total_len = (size_t)req->content_len;
-    size_t prefix_remain = total_len - 4;
     size_t remain = total_len;
-    uint32_t crc_acc = 0xFFFFFFFFu;
-    uint8_t tail_crc[4] = {0};
-    size_t tail_pos = 0;
-
     while (remain > 0) {
         size_t to_read = remain < ORB_WEB_RX_BUF_SIZE ? remain : ORB_WEB_RX_BUF_SIZE;
         int got = httpd_req_recv(req, (char *)rx_buf, to_read);
         if (got <= 0) {
-            if (got == HTTPD_SOCK_ERR_TIMEOUT) {
-                continue;
-            }
-            fclose(fp);
+            if (got == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            orb_platform_fs_close(fp);
             fp = NULL;
-            remove(incoming_path);
+            orb_platform_fs_remove(incoming_path);
             ret = send_json_error(req, "400 Bad Request", "recv_aborted", "接收数据中断", true);
             goto cleanup;
         }
 
         size_t ugot = (size_t)got;
-        if (fwrite(rx_buf, 1, ugot, fp) != ugot) {
+        if (orb_platform_fs_write(fp, rx_buf, ugot) != ugot) {
             int werr = errno;
-            fclose(fp);
+            orb_platform_fs_close(fp);
             fp = NULL;
-            remove(incoming_path);
+            orb_platform_fs_remove(incoming_path);
             if (werr == ENOSPC) {
                 ret = send_json_error(req, "413 Payload Too Large", "insufficient_space", "存储空间已满", true);
             } else {
@@ -361,49 +868,34 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
             }
             goto cleanup;
         }
-
-        size_t prefix_take = ugot < prefix_remain ? ugot : prefix_remain;
-        if (prefix_take > 0) {
-            crc_acc = crc32_ieee_step(crc_acc, rx_buf, prefix_take);
-            prefix_remain -= prefix_take;
-        }
-        for (size_t i = prefix_take; i < ugot && tail_pos < 4; i++) {
-            tail_crc[tail_pos++] = rx_buf[i];
-        }
         remain -= ugot;
     }
 
-    fflush(fp);
-    fclose(fp);
+    if (!orb_platform_fs_close(fp)) {
+        fp = NULL;
+        orb_platform_fs_remove(incoming_path);
+        ret = send_json_error(req, "500 Internal Server Error", "write_failed", "落盘文件失败", true);
+        goto cleanup;
+    }
     fp = NULL;
 
-    uint32_t computed_crc = crc_acc ^ 0xFFFFFFFFu;
-    uint32_t expected_crc = (uint32_t)tail_crc[0]
-                          | ((uint32_t)tail_crc[1] << 8)
-                          | ((uint32_t)tail_crc[2] << 16)
-                          | ((uint32_t)tail_crc[3] << 24);
-
-    char err_msg[96] = {0};
-    orb_web_orbm_summary_t summary = {0};
-    if (!orb_web_fs_validate_orbm(incoming_path, total_len, computed_crc, expected_crc,
-                                  &summary, err_msg, sizeof(err_msg))) {
-        remove(incoming_path);
-        ret = send_json_error(req, "400 Bad Request", "invalid_orbm", err_msg, true);
-        goto cleanup;
-    }
-
-    if (!orb_web_fs_atomic_replace(incoming_path, current_path)) {
-        remove(incoming_path);
-        ret = send_json_error(req, "500 Internal Server Error", "rename_failed", "替换挂画文件失败", true);
-        goto cleanup;
-    }
-
-    if (s_web.cfg.one_time_token) {
-        if (xSemaphoreTake(s_web.token_mux, pdMS_TO_TICKS(1000)) == pdTRUE) {
-            generate_token_locked(s_web.token, sizeof(s_web.token));
-            xSemaphoreGive(s_web.token_mux);
+    /* Validate ORBM header/frame index/CRC32 and atomically swap via unified orb_platform_fs */
+    orb_media_err_t verr = ORB_MEDIA_OK;
+    if (!orb_platform_fs_atomic_replace(incoming_path, current_path, orbm_validator_cb, &verr)) {
+        orb_platform_fs_remove(incoming_path);
+        if (verr != ORB_MEDIA_OK) {
+            ret = send_json_error(req, "400 Bad Request", "invalid_orbm", "ORBM 校验失败", true);
+        } else {
+            ret = send_json_error(req, "500 Internal Server Error", "rename_failed", "替换挂画文件失败", true);
         }
+        goto cleanup;
     }
+
+    rotate_token_if_one_time();
+
+    orb_media_reader_t summary;
+    memset(&summary, 0, sizeof(summary));
+    bool has_summary = (orb_media_open(&summary, current_path, false) == ORB_MEDIA_OK);
 
     if (s_web.updated_cb) {
         s_web.updated_cb(s_web.updated_ctx);
@@ -412,26 +904,18 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     cJSON *ok = cJSON_CreateObject();
     if (ok) {
         cJSON_AddBoolToObject(ok, "ok", true);
-        cJSON_AddNumberToObject(ok, "file_size", (double)summary.file_size);
-        cJSON_AddNumberToObject(ok, "frames", summary.frames);
-        cJSON_AddNumberToObject(ok, "fps", summary.fps_x100 / 100.0);
-        char *json = cJSON_PrintUnformatted(ok);
-        cJSON_Delete(ok);
-        httpd_resp_set_type(req, "application/json; charset=utf-8");
-        httpd_resp_set_hdr(req, "Cache-Control", "no-store");
-        if (json) {
-            ret = httpd_resp_sendstr(req, json);
-            cJSON_free(json);
-        } else {
-            ret = httpd_resp_sendstr(req, "{\"ok\":true}");
-        }
+        cJSON_AddNumberToObject(ok, "file_size", (double)(has_summary ? summary.file_size : total_len));
+        cJSON_AddNumberToObject(ok, "frames", has_summary ? summary.header.frame_count : 1);
+        cJSON_AddNumberToObject(ok, "fps", has_summary ? (summary.header.fps_x100 / 100.0) : 0.0);
+        ret = send_json_obj(req, NULL, ok, false);
     } else {
         ret = httpd_resp_sendstr(req, "{\"ok\":true}");
     }
+    if (has_summary) orb_media_close(&summary);
 
 cleanup:
-    if (fp) fclose(fp);
-    free(rx_buf);
+    if (fp) orb_platform_fs_close(fp);
+    orb_net_free(rx_buf);
     atomic_store(&s_web.uploading, false);
     xSemaphoreGive(s_web.upload_mux);
     return ret;
@@ -471,7 +955,7 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
 
     char md_path[ORB_WEB_PATH_MAX];
     snprintf(md_path, sizeof(md_path), "%s/%s.md", s_web.notes_dir, note_id);
-    if (!orb_web_fs_file_info(md_path, NULL)) {
+    if (!orb_platform_fs_exists(md_path)) {
         return send_json_error(req, "404 Not Found", "note_not_found", "未找到该会议纪要", false);
     }
 
@@ -482,7 +966,7 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
         return httpd_resp_send(req, (const char *)orb_web_notes_html_gz, (ssize_t)orb_web_notes_html_gz_len);
     }
 
-    FILE *fp = fopen(md_path, "rb");
+    orb_fs_file_t *fp = orb_platform_fs_open(md_path, "rb");
     if (!fp) {
         return send_json_error(req, "404 Not Found", "note_not_found", NULL, false);
     }
@@ -496,16 +980,16 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
         httpd_resp_set_hdr(req, "Content-Disposition", disp);
     }
 
-    char *chunk = (char *)malloc(ORB_WEB_NOTE_CHUNK_SIZE);
+    char *chunk = (char *)orb_net_malloc(ORB_WEB_NOTE_CHUNK_SIZE);
     if (!chunk) {
-        fclose(fp);
+        orb_platform_fs_close(fp);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
 
     esp_err_t err = ESP_OK;
     while (true) {
-        size_t n = fread(chunk, 1, ORB_WEB_NOTE_CHUNK_SIZE, fp);
+        size_t n = orb_platform_fs_read(fp, chunk, ORB_WEB_NOTE_CHUNK_SIZE);
         if (n > 0) {
             err = httpd_resp_send_chunk(req, chunk, (ssize_t)n);
             if (err != ESP_OK) break;
@@ -515,8 +999,8 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
     if (err == ESP_OK) {
         err = httpd_resp_send_chunk(req, NULL, 0);
     }
-    free(chunk);
-    fclose(fp);
+    orb_net_free(chunk);
+    orb_platform_fs_close(fp);
     return err;
 }
 
@@ -538,10 +1022,13 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
              (s_web.cfg.media_dir && s_web.cfg.media_dir[0]) ? s_web.cfg.media_dir : "/media");
     snprintf(s_web.notes_dir, sizeof(s_web.notes_dir), "%s",
              (s_web.cfg.notes_dir && s_web.cfg.notes_dir[0]) ? s_web.cfg.notes_dir : "/media/notes");
+    (void)orb_platform_fs_init();
     (void)mkdir(s_web.notes_dir, 0755);
 
-    s_web.updated_cb  = s_web.cfg.on_media_updated;
-    s_web.updated_ctx = s_web.cfg.user_ctx;
+    s_web.updated_cb     = s_web.cfg.on_media_updated;
+    s_web.key_updated_cb = s_web.cfg.on_key_updated;
+    s_web.key_failed_cb  = s_web.cfg.on_key_failed;
+    s_web.updated_ctx    = s_web.cfg.user_ctx;
 
     if (!s_web.token_mux)  s_web.token_mux  = xSemaphoreCreateMutex();
     if (!s_web.upload_mux) s_web.upload_mux = xSemaphoreCreateMutex();
@@ -551,16 +1038,17 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
 
     atomic_store(&s_web.uploading, false);
     generate_token_locked(s_web.token, sizeof(s_web.token));
+    s_web.reboot_token[0] = '\0';
 
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.server_port       = s_web.cfg.port;
     hcfg.uri_match_fn      = httpd_uri_match_wildcard;
     hcfg.core_id           = 0;
     hcfg.task_priority     = 4;
-    hcfg.stack_size        = 8192;
-    hcfg.max_uri_handlers  = 8;
-    hcfg.recv_wait_timeout = 15;
-    hcfg.send_wait_timeout = 15;
+    hcfg.stack_size        = 10240; /* Internal SRAM stack: Flash/FATFS/NVS + TLS GET /v1/models */
+    hcfg.max_uri_handlers  = 16;
+    hcfg.recv_wait_timeout = 20;
+    hcfg.send_wait_timeout = 20;
 
     esp_err_t err = httpd_start(&s_web.server, &hcfg);
     if (err != ESP_OK) {
@@ -568,23 +1056,23 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
         return err;
     }
 
-    static const httpd_uri_t u_root = {
-        .uri = "/", .method = HTTP_GET, .handler = handle_root_get, .user_ctx = NULL
+    static const httpd_uri_t kUris[] = {
+        { .uri = "/",                .method = HTTP_GET,  .handler = handle_root_get },
+        { .uri = "/setup",           .method = HTTP_GET,  .handler = handle_setup_get },
+        { .uri = "/api/info",        .method = HTTP_GET,  .handler = handle_api_info_get },
+        { .uri = "/api/setup/status",.method = HTTP_GET,  .handler = handle_api_setup_status_get },
+        { .uri = "/api/setup/key",   .method = HTTP_POST, .handler = handle_api_setup_key_post },
+        { .uri = "/api/media",       .method = HTTP_POST, .handler = handle_api_media_post },
+        { .uri = "/api/ota",         .method = HTTP_POST, .handler = handle_api_ota_post },
+        { .uri = "/api/ota/status",  .method = HTTP_GET,  .handler = handle_api_ota_status_get },
+        { .uri = "/api/ota/check",   .method = HTTP_POST, .handler = handle_api_ota_check_post },
+        { .uri = "/api/ota/apply",   .method = HTTP_POST, .handler = handle_api_ota_apply_post },
+        { .uri = "/api/ota/reboot",  .method = HTTP_POST, .handler = handle_api_ota_reboot_post },
+        { .uri = "/notes/*",         .method = HTTP_GET,  .handler = handle_notes_get },
     };
-    static const httpd_uri_t u_info = {
-        .uri = "/api/info", .method = HTTP_GET, .handler = handle_api_info_get, .user_ctx = NULL
-    };
-    static const httpd_uri_t u_media = {
-        .uri = "/api/media", .method = HTTP_POST, .handler = handle_api_media_post, .user_ctx = NULL
-    };
-    static const httpd_uri_t u_notes = {
-        .uri = "/notes/*", .method = HTTP_GET, .handler = handle_notes_get, .user_ctx = NULL
-    };
-
-    httpd_register_uri_handler(s_web.server, &u_root);
-    httpd_register_uri_handler(s_web.server, &u_info);
-    httpd_register_uri_handler(s_web.server, &u_media);
-    httpd_register_uri_handler(s_web.server, &u_notes);
+    for (size_t i = 0; i < sizeof(kUris) / sizeof(kUris[0]); i++) {
+        httpd_register_uri_handler(s_web.server, &kUris[i]);
+    }
 
     ESP_LOGI(TAG, "orb_web started on port %u (lan_only=%d, one_time_token=%d)",
              (unsigned)s_web.cfg.port, (int)s_web.cfg.lan_only, (int)s_web.cfg.one_time_token);
@@ -632,4 +1120,10 @@ void orb_web_set_media_updated_cb(orb_web_media_updated_cb_t cb, void *user_ctx)
 {
     s_web.updated_cb  = cb;
     s_web.updated_ctx = user_ctx;
+}
+
+void orb_web_set_key_updated_cb(orb_web_key_updated_cb_t cb, void *user_ctx)
+{
+    s_web.key_updated_cb = cb;
+    s_web.updated_ctx    = user_ctx;
 }

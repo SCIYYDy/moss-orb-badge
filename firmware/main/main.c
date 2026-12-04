@@ -11,8 +11,10 @@
 #include "orb_hal.h"
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
+#include "orb_platform_ota.h"
 #include "orb_ui.h"
 #include "orb_web.h"
+#include "sys/orb_sys_setup.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,16 +91,30 @@ static void mount_font_assets(void)
 
 typedef struct {
     char upload_url[128];
+    char setup_url[128];
+    char masked_key[32];
+    char key_err[128];
     bool reload_media;
+    bool notify_key_saved;
+    bool notify_key_failed;
 } web_ui_sync_t;
 
 static void web_ui_sync_async_cb(void *arg)
 {
     web_ui_sync_t *msg = (web_ui_sync_t *)arg;
     if (!msg) return;
-    orb_frame_push_upload_url(msg->upload_url);
+    if (msg->upload_url[0] || !msg->notify_key_failed) {
+        orb_frame_push_upload_url(msg->upload_url);
+        orb_sys_set_setup_url(msg->setup_url);
+    }
     if (msg->reload_media) {
         orb_frame_reload_media();
+    }
+    if (msg->notify_key_saved) {
+        orb_sys_setup_notify_key_saved(msg->masked_key);
+    }
+    if (msg->notify_key_failed) {
+        orb_sys_setup_notify_key_failed(msg->key_err);
     }
     free(msg);
 }
@@ -120,8 +136,10 @@ static void push_web_state_to_ui(bool reload_media)
         orb_web_get_token(tok, sizeof(tok));
         if (tok[0] != '\0') {
             snprintf(msg->upload_url, sizeof(msg->upload_url), "http://%s/?token=%s", ip, tok);
+            snprintf(msg->setup_url, sizeof(msg->setup_url), "http://%s/setup?token=%s", ip, tok);
         } else {
             snprintf(msg->upload_url, sizeof(msg->upload_url), "http://%s/", ip);
+            snprintf(msg->setup_url, sizeof(msg->setup_url), "http://%s/setup", ip);
         }
     }
 
@@ -135,6 +153,72 @@ static void on_web_media_updated(void *user_ctx)
     (void)user_ctx;
     ESP_LOGI(TAG, "orb_web upload complete; notifying Frame UI to reload and refresh token QR");
     push_web_state_to_ui(true);
+}
+
+static void on_web_key_updated(const char *masked_key, void *user_ctx)
+{
+    (void)user_ctx;
+    ESP_LOGI(TAG, "MOSS API Key saved via /setup (%s); refreshing token QR & notifying UI",
+             masked_key ? masked_key : "****");
+    web_ui_sync_t *msg = (web_ui_sync_t *)calloc(1, sizeof(*msg));
+    if (!msg) return;
+    msg->notify_key_saved = true;
+    snprintf(msg->masked_key, sizeof(msg->masked_key), "%s", masked_key ? masked_key : "****");
+
+    char ip[16] = "";
+    if (s_net_url_mux && xSemaphoreTake(s_net_url_mux, pdMS_TO_TICKS(500)) == pdTRUE) {
+        snprintf(ip, sizeof(ip), "%s", s_board_ip);
+        xSemaphoreGive(s_net_url_mux);
+    }
+    if (ip[0] != '\0' && orb_web_is_running()) {
+        char tok[32] = "";
+        orb_web_get_token(tok, sizeof(tok));
+        if (tok[0] != '\0') {
+            snprintf(msg->upload_url, sizeof(msg->upload_url), "http://%s/?token=%s", ip, tok);
+            snprintf(msg->setup_url, sizeof(msg->setup_url), "http://%s/setup?token=%s", ip, tok);
+        }
+    }
+    if (!orb_live_async_call(web_ui_sync_async_cb, msg)) {
+        free(msg);
+    }
+}
+
+static void on_web_key_failed(const char *reason, void *user_ctx)
+{
+    (void)user_ctx;
+    web_ui_sync_t *msg = (web_ui_sync_t *)calloc(1, sizeof(*msg));
+    if (!msg) return;
+    msg->notify_key_failed = true;
+    snprintf(msg->key_err, sizeof(msg->key_err), "%s", reason ? reason : "API Key 校验失败");
+    if (!orb_live_async_call(web_ui_sync_async_cb, msg)) {
+        free(msg);
+    }
+}
+
+static void ota_progress_async_cb(void *arg)
+{
+    orb_ota_status_t *st = (orb_ota_status_t *)arg;
+    if (!st) return;
+    orb_sys_setup_show_ota(st);
+    free(st);
+}
+
+static void on_ota_progress(const orb_ota_status_t *status, void *user_ctx)
+{
+    (void)user_ctx;
+    if (!status) return;
+    orb_ota_status_t *copy = (orb_ota_status_t *)malloc(sizeof(*copy));
+    if (!copy) return;
+    *copy = *status;
+    if (!orb_live_async_call(ota_progress_async_cb, copy)) {
+        free(copy);
+    }
+}
+
+static void lvgl_alive_probe_cb(void *arg)
+{
+    SemaphoreHandle_t done = (SemaphoreHandle_t)arg;
+    if (done) xSemaphoreGive(done);
 }
 
 static void on_net_status_changed(const orb_net_status_t *status, void *user_data)
@@ -155,6 +239,8 @@ static void on_net_status_changed(const orb_net_status_t *status, void *user_dat
         if (!orb_web_is_running()) {
             orb_web_config_t wcfg = ORB_WEB_CONFIG_DEFAULT();
             wcfg.on_media_updated = on_web_media_updated;
+            wcfg.on_key_updated   = on_web_key_updated;
+            wcfg.on_key_failed    = on_web_key_failed;
             wcfg.user_ctx         = NULL;
             esp_err_t werr = orb_web_start(&wcfg);
             if (werr != ESP_OK) {
@@ -187,23 +273,30 @@ void app_main(void)
 
     if (orb_platform_fs_init()) {
         (void)mkdir("/media/notes", 0755);
+        /* Apply any verified staged assets.bin BEFORE mmap'ing 'assets' partition */
+        (void)orb_ota_apply_pending_assets_on_boot();
     } else {
         ESP_LOGW(TAG, "orb_platform_fs_init failed; /media unavailable");
     }
 
     orb_live_set_lvgl_lock(orb_hal_display_lock, orb_hal_display_unlock);
 
-    if (orb_net_init() != ORB_NET_OK) {
+    bool net_ok = (orb_net_init() == ORB_NET_OK);
+    if (!net_ok) {
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
     orb_hal_power_apply_wifi_ps(false);
 
     mount_font_assets();
+    orb_ota_init();
+    orb_ota_set_progress_cb(on_ota_progress, NULL);
 
+    bool ui_ok = false;
     if (orb_hal_display_lock(UINT32_MAX)) {
         if (!orb_ui_init()) {
             ESP_LOGE(TAG, "orb_ui_init failed");
         } else {
+            ui_ok = true;
 #ifdef ORB_USE_FAKE_BACKENDS
             ESP_LOGW(TAG, "ORB_USE_FAKE_BACKENDS enabled: using fake app backends");
             orb_live_use_fake_all();
@@ -211,6 +304,7 @@ void app_main(void)
             orb_live_register_all();
             ESP_LOGI(TAG, "Real cloud backends registered (MOSS / Meeting / Frame)");
 #endif
+            orb_sys_boot_evaluate();
         }
         orb_hal_display_unlock();
     } else {
@@ -222,6 +316,26 @@ void app_main(void)
     orb_net_get_status(&net_st);
     if (net_st.state == ORB_WIFI_CONNECTED && net_st.ip[0] != '\0') {
         on_net_status_changed(&net_st, NULL);
+    }
+
+    /* Confirm new OTA firmware valid only after display, UI, fonts, net, and LVGL task self-test pass */
+    if (orb_ota_is_pending_verify()) {
+        bool lvgl_alive = false;
+        SemaphoreHandle_t probe_sem = xSemaphoreCreateBinary();
+        if (probe_sem) {
+            if (orb_live_async_call(lvgl_alive_probe_cb, probe_sem)) {
+                lvgl_alive = (xSemaphoreTake(probe_sem, pdMS_TO_TICKS(3000)) == pdTRUE);
+            }
+            vSemaphoreDelete(probe_sem);
+        }
+        orb_ota_self_test_t checks = {
+            .display_ok  = true,
+            .ui_ok       = ui_ok,
+            .fonts_ok    = orb_fonts_is_ready(),
+            .net_init_ok = net_ok,
+            .tasks_alive = lvgl_alive,
+        };
+        (void)orb_ota_run_boot_self_test(&checks);
     }
 
     log_mem_snapshot("boot_after_ui");

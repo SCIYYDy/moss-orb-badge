@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Gzip web/index.html and web/notes.html and emit a C byte-array source file."""
+"""Gzip web/index.html, web/notes.html, and web/setup.html into a C byte-array source file."""
 
 import gzip
 import pathlib
 import sys
 
-MAX_INDEX_GZ_BYTES = 300 * 1024
+MAX_ASSET_GZ_BYTES = 300 * 1024
 
 
 def format_c_array(name: str, data: bytes) -> str:
@@ -19,23 +19,26 @@ def format_c_array(name: str, data: bytes) -> str:
 
 
 def main() -> int:
-    if len(sys.argv) != 4:
-        print("Usage: pack_assets.py <index.html> <notes.html> <out.c>", file=sys.stderr)
+    if len(sys.argv) != 5:
+        print("Usage: pack_assets.py <index.html> <notes.html> <setup.html> <out.c>", file=sys.stderr)
         return 2
 
     index_path = pathlib.Path(sys.argv[1])
     notes_path = pathlib.Path(sys.argv[2])
-    out_path = pathlib.Path(sys.argv[3])
+    setup_path = pathlib.Path(sys.argv[3])
+    out_path = pathlib.Path(sys.argv[4])
 
     index_gz = gzip.compress(index_path.read_bytes(), compresslevel=9, mtime=0)
     notes_gz = gzip.compress(notes_path.read_bytes(), compresslevel=9, mtime=0)
+    setup_gz = gzip.compress(setup_path.read_bytes(), compresslevel=9, mtime=0)
 
-    if len(index_gz) > MAX_INDEX_GZ_BYTES:
-        print(
-            f"ERROR: gzipped {index_path} is {len(index_gz)} bytes (> {MAX_INDEX_GZ_BYTES})",
-            file=sys.stderr,
-        )
-        return 1
+    for p, gz in ((index_path, index_gz), (notes_path, notes_gz), (setup_path, setup_gz)):
+        if len(gz) > MAX_ASSET_GZ_BYTES:
+            print(
+                f"ERROR: gzipped {p} is {len(gz)} bytes (> {MAX_ASSET_GZ_BYTES})",
+                file=sys.stderr,
+            )
+            return 1
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(
@@ -44,11 +47,14 @@ def main() -> int:
         + format_c_array("orb_web_index_html_gz", index_gz)
         + "\n\n"
         + format_c_array("orb_web_notes_html_gz", notes_gz)
+        + "\n\n"
+        + format_c_array("orb_web_setup_html_gz", setup_gz)
         + "\n",
         encoding="utf-8",
     )
     print(
         f"[orb_web] packed index.html ({len(index_gz)} B gz) + notes.html ({len(notes_gz)} B gz)"
+        f" + setup.html ({len(setup_gz)} B gz)"
     )
     return 0
 

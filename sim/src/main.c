@@ -2,6 +2,7 @@
 #include "orb_feedback.h"
 #include "orb_theme.h"
 #include "orb_ui.h"
+#include "orb_platform_ota.h"
 #include "sim_platform.h"
 #include "sim_audio.h"
 #include "sim_fonts.h"
@@ -93,6 +94,8 @@ static void init_lvgl_common(bool live_mode, uint16_t web_port)
         fprintf(stderr, "orb_sim: sim_fonts_init() failed\n");
         exit(1);
     }
+
+    orb_ota_init();
 
     if (!orb_ui_init()) {
         sim_live_lvgl_unlock();
@@ -238,6 +241,12 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             if (sscanf(p, "%*s %31s", k) == 1) {
                 if (strcasecmp(k, "H") == 0 || strcasecmp(k, "PWR") == 0) {
                     sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_SHORT_CLICK);
+                } else if (strcasecmp(k, "PWR_LONG") == 0) {
+                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_LONG_PRESS);
+                } else if (strcasecmp(k, "PWR_DOWN") == 0) {
+                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_PRESS);
+                } else if (strcasecmp(k, "PWR_UP") == 0) {
+                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_RELEASE);
                 } else if (strcasecmp(k, "B") == 0 || strcasecmp(k, "BOOT") == 0) {
                     sim_platform_push_btn(ORB_BTN_BOOT, ORB_BTN_EVT_SHORT_CLICK);
                 } else if (strcasecmp(k, "SPACE") == 0 || strcasecmp(k, "SHAKE") == 0) {

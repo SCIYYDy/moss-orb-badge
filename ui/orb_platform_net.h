@@ -120,6 +120,12 @@ bool orb_net_set_api_key(const char *api_key);
 /** Returns true if a non-empty API key is available. */
 bool orb_net_has_api_key(void);
 
+/** Erase stored MOSS API Key from NVS / KV store. */
+bool orb_net_clear_api_key(void);
+
+/** Erase stored Wi-Fi credentials and disconnect STA (used by Factory Reset / Re-provision). */
+bool orb_net_clear_wifi(void);
+
 /* ---- HTTP(S) Common Types ---- */
 
 typedef struct {

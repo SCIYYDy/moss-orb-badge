@@ -179,3 +179,6 @@ CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
 CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
+# OTA App Rollback Protection (confirm new firmware valid only after boot self-test passes)
+# Note: NVS Encryption (CONFIG_NVS_ENCRYPTION / HMAC eFuse) is intentionally kept OFF by default.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

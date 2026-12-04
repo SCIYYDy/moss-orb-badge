@@ -1,6 +1,10 @@
 #include "sim_web.h"
 #include "media/orb_media.h"
 #include "orb_platform_fs.h"
+#include "orb_platform_net.h"
+#include "orb_platform_ota.h"
+#include "sys/orb_notes_policy.h"
+#include "sys/orb_sys_setup.h"
 
 #include "cJSON.h"
 
@@ -26,6 +30,7 @@
 #define SIM_WEB_TOKEN_LEN       12
 #define SIM_WEB_MAX_HDR_BYTES   16384
 #define SIM_WEB_MAX_UPLOAD_SIZE (16u * 1024u * 1024u)
+#define SIM_WEB_MAX_JSON_BODY   4096
 #define SIM_WEB_IO_BUF_SIZE     8192
 
 static struct {
@@ -39,9 +44,14 @@ static struct {
     bool                       one_time_token;
     char                       web_dir[256];
     char                       token[SIM_WEB_TOKEN_LEN + 1];
+    char                       reboot_token[SIM_WEB_TOKEN_LEN + 1];
     pthread_mutex_t            token_mux;
     sim_web_media_updated_cb_t updated_cb;
+    sim_web_key_updated_cb_t   key_updated_cb;
+    sim_web_key_failed_cb_t    key_failed_cb;
     void                      *updated_ctx;
+    void                      *key_updated_ctx;
+    void                      *key_failed_ctx;
 } s_sw = {
     .listen_fd = -1,
     .token_mux = PTHREAD_MUTEX_INITIALIZER,
@@ -115,6 +125,20 @@ static bool is_valid_note_id(const char *id, size_t len)
     return true;
 }
 
+static const char *ota_state_str(orb_ota_state_t st)
+{
+    switch (st) {
+        case ORB_OTA_STATE_CHECKING:     return "checking";
+        case ORB_OTA_STATE_DOWNLOADING:  return "downloading";
+        case ORB_OTA_STATE_VERIFYING:    return "verifying";
+        case ORB_OTA_STATE_FLASHING:     return "flashing";
+        case ORB_OTA_STATE_READY_REBOOT: return "ready_reboot";
+        case ORB_OTA_STATE_ERROR:        return "error";
+        case ORB_OTA_STATE_IDLE:
+        default:                         return "idle";
+    }
+}
+
 static bool send_all(int fd, const void *buf, size_t len)
 {
     const uint8_t *p = (const uint8_t *)buf;
@@ -145,54 +169,44 @@ static void send_response(int fd, const char *status, const char *content_type,
                         "\r\n",
                         status, content_type, body_len,
                         extra_hdrs ? extra_hdrs : "");
-    if (hlen > 0) {
-        (void)send_all(fd, hdr, (size_t)hlen);
-    }
-    if (body && body_len > 0) {
-        (void)send_all(fd, body, body_len);
-    }
+    if (hlen > 0) (void)send_all(fd, hdr, (size_t)hlen);
+    if (body && body_len > 0) (void)send_all(fd, body, body_len);
+}
+
+static void send_json_obj(int fd, const char *status, cJSON *root)
+{
+    char *json = root ? cJSON_PrintUnformatted(root) : NULL;
+    if (root) cJSON_Delete(root);
+    const char *body = json ? json : "{}";
+    send_response(fd, status ? status : "200 OK", "application/json; charset=utf-8",
+                  NULL, body, strlen(body));
+    if (json) cJSON_free(json);
 }
 
 static void send_json_error(int fd, const char *status, const char *err_code, const char *message)
 {
     cJSON *root = cJSON_CreateObject();
     if (!root) {
-        const char *fallback = "{\"error\":\"oom\"}";
+        const char *fallback = "{\"ok\":false,\"error\":\"oom\"}";
         send_response(fd, status, "application/json; charset=utf-8", NULL, fallback, strlen(fallback));
         return;
     }
+    cJSON_AddBoolToObject(root, "ok", false);
     cJSON_AddStringToObject(root, "error", err_code ? err_code : "error");
     if (message) cJSON_AddStringToObject(root, "message", message);
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json) {
-        send_response(fd, status, "application/json; charset=utf-8", NULL, json, strlen(json));
-        cJSON_free(json);
-    } else {
-        const char *fallback = "{\"error\":\"error\"}";
-        send_response(fd, status, "application/json; charset=utf-8", NULL, fallback, strlen(fallback));
-    }
+    send_json_obj(fd, status, root);
 }
 
 static bool send_host_file(int fd, const char *host_path, const char *content_type)
 {
     FILE *fp = fopen(host_path, "rb");
     if (!fp) return false;
-    if (fseek(fp, 0, SEEK_END) != 0) {
-        fclose(fp);
-        return false;
-    }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
     long sz = ftell(fp);
-    if (sz < 0) {
-        fclose(fp);
-        return false;
-    }
+    if (sz < 0) { fclose(fp); return false; }
     rewind(fp);
     uint8_t *buf = (uint8_t *)malloc((size_t)sz + 1);
-    if (!buf) {
-        fclose(fp);
-        return false;
-    }
+    if (!buf) { fclose(fp); return false; }
     size_t got = (sz > 0) ? fread(buf, 1, (size_t)sz, fp) : 0;
     fclose(fp);
     send_response(fd, "200 OK", content_type, NULL, buf, got);
@@ -250,12 +264,99 @@ static bool extract_header_value(const char *hdr_block, const char *hdr_name, ch
     return false;
 }
 
+static bool verify_token_from_req(const char *hdr_block, const char *query)
+{
+    char provided[64] = "";
+    if (!extract_header_value(hdr_block, "X-Orb-Token", provided, sizeof(provided)) || provided[0] == '\0') {
+        if (!extract_query_param(query, "token", provided, sizeof(provided))) {
+            return false;
+        }
+    }
+    bool ok = false;
+    pthread_mutex_lock(&s_sw.token_mux);
+    ok = const_time_eq(provided, s_sw.token);
+    pthread_mutex_unlock(&s_sw.token_mux);
+    return ok;
+}
+
+static bool consume_reboot_or_main_token(const char *hdr_block, const char *query)
+{
+    char provided[64] = "";
+    if (!extract_header_value(hdr_block, "X-Orb-Token", provided, sizeof(provided)) || provided[0] == '\0') {
+        if (!extract_query_param(query, "token", provided, sizeof(provided))) {
+            return false;
+        }
+    }
+    bool ok = false;
+    pthread_mutex_lock(&s_sw.token_mux);
+    if (s_sw.reboot_token[0] != '\0' && const_time_eq(provided, s_sw.reboot_token)) {
+        s_sw.reboot_token[0] = '\0';
+        ok = true;
+    } else if (const_time_eq(provided, s_sw.token)) {
+        if (s_sw.one_time_token) generate_token_locked(s_sw.token, sizeof(s_sw.token));
+        ok = true;
+    }
+    pthread_mutex_unlock(&s_sw.token_mux);
+    return ok;
+}
+
+static void rotate_token_if_one_time(void)
+{
+    if (!s_sw.one_time_token) return;
+    pthread_mutex_lock(&s_sw.token_mux);
+    generate_token_locked(s_sw.token, sizeof(s_sw.token));
+    pthread_mutex_unlock(&s_sw.token_mux);
+}
+
+static void issue_reboot_token(char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return;
+    pthread_mutex_lock(&s_sw.token_mux);
+    generate_token_locked(s_sw.reboot_token, sizeof(s_sw.reboot_token));
+    snprintf(out, out_sz, "%s", s_sw.reboot_token);
+    pthread_mutex_unlock(&s_sw.token_mux);
+}
+
+static char *read_request_body_small(int fd, const char *hdr_block,
+                                     const uint8_t *initial_body, size_t initial_len,
+                                     size_t max_len)
+{
+    char cl_str[32] = "";
+    if (!extract_header_value(hdr_block, "Content-Length", cl_str, sizeof(cl_str))) {
+        return NULL;
+    }
+    long long cl = strtoll(cl_str, NULL, 10);
+    if (cl < 0 || (size_t)cl > max_len) return NULL;
+    size_t want = (size_t)cl;
+    char *buf = (char *)calloc(1, want + 1);
+    if (!buf) return NULL;
+
+    size_t got = 0;
+    if (initial_len > 0) {
+        size_t cp = initial_len < want ? initial_len : want;
+        memcpy(buf, initial_body, cp);
+        got = cp;
+    }
+    while (got < want) {
+        ssize_t n = recv(fd, buf + got, want - got, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            return NULL;
+        }
+        if (n == 0) { free(buf); return NULL; }
+        got += (size_t)n;
+    }
+    buf[got] = '\0';
+    return buf;
+}
+
 /* ---- Endpoint Handlers ---- */
 
 static void handle_api_info(int fd)
 {
-    uint64_t total_b = 12ULL * 1024ULL * 1024ULL;
-    uint64_t free_b  = 10ULL * 1024ULL * 1024ULL;
+    uint64_t total_b = 6500ULL * 1024ULL;
+    uint64_t free_b  = 6000ULL * 1024ULL;
     struct statvfs vfs;
     if (statvfs(".", &vfs) == 0) {
         uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)vfs.f_frsize;
@@ -266,6 +367,9 @@ static void handle_api_info(int fd)
     memset(&reader, 0, sizeof(reader));
     bool has_media = (orb_media_open(&reader, ORB_MEDIA_CURRENT_PATH, false) == ORB_MEDIA_OK);
 
+    char ver[32] = "";
+    orb_ota_get_version(ver, sizeof(ver));
+
     cJSON *root = cJSON_CreateObject();
     if (!root) {
         if (has_media) orb_media_close(&reader);
@@ -274,7 +378,7 @@ static void handle_api_info(int fd)
     }
 
     cJSON_AddStringToObject(root, "device_name", "moss-orb-badge-sim");
-    cJSON_AddStringToObject(root, "firmware_version", "0.2.0-sim");
+    cJSON_AddStringToObject(root, "firmware_version", ver[0] ? ver : "dev-sim");
     cJSON_AddNumberToObject(root, "free_bytes", (double)free_b);
     cJSON_AddNumberToObject(root, "total_bytes", (double)total_b);
     cJSON_AddBoolToObject(root, "has_media", has_media);
@@ -302,29 +406,364 @@ static void handle_api_info(int fd)
         cJSON_AddNullToObject(root, "media");
     }
 
-    char *json = cJSON_PrintUnformatted(root);
-    cJSON_Delete(root);
-    if (json) {
-        send_response(fd, "200 OK", "application/json; charset=utf-8", NULL, json, strlen(json));
-        cJSON_free(json);
-    } else {
-        send_json_error(fd, "500 Internal Server Error", "oom", "OOM");
-    }
+    send_json_obj(fd, "200 OK", root);
 }
 
-static bool verify_token_from_req(const char *hdr_block, const char *query)
+static void handle_api_setup_status(int fd)
 {
-    char provided[64] = "";
-    if (!extract_header_value(hdr_block, "X-Orb-Token", provided, sizeof(provided)) || provided[0] == '\0') {
-        if (!extract_query_param(query, "token", provided, sizeof(provided))) {
-            return false;
+    orb_net_status_t nst;
+    orb_net_get_status(&nst);
+    orb_ota_status_t ost;
+    orb_ota_get_status(&ost);
+
+    char raw_key[256] = "";
+    char masked[16] = "";
+    bool has_key = orb_net_get_api_key(raw_key, sizeof(raw_key));
+    if (has_key) orb_setup_mask_api_key(raw_key, masked, sizeof(masked));
+    memset(raw_key, 0, sizeof(raw_key));
+
+    char murl[256] = "";
+    orb_ota_get_manifest_url(murl, sizeof(murl));
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) {
+        send_json_error(fd, "500 Internal Server Error", "oom", "OOM");
+        return;
+    }
+    cJSON_AddStringToObject(root, "device_name", "moss-orb-badge-sim");
+    cJSON_AddStringToObject(root, "firmware_version", ost.running_version);
+    cJSON_AddStringToObject(root, "ssid", nst.ssid);
+    cJSON_AddStringToObject(root, "ip", nst.ip);
+    cJSON_AddBoolToObject(root, "has_api_key", has_key);
+    cJSON_AddStringToObject(root, "api_key_masked", masked);
+    cJSON_AddStringToObject(root, "ota_running_partition", ost.running_slot);
+    cJSON_AddBoolToObject(root, "ota_pending_verify", ost.pending_verify);
+    cJSON_AddStringToObject(root, "ota_state", ota_state_str(ost.state));
+    cJSON_AddNumberToObject(root, "ota_progress", ost.progress_pct);
+    cJSON_AddStringToObject(root, "ota_stage", ost.stage);
+    cJSON_AddStringToObject(root, "ota_error", ost.error);
+    cJSON_AddBoolToObject(root, "ota_reboot_required", ost.reboot_required);
+    cJSON_AddBoolToObject(root, "assets_valid", ost.assets_valid);
+    cJSON_AddNumberToObject(root, "assets_version", ost.assets_version);
+    cJSON_AddNumberToObject(root, "assets_crc32", (double)ost.assets_crc32);
+    cJSON_AddStringToObject(root, "manifest_url", murl);
+    cJSON_AddNumberToObject(root, "free_bytes", (double)(6000ULL * 1024ULL));
+    cJSON_AddNumberToObject(root, "total_bytes", (double)(6500ULL * 1024ULL));
+    send_json_obj(fd, "200 OK", root);
+}
+
+static void handle_api_setup_key_post(int fd, const char *hdr_block, const char *query,
+                                      const uint8_t *initial_body, size_t initial_len)
+{
+    if (!verify_token_from_req(hdr_block, query)) {
+        send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期，请重新扫码");
+        return;
+    }
+
+    char *body = read_request_body_small(fd, hdr_block, initial_body, initial_len, SIM_WEB_MAX_JSON_BODY);
+    if (!body) {
+        send_json_error(fd, "400 Bad Request", "invalid_body", "请求体无效");
+        return;
+    }
+    cJSON *j = cJSON_Parse(body);
+    memset(body, 0, strlen(body));
+    free(body);
+    if (!j || !cJSON_IsObject(j)) {
+        if (j) cJSON_Delete(j);
+        send_json_error(fd, "400 Bad Request", "invalid_json", "JSON 解析失败");
+        return;
+    }
+
+    const cJSON *jk = cJSON_GetObjectItemCaseSensitive(j, "api_key");
+    if (!cJSON_IsString(jk) || !jk->valuestring || !jk->valuestring[0]) {
+        cJSON_Delete(j);
+        send_json_error(fd, "400 Bad Request", "missing_key", "请填写 API Key");
+        return;
+    }
+
+    char candidate[256] = "";
+    snprintf(candidate, sizeof(candidate), "%s", jk->valuestring);
+    cJSON_Delete(j);
+
+    int http_status = 0, models_count = 0;
+    char err_msg[128] = "";
+    int vrc = orb_setup_validate_api_key(candidate, &http_status, &models_count,
+                                         err_msg, sizeof(err_msg));
+    if (vrc != ORB_NET_OK) {
+        memset(candidate, 0, sizeof(candidate));
+        const char *reason = err_msg[0] ? err_msg : "API Key 校验失败";
+        if (s_sw.key_failed_cb) {
+            s_sw.key_failed_cb(reason, s_sw.key_failed_ctx);
+        }
+        const char *st = (http_status == 401 || http_status == 403)
+                         ? "422 Unprocessable Entity" : "502 Bad Gateway";
+        send_json_error(fd, st, "key_validation_failed", reason);
+        return;
+    }
+
+    bool saved = orb_net_set_api_key(candidate);
+    char masked[16] = "";
+    orb_setup_mask_api_key(candidate, masked, sizeof(masked));
+    memset(candidate, 0, sizeof(candidate));
+
+    if (!saved) {
+        send_json_error(fd, "500 Internal Server Error", "kv_write_failed", "保存 API Key 失败");
+        return;
+    }
+
+    rotate_token_if_one_time();
+    if (s_sw.key_updated_cb) {
+        s_sw.key_updated_cb(masked, s_sw.key_updated_ctx);
+    }
+
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "key_masked", masked);
+    cJSON_AddNumberToObject(ok, "models_count", models_count);
+    send_json_obj(fd, "200 OK", ok);
+}
+
+static void handle_api_ota_post(int fd, const char *hdr_block, const char *query,
+                                const uint8_t *initial_body, size_t initial_len)
+{
+    if (!verify_token_from_req(hdr_block, query)) {
+        send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期");
+        return;
+    }
+
+    bool expected_false = false;
+    if (!atomic_compare_exchange_strong(&s_sw.uploading, &expected_false, true)) {
+        send_json_error(fd, "409 Conflict", "busy", "正在进行其他上传或升级任务");
+        return;
+    }
+
+    char cl_str[32] = "";
+    if (!extract_header_value(hdr_block, "Content-Length", cl_str, sizeof(cl_str))) {
+        atomic_store(&s_sw.uploading, false);
+        send_json_error(fd, "400 Bad Request", "invalid_length", "缺少 Content-Length");
+        return;
+    }
+    long long cl_ll = strtoll(cl_str, NULL, 10);
+    if (cl_ll < 64 || (uint64_t)cl_ll > SIM_WEB_MAX_UPLOAD_SIZE) {
+        atomic_store(&s_sw.uploading, false);
+        send_json_error(fd, "400 Bad Request", "invalid_length", "升级包长度异常");
+        return;
+    }
+    size_t content_len = (size_t)cl_ll;
+
+    char expect_hdr[64] = "";
+    if (extract_header_value(hdr_block, "Expect", expect_hdr, sizeof(expect_hdr)) &&
+        strcasecmp(expect_hdr, "100-continue") == 0) {
+        const char *cont = "HTTP/1.1 100 Continue\r\n\r\n";
+        (void)send_all(fd, cont, strlen(cont));
+    }
+
+    char target_hdr[24] = "app";
+    (void)extract_header_value(hdr_block, "X-Orb-Target", target_hdr, sizeof(target_hdr));
+    orb_ota_target_t target = (strcasecmp(target_hdr, "assets") == 0)
+                              ? ORB_OTA_TARGET_ASSETS : ORB_OTA_TARGET_APP;
+
+    char expect_sha[80] = "";
+    (void)extract_header_value(hdr_block, "X-Orb-Sha256", expect_sha, sizeof(expect_sha));
+    char expect_ver[40] = "";
+    (void)extract_header_value(hdr_block, "X-Orb-Expected-Version", expect_ver, sizeof(expect_ver));
+
+    char err_msg[96] = "";
+    int rc = orb_ota_stream_begin(target, content_len,
+                                  expect_sha[0] ? expect_sha : NULL,
+                                  expect_ver[0] ? expect_ver : NULL,
+                                  err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        atomic_store(&s_sw.uploading, false);
+        send_json_error(fd, "400 Bad Request", "ota_begin_failed", err_msg);
+        return;
+    }
+
+    size_t written = 0;
+    if (initial_len > 0) {
+        size_t take = initial_len < content_len ? initial_len : content_len;
+        rc = orb_ota_stream_write(initial_body, take, err_msg, sizeof(err_msg));
+        if (rc != ORB_OTA_OK) {
+            atomic_store(&s_sw.uploading, false);
+            send_json_error(fd, "400 Bad Request", "ota_write_failed", err_msg);
+            return;
+        }
+        written += take;
+    }
+
+    uint8_t rx_buf[SIM_WEB_IO_BUF_SIZE];
+    while (written < content_len) {
+        size_t want = content_len - written;
+        if (want > sizeof(rx_buf)) want = sizeof(rx_buf);
+        ssize_t n = recv(fd, rx_buf, want, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            orb_ota_stream_abort();
+            atomic_store(&s_sw.uploading, false);
+            send_json_error(fd, "400 Bad Request", "recv_aborted", "接收数据中断");
+            return;
+        }
+        if (n == 0) {
+            orb_ota_stream_abort();
+            atomic_store(&s_sw.uploading, false);
+            send_json_error(fd, "400 Bad Request", "recv_aborted", "连接意外关闭");
+            return;
+        }
+        rc = orb_ota_stream_write(rx_buf, (size_t)n, err_msg, sizeof(err_msg));
+        if (rc != ORB_OTA_OK) {
+            atomic_store(&s_sw.uploading, false);
+            send_json_error(fd, "400 Bad Request", "ota_write_failed", err_msg);
+            return;
+        }
+        written += (size_t)n;
+    }
+
+    char new_ver[32] = "";
+    char got_sha[65] = "";
+    rc = orb_ota_stream_end(new_ver, sizeof(new_ver), got_sha, sizeof(got_sha),
+                            err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        atomic_store(&s_sw.uploading, false);
+        send_json_error(fd, "400 Bad Request", "ota_verify_failed", err_msg);
+        return;
+    }
+
+    rotate_token_if_one_time();
+    char rb_tok[SIM_WEB_TOKEN_LEN + 1] = "";
+    issue_reboot_token(rb_tok, sizeof(rb_tok));
+
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "target", target == ORB_OTA_TARGET_ASSETS ? "assets" : "app");
+    cJSON_AddStringToObject(ok, "version", new_ver);
+    cJSON_AddStringToObject(ok, "sha256", got_sha);
+    cJSON_AddBoolToObject(ok, "reboot_required", true);
+    cJSON_AddStringToObject(ok, "reboot_token", rb_tok);
+    send_json_obj(fd, "200 OK", ok);
+    atomic_store(&s_sw.uploading, false);
+}
+
+static void handle_api_ota_status(int fd)
+{
+    orb_ota_status_t st;
+    orb_ota_get_status(&st);
+    char murl[256] = "";
+    orb_ota_get_manifest_url(murl, sizeof(murl));
+
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddStringToObject(root, "state", ota_state_str(st.state));
+    cJSON_AddStringToObject(root, "target", st.target == ORB_OTA_TARGET_ASSETS ? "assets" : "app");
+    cJSON_AddNumberToObject(root, "progress_pct", st.progress_pct);
+    cJSON_AddNumberToObject(root, "bytes_done", (double)st.bytes_done);
+    cJSON_AddNumberToObject(root, "bytes_total", (double)st.bytes_total);
+    cJSON_AddStringToObject(root, "stage", st.stage);
+    cJSON_AddStringToObject(root, "error", st.error);
+    cJSON_AddStringToObject(root, "running_version", st.running_version);
+    cJSON_AddStringToObject(root, "target_version", st.target_version);
+    cJSON_AddStringToObject(root, "running_slot", st.running_slot);
+    cJSON_AddBoolToObject(root, "pending_verify", st.pending_verify);
+    cJSON_AddBoolToObject(root, "reboot_required", st.reboot_required);
+    cJSON_AddStringToObject(root, "manifest_url", murl);
+    send_json_obj(fd, "200 OK", root);
+}
+
+static void handle_api_ota_check_post(int fd, const char *hdr_block, const char *query,
+                                      const uint8_t *initial_body, size_t initial_len)
+{
+    char custom_url[256] = "";
+    char *body = read_request_body_small(fd, hdr_block, initial_body, initial_len, SIM_WEB_MAX_JSON_BODY);
+    if (body) {
+        cJSON *j = cJSON_Parse(body);
+        free(body);
+        if (j) {
+            const cJSON *ju = cJSON_GetObjectItemCaseSensitive(j, "manifest_url");
+            if (cJSON_IsString(ju) && ju->valuestring && ju->valuestring[0]) {
+                snprintf(custom_url, sizeof(custom_url), "%s", ju->valuestring);
+            }
+            cJSON_Delete(j);
         }
     }
-    bool ok = false;
-    pthread_mutex_lock(&s_sw.token_mux);
-    ok = const_time_eq(provided, s_sw.token);
-    pthread_mutex_unlock(&s_sw.token_mux);
-    return ok;
+
+    if (custom_url[0] != '\0' && verify_token_from_req(hdr_block, query)) {
+        (void)orb_ota_set_manifest_url(custom_url);
+    }
+
+    orb_ota_manifest_t man;
+    char err_msg[96] = "";
+    int rc = orb_ota_check_manifest(custom_url[0] ? custom_url : NULL, &man, err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        send_json_error(fd, "502 Bad Gateway", "manifest_check_failed", err_msg);
+        return;
+    }
+
+    char cur_ver[32] = "";
+    orb_ota_get_version(cur_ver, sizeof(cur_ver));
+    cJSON *root = cJSON_CreateObject();
+    cJSON_AddBoolToObject(root, "ok", true);
+    cJSON_AddStringToObject(root, "current_version", cur_ver);
+    cJSON_AddStringToObject(root, "version", man.version);
+    cJSON_AddStringToObject(root, "published_at", man.published_at);
+    cJSON_AddStringToObject(root, "notes", man.notes);
+    cJSON_AddBoolToObject(root, "update_available", man.update_available);
+    cJSON_AddBoolToObject(root, "has_assets", man.has_assets);
+    cJSON_AddBoolToObject(root, "assets_update_needed", man.assets_update_needed);
+    cJSON_AddNumberToObject(root, "min_assets_version", man.min_assets_version);
+    cJSON_AddNumberToObject(root, "app_size", (double)man.app_size);
+    send_json_obj(fd, "200 OK", root);
+}
+
+static void handle_api_ota_apply_post(int fd, const char *hdr_block, const char *query,
+                                      const uint8_t *initial_body, size_t initial_len)
+{
+    if (!verify_token_from_req(hdr_block, query)) {
+        send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期");
+        return;
+    }
+
+    char custom_url[256] = "";
+    char *body = read_request_body_small(fd, hdr_block, initial_body, initial_len, SIM_WEB_MAX_JSON_BODY);
+    if (body) {
+        cJSON *j = cJSON_Parse(body);
+        free(body);
+        if (j) {
+            const cJSON *ju = cJSON_GetObjectItemCaseSensitive(j, "manifest_url");
+            if (cJSON_IsString(ju) && ju->valuestring && ju->valuestring[0]) {
+                snprintf(custom_url, sizeof(custom_url), "%s", ju->valuestring);
+                (void)orb_ota_set_manifest_url(custom_url);
+            }
+            cJSON_Delete(j);
+        }
+    }
+
+    char err_msg[96] = "";
+    int rc = orb_ota_start_online_update(custom_url[0] ? custom_url : NULL, err_msg, sizeof(err_msg));
+    if (rc != ORB_OTA_OK) {
+        send_json_error(fd, "409 Conflict", "ota_start_failed", err_msg);
+        return;
+    }
+
+    rotate_token_if_one_time();
+    char rb_tok[SIM_WEB_TOKEN_LEN + 1] = "";
+    issue_reboot_token(rb_tok, sizeof(rb_tok));
+
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "status", "started");
+    cJSON_AddStringToObject(ok, "reboot_token", rb_tok);
+    send_json_obj(fd, "202 Accepted", ok);
+}
+
+static void handle_api_ota_reboot_post(int fd, const char *hdr_block, const char *query)
+{
+    if (!consume_reboot_or_main_token(hdr_block, query)) {
+        send_json_error(fd, "401 Unauthorized", "unauthorized", "重启令牌无效");
+        return;
+    }
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddStringToObject(ok, "message", "模拟器正在模拟重启");
+    send_json_obj(fd, "200 OK", ok);
+    orb_ota_request_reboot(150);
 }
 
 static void handle_api_media_post(int fd, const char *hdr_block, const char *query,
@@ -362,6 +801,14 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         (void)send_all(fd, cont, strlen(cont));
     }
 
+    /* Enforce virtual 6.5 MB media partition budget in sim: reclaim oldest notes if needed */
+    size_t cur_sz = 0;
+    (void)orb_platform_fs_size(ORB_MEDIA_CURRENT_PATH, &cur_sz);
+    const size_t sim_quota = 6500u * 1024u;
+    if (cur_sz + content_len + 32768u > sim_quota) {
+        (void)orb_meeting_notes_reclaim_bytes(cur_sz + content_len + 32768u - sim_quota, NULL);
+    }
+
     orb_fs_file_t *fp = orb_platform_fs_open(ORB_MEDIA_INCOMING_PATH, "wb");
     if (!fp) {
         atomic_store(&s_sw.uploading, false);
@@ -373,11 +820,8 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
     bool io_ok = true;
     if (initial_len > 0) {
         size_t take = initial_len < content_len ? initial_len : content_len;
-        if (orb_platform_fs_write(fp, initial_body, take) != take) {
-            io_ok = false;
-        } else {
-            written += take;
-        }
+        if (orb_platform_fs_write(fp, initial_body, take) != take) io_ok = false;
+        else written += take;
     }
 
     uint8_t rx_buf[SIM_WEB_IO_BUF_SIZE];
@@ -390,10 +834,7 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
             io_ok = false;
             break;
         }
-        if (n == 0) {
-            io_ok = false;
-            break;
-        }
+        if (n == 0) { io_ok = false; break; }
         if (orb_platform_fs_write(fp, rx_buf, (size_t)n) != (size_t)n) {
             io_ok = false;
             break;
@@ -424,11 +865,7 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         return;
     }
 
-    if (s_sw.one_time_token) {
-        pthread_mutex_lock(&s_sw.token_mux);
-        generate_token_locked(s_sw.token, sizeof(s_sw.token));
-        pthread_mutex_unlock(&s_sw.token_mux);
-    }
+    rotate_token_if_one_time();
 
     orb_media_reader_t summary;
     memset(&summary, 0, sizeof(summary));
@@ -439,24 +876,11 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
     }
 
     cJSON *ok = cJSON_CreateObject();
-    if (ok) {
-        cJSON_AddBoolToObject(ok, "ok", true);
-        cJSON_AddNumberToObject(ok, "file_size", (double)(has_summary ? summary.file_size : content_len));
-        cJSON_AddNumberToObject(ok, "frames", has_summary ? summary.header.frame_count : 1);
-        cJSON_AddNumberToObject(ok, "fps", has_summary ? (summary.header.fps_x100 / 100.0) : 0.0);
-        char *json = cJSON_PrintUnformatted(ok);
-        cJSON_Delete(ok);
-        if (json) {
-            send_response(fd, "200 OK", "application/json; charset=utf-8", NULL, json, strlen(json));
-            cJSON_free(json);
-        } else {
-            const char *fb = "{\"ok\":true}";
-            send_response(fd, "200 OK", "application/json; charset=utf-8", NULL, fb, strlen(fb));
-        }
-    } else {
-        const char *fb = "{\"ok\":true}";
-        send_response(fd, "200 OK", "application/json; charset=utf-8", NULL, fb, strlen(fb));
-    }
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddNumberToObject(ok, "file_size", (double)(has_summary ? summary.file_size : content_len));
+    cJSON_AddNumberToObject(ok, "frames", has_summary ? summary.header.frame_count : 1);
+    cJSON_AddNumberToObject(ok, "fps", has_summary ? (summary.header.fps_x100 / 100.0) : 0.0);
+    send_json_obj(fd, "200 OK", ok);
 
     if (has_summary) orb_media_close(&summary);
     atomic_store(&s_sw.uploading, false);
@@ -536,7 +960,7 @@ static void handle_notes_get(int fd, const char *path, const char *query)
 
 static void handle_client(int fd)
 {
-    struct timeval tv = { .tv_sec = 10, .tv_usec = 0 };
+    struct timeval tv = { .tv_sec = 15, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #ifdef SO_NOSIGPIPE
@@ -592,8 +1016,7 @@ static void handle_client(int fd)
         snprintf(path, sizeof(path), "%s", target);
     }
 
-    /* Null-terminate header block safely for header parsing (initial_body stays after +4) */
-    buf[hdr_len - 2] = '\0'; /* keep final "\r\n" right before NUL */
+    buf[hdr_len - 2] = '\0';
 
     if (strcmp(method, "GET") == 0) {
         if (strcmp(path, "/") == 0 || strcmp(path, "/index.html") == 0) {
@@ -602,15 +1025,39 @@ static void handle_client(int fd)
             if (!send_host_file(fd, index_path, "text/html; charset=utf-8")) {
                 send_json_error(fd, "500 Internal Server Error", "missing_asset", "web/index.html not found");
             }
+        } else if (strcmp(path, "/setup") == 0 || strcmp(path, "/setup.html") == 0) {
+            char setup_path[320];
+            snprintf(setup_path, sizeof(setup_path), "%s/setup.html", s_sw.web_dir);
+            if (!send_host_file(fd, setup_path, "text/html; charset=utf-8")) {
+                send_json_error(fd, "500 Internal Server Error", "missing_asset", "web/setup.html not found");
+            }
         } else if (strcmp(path, "/api/info") == 0) {
             handle_api_info(fd);
+        } else if (strcmp(path, "/api/setup/status") == 0) {
+            handle_api_setup_status(fd);
+        } else if (strcmp(path, "/api/ota/status") == 0) {
+            handle_api_ota_status(fd);
         } else if (strncmp(path, "/notes/", 7) == 0) {
             handle_notes_get(fd, path, query);
         } else {
             send_json_error(fd, "404 Not Found", "not_found", "Not found");
         }
-    } else if (strcmp(method, "POST") == 0 && strcmp(path, "/api/media") == 0) {
-        handle_api_media_post(fd, buf, query, initial_body, initial_len);
+    } else if (strcmp(method, "POST") == 0) {
+        if (strcmp(path, "/api/media") == 0) {
+            handle_api_media_post(fd, buf, query, initial_body, initial_len);
+        } else if (strcmp(path, "/api/setup/key") == 0) {
+            handle_api_setup_key_post(fd, buf, query, initial_body, initial_len);
+        } else if (strcmp(path, "/api/ota") == 0) {
+            handle_api_ota_post(fd, buf, query, initial_body, initial_len);
+        } else if (strcmp(path, "/api/ota/check") == 0) {
+            handle_api_ota_check_post(fd, buf, query, initial_body, initial_len);
+        } else if (strcmp(path, "/api/ota/apply") == 0) {
+            handle_api_ota_apply_post(fd, buf, query, initial_body, initial_len);
+        } else if (strcmp(path, "/api/ota/reboot") == 0) {
+            handle_api_ota_reboot_post(fd, buf, query);
+        } else {
+            send_json_error(fd, "404 Not Found", "not_found", "Not found");
+        }
     } else {
         send_json_error(fd, "405 Method Not Allowed", "method_not_allowed", "Method not allowed");
     }
@@ -665,7 +1112,6 @@ bool sim_web_start(uint16_t port,
 
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
         if (port != 0) {
-            /* Fallback to ephemeral port if requested port is busy */
             addr.sin_port = 0;
             if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
                 close(fd);
@@ -698,6 +1144,7 @@ bool sim_web_start(uint16_t port,
 
     pthread_mutex_lock(&s_sw.token_mux);
     generate_token_locked(s_sw.token, sizeof(s_sw.token));
+    s_sw.reboot_token[0] = '\0';
     pthread_mutex_unlock(&s_sw.token_mux);
 
     if (pthread_create(&s_sw.thread, NULL, sim_web_thread_main, NULL) != 0) {
@@ -713,13 +1160,23 @@ bool sim_web_start(uint16_t port,
     return true;
 }
 
+void sim_web_set_key_updated_cb(sim_web_key_updated_cb_t cb, void *user_ctx)
+{
+    s_sw.key_updated_cb  = cb;
+    s_sw.key_updated_ctx = user_ctx;
+}
+
+void sim_web_set_key_failed_cb(sim_web_key_failed_cb_t cb, void *user_ctx)
+{
+    s_sw.key_failed_cb  = cb;
+    s_sw.key_failed_ctx = user_ctx;
+}
+
 void sim_web_stop(void)
 {
     if (!atomic_load(&s_sw.running)) return;
     atomic_store(&s_sw.stop_req, true);
-    if (s_sw.listen_fd >= 0) {
-        shutdown(s_sw.listen_fd, SHUT_RDWR);
-    }
+    if (s_sw.listen_fd >= 0) shutdown(s_sw.listen_fd, SHUT_RDWR);
     if (s_sw.thread_started) {
         pthread_join(s_sw.thread, NULL);
         s_sw.thread_started = false;
@@ -752,25 +1209,32 @@ void sim_web_get_token(char *out_buf, size_t buf_sz)
 void sim_web_get_base_url(char *out_buf, size_t buf_sz)
 {
     if (!out_buf || buf_sz == 0) return;
-    if (!atomic_load(&s_sw.running)) {
-        out_buf[0] = '\0';
-        return;
-    }
+    if (!atomic_load(&s_sw.running)) { out_buf[0] = '\0'; return; }
     snprintf(out_buf, buf_sz, "http://127.0.0.1:%u", (unsigned)s_sw.port);
 }
 
 void sim_web_get_upload_url(char *out_buf, size_t buf_sz)
 {
     if (!out_buf || buf_sz == 0) return;
-    if (!atomic_load(&s_sw.running)) {
-        out_buf[0] = '\0';
-        return;
-    }
+    if (!atomic_load(&s_sw.running)) { out_buf[0] = '\0'; return; }
     char tok[32] = "";
     sim_web_get_token(tok, sizeof(tok));
     if (tok[0] != '\0') {
         snprintf(out_buf, buf_sz, "http://127.0.0.1:%u/?token=%s", (unsigned)s_sw.port, tok);
     } else {
         snprintf(out_buf, buf_sz, "http://127.0.0.1:%u/", (unsigned)s_sw.port);
+    }
+}
+
+void sim_web_get_setup_url(char *out_buf, size_t buf_sz)
+{
+    if (!out_buf || buf_sz == 0) return;
+    if (!atomic_load(&s_sw.running)) { out_buf[0] = '\0'; return; }
+    char tok[32] = "";
+    sim_web_get_token(tok, sizeof(tok));
+    if (tok[0] != '\0') {
+        snprintf(out_buf, buf_sz, "http://127.0.0.1:%u/setup?token=%s", (unsigned)s_sw.port, tok);
+    } else {
+        snprintf(out_buf, buf_sz, "http://127.0.0.1:%u/setup", (unsigned)s_sw.port);
     }
 }

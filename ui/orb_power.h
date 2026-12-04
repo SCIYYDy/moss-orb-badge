@@ -68,6 +68,12 @@ typedef void (*orb_power_sleep_cb_t)(void *user_ctx);
 #define ORB_POWER_BRIGHT_MIN             20u
 #define ORB_POWER_BRIGHT_MAX             100u
 #define ORB_POWER_BRIGHT_FLOOR           5u        /* Minimum scaled dim/night brightness */
+/* Aliases used by the Settings app (ui/apps/orb_app_settings.c) */
+#define ORB_POWER_SCREEN_OFF_DEFAULT_S   ORB_POWER_DEFAULT_SCREEN_OFF_S
+#define ORB_POWER_BRIGHTNESS_DEFAULT     ORB_POWER_DEFAULT_BRIGHTNESS
+#define ORB_POWER_BRIGHTNESS_MIN         ORB_POWER_BRIGHT_MIN
+#define ORB_POWER_BRIGHTNESS_MAX         ORB_POWER_BRIGHT_MAX
+
 #define ORB_POWER_FRAME_MAX_ON_MS        14400000u /* 4 h continuous on -> screen off */
 #define ORB_POWER_BURNIN_STEP_MS         150000u   /* 2.5 min pixel-shift cadence */
 #define ORB_POWER_BURNIN_TRANS_MS        4000u     /* 4 s smooth glide */

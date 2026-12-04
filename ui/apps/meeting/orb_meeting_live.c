@@ -6,11 +6,14 @@
 #include "orb_platform_net.h"
 #include "svc_asr_rt.h"
 #include "svc_llm.h"
+#include "sys/orb_notes_policy.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
@@ -240,24 +243,202 @@ typedef struct {
     size_t              md_len;
 } mtg_ui_msg_t;
 
+/* ---- Meeting Notes Retention & Space Reclaim (/media/notes/) ---- */
+
+typedef struct {
+    char   name[96];
+    size_t size;
+    time_t mtime;
+} note_entry_t;
+
+static bool has_md_suffix(const char *name)
+{
+    if (!name) return false;
+    size_t len = strlen(name);
+    return len > 3 && strcmp(name + len - 3, ".md") == 0;
+}
+
+static int cmp_note_oldest_first(const void *a, const void *b)
+{
+    const note_entry_t *na = (const note_entry_t *)a;
+    const note_entry_t *nb = (const note_entry_t *)b;
+    if (na->mtime < nb->mtime) return -1;
+    if (na->mtime > nb->mtime) return 1;
+    return strcmp(na->name, nb->name);
+}
+
+static bool resolve_notes_dir_host(char *out, size_t out_cap)
+{
+#ifdef ESP_PLATFORM
+    snprintf(out, out_cap, "%s", ORB_NOTES_DIR_PATH);
+    return true;
+#else
+    return orb_platform_fs_sim_resolve_path(ORB_NOTES_DIR_PATH, out, out_cap);
+#endif
+}
+
+static size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes)
+{
+    *out_list = NULL;
+    *out_total_bytes = 0;
+
+    if (!orb_platform_fs_init()) return 0;
+
+    char dir_path[512];
+    if (!resolve_notes_dir_host(dir_path, sizeof(dir_path))) return 0;
+
+    DIR *dir = opendir(dir_path);
+    if (!dir) return 0;
+
+    size_t cap = 32;
+    size_t count = 0;
+    size_t total = 0;
+    note_entry_t *list = (note_entry_t *)calloc(cap, sizeof(note_entry_t));
+    if (!list) {
+        closedir(dir);
+        return 0;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (ent->d_name[0] == '.' || !has_md_suffix(ent->d_name)) continue;
+
+        char full[640];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+
+        if (count >= cap) {
+            size_t ncap = cap * 2;
+            if (ncap > 256) break; /* defensive cap */
+            note_entry_t *nl = (note_entry_t *)realloc(list, ncap * sizeof(note_entry_t));
+            if (!nl) break;
+            list = nl;
+            cap = ncap;
+        }
+        snprintf(list[count].name, sizeof(list[count].name), "%s", ent->d_name);
+        list[count].size  = (size_t)(st.st_size > 0 ? st.st_size : 0);
+        list[count].mtime = st.st_mtime;
+        total += list[count].size;
+        count++;
+    }
+    closedir(dir);
+
+    if (count > 1) {
+        qsort(list, count, sizeof(note_entry_t), cmp_note_oldest_first);
+    }
+
+    *out_list = list;
+    *out_total_bytes = total;
+    return count;
+}
+
+bool orb_meeting_notes_enforce_limits(size_t max_count,
+                                      size_t max_total_bytes,
+                                      orb_notes_prune_stats_t *out_stats)
+{
+    orb_notes_prune_stats_t stats;
+    memset(&stats, 0, sizeof(stats));
+
+    note_entry_t *list = NULL;
+    size_t total_bytes = 0;
+    size_t count = scan_notes_sorted(&list, &total_bytes);
+
+    size_t cur_count = count;
+    size_t cur_bytes = total_bytes;
+
+    for (size_t i = 0; i < count; i++) {
+        bool over_count = (cur_count > max_count);
+        bool over_bytes = (cur_bytes > max_total_bytes);
+        if (!over_count && !over_bytes) {
+            break;
+        }
+        char vpath[160];
+        snprintf(vpath, sizeof(vpath), "%s/%s", ORB_NOTES_DIR_PATH, list[i].name);
+        if (orb_platform_fs_remove(vpath)) {
+            cur_count--;
+            cur_bytes = (cur_bytes >= list[i].size) ? (cur_bytes - list[i].size) : 0;
+            stats.removed_count++;
+            stats.removed_bytes += list[i].size;
+            MTG_LOGI("retention pruned old note %s (%zu B)", vpath, list[i].size);
+        }
+    }
+
+    free(list);
+    stats.file_count  = cur_count;
+    stats.total_bytes = cur_bytes;
+    if (out_stats) *out_stats = stats;
+    return true;
+}
+
+bool orb_meeting_notes_enforce_default_retention(orb_notes_prune_stats_t *out_stats)
+{
+    return orb_meeting_notes_enforce_limits(ORB_NOTES_MAX_COUNT,
+                                            ORB_NOTES_MAX_TOTAL_BYTES,
+                                            out_stats);
+}
+
+size_t orb_meeting_notes_reclaim_bytes(size_t bytes_needed, size_t *out_deleted_count)
+{
+    if (out_deleted_count) *out_deleted_count = 0;
+    if (bytes_needed == 0) return 0;
+
+    note_entry_t *list = NULL;
+    size_t total_bytes = 0;
+    size_t count = scan_notes_sorted(&list, &total_bytes);
+
+    size_t reclaimed = 0;
+    size_t deleted = 0;
+    for (size_t i = 0; i < count && reclaimed < bytes_needed; i++) {
+        char vpath[160];
+        snprintf(vpath, sizeof(vpath), "%s/%s", ORB_NOTES_DIR_PATH, list[i].name);
+        if (orb_platform_fs_remove(vpath)) {
+            /* FATFS allocates in 4 KB sectors; account actual file bytes for deterministic math */
+            reclaimed += list[i].size > 0 ? list[i].size : 4096u;
+            deleted++;
+            MTG_LOGI("reclaimed note %s (%zu B) for media storage", vpath, list[i].size);
+        }
+    }
+
+    free(list);
+    if (out_deleted_count) *out_deleted_count = deleted;
+    return reclaimed;
+}
+
 static void write_note_md_on_lvgl_thread(const char *note_id, const char *md, size_t md_len)
 {
     if (!note_id || !note_id[0] || !md || md_len == 0) return;
 
     orb_platform_fs_init();
 #ifdef ESP_PLATFORM
-    (void)mkdir("/media/notes", 0755);
+    (void)mkdir(ORB_NOTES_DIR_PATH, 0755);
 #endif
     char path[128];
-    snprintf(path, sizeof(path), "/media/notes/%s.md", note_id);
+    snprintf(path, sizeof(path), "%s/%s.md", ORB_NOTES_DIR_PATH, note_id);
 
     orb_fs_file_t *fp = orb_platform_fs_open(path, "wb");
     if (!fp) {
-        MTG_LOGW("failed to open %s for writing", path);
-        return;
+        /* Retry once after reclaiming oldest notes in case /media is tight */
+        (void)orb_meeting_notes_reclaim_bytes(md_len + 8192u, NULL);
+        fp = orb_platform_fs_open(path, "wb");
+        if (!fp) {
+            MTG_LOGW("failed to open %s for writing", path);
+            return;
+        }
     }
     size_t wrote = orb_platform_fs_write(fp, md, md_len);
     bool ok = orb_platform_fs_close(fp) && (wrote == md_len);
+    if (!ok) {
+        orb_platform_fs_remove(path);
+        if (orb_meeting_notes_reclaim_bytes(md_len + 16384u, NULL) > 0) {
+            fp = orb_platform_fs_open(path, "wb");
+            if (fp) {
+                wrote = orb_platform_fs_write(fp, md, md_len);
+                ok = orb_platform_fs_close(fp) && (wrote == md_len);
+                if (!ok) orb_platform_fs_remove(path);
+            }
+        }
+    }
 
     if (ok) {
         lock_cmd();
@@ -265,6 +446,13 @@ static void write_note_md_on_lvgl_thread(const char *note_id, const char *md, si
         s_mtg.stats.md_bytes = md_len;
         unlock_cmd();
         MTG_LOGI("saved %s (%zu bytes)", path, md_len);
+        orb_notes_prune_stats_t pstats;
+        orb_meeting_notes_enforce_default_retention(&pstats);
+        if (pstats.removed_count > 0) {
+            MTG_LOGI("notes retention: kept %zu files (%zu B), removed %zu old (%zu B)",
+                     pstats.file_count, pstats.total_bytes,
+                     pstats.removed_count, pstats.removed_bytes);
+        }
     } else {
         MTG_LOGW("short write to %s (%zu/%zu bytes)", path, wrote, md_len);
     }
@@ -1072,7 +1260,11 @@ static void mtg_worker_loop(void)
         }
         if (do_stop) {
             if (s_mtg.recording || s_mtg.asr) {
-                worker_stop_and_summarize(gen, cur_key, cur_time, cur_note_id);
+                if (cur_key[0] != '\0' && orb_net_has_api_key()) {
+                    worker_stop_and_summarize(gen, cur_key, cur_time, cur_note_id);
+                } else {
+                    worker_abort_recording();
+                }
             }
             memset(cur_key, 0, sizeof(cur_key));
         }

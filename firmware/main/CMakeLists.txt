@@ -1,7 +1,7 @@
 idf_component_register(
     SRCS "main.c"
     INCLUDE_DIRS "."
-    REQUIRES orb_hal orb_web ui nvs_flash orb_net svc esp_partition
+    REQUIRES orb_hal orb_web ui nvs_flash orb_net svc esp_partition orb_ota
 )
 
 # Pack LVGL binary fonts (assets/fonts/*.bin) into ORBA v1 image for the 'assets' partition

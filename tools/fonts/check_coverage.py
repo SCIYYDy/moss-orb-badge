@@ -138,6 +138,9 @@ def extract_ui_literal_chars(ui_dir: str) -> set[int]:
         for fn in sorted(files):
             if not fn.endswith((".c", ".h")):
                 continue
+            # Emotion rule table matches emoji in model/user text; it is never rendered.
+            if fn.startswith("orb_moss_emotion_rules"):
+                continue
             with open(os.path.join(root, fn), "r", encoding="utf-8", errors="ignore") as f:
                 src = f.read()
             for m in re.finditer(r'"((?:[^"\\]|\\.)*)"', src):
