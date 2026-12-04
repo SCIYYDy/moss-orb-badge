@@ -75,17 +75,34 @@
 
 ### 3.1 低功耗链路
 
-- **`firmware/sdkconfig.defaults`**：开启 `CONFIG_PM_ENABLE=y`、`CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`、`CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3`、`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y`。
+- **`firmware/sdkconfig.defaults`**：开启 `CONFIG_PM_ENABLE=y`、`CONFIG_FREERTOS_USE_TICKLESS_IDLE=y`、`CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3`、`CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y`、`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y`。
 - **动态调频（DFS）**：`orb_hal_power_configure_pm()` 配置 `80–240 MHz` + `light_sleep_enable = true`。亮屏期间持有 `ESP_PM_NO_LIGHT_SLEEP` 锁（保留 80–240 MHz 动态降频，确保 QSPI/I2C/I2S 时钟稳定）；熄屏后释放该锁，FreeRTOS Tickless Idle 自动进入轻度睡眠。
-- **零额外任务栈**：熄屏/唤醒硬件序列由 `app_main()` 既有主循环通过二值信号量 `orb_hal_power_service_sleep_wait()` 驱动，不新建后台任务、零额外片内任务栈开销，同时彻底规避 LVGL 任务内调用 `esp_lv_adapter_pause()` 与 QSPI 刷屏的竞态。
+- **零额外任务栈与状态切换串行化**：熄屏/唤醒硬件序列由 `app_main()` 既有主循环通过二值信号量 `orb_hal_power_service_sleep_wait()` 驱动，不新建后台任务、零额外片内任务栈开销。
+  - **代次校验防休眠/唤醒竞争**：`ui/orb_power.c` 维护单调状态代次 `orb_power_get_state_epoch()`，`orb_hal_power.c` 在临界区 `s_req_mux` 中配对记录 `s_req_epoch` 与 `s_req_sleep_ui_epoch`，并在 `orb_hal_platform.c` 挂接 `on_screen_on -> orb_hal_power_notify_screen_on()`。休眠序列在 35 ms 刷屏窗口后**先暂停 LVGL（`orb_hal_display_pause_lvgl()`）再校验代次与 `orb_power_get_state() == SLEEP`**；若期间已发生唤醒，立即中止关屏并恢复 LVGL 与亮度，杜绝迟到的关屏覆盖唤醒。
+  - **唤醒强制恢复亮度**：`orb_power_wake()` 唤醒时总是绕过 `applied_brightness` 缓存强制下发面板亮度，且固件在 `SLPOUT + DISPON` 之后、恢复 LVGL 之前在锁内同步调用 `orb_power_wake()`，确保硬件亮度寄存器与 UI 状态严格一致。
+- **GPIO11 触控中断单一所有权（防唤醒后触控丢失）**：
+  - 源码依据：Waveshare BSP 3.0.0（`esp32_s3_touch_amoled_1_75c.c:436–455`）经 `esp_lcd_touch_cst9217.c:75–81` 将 `GPIO11` 配为 `GPIO_INTR_NEGEDGE`（`levels.interrupt = 0`）；`esp_lv_adapter_register_touch()`（`esp_lv_adapter_input_touch.c:201,233,1226`）经 `esp_lcd_touch.c:320` 向 `GPIO11` 注册 `lvgl_touch_isr`，在 IRQ 模式下 `lvgl_touch_read()`（`:419`）仅在 `lvgl_touch_isr` 释放 `touch_sem` 后才发起 I2C 读取；ESP-IDF `gpio.c:559` 每个 GPIO 仅存单个 ISR，且 `esp_lv_adapter_resume()`（`esp_lv_adapter.c:863`）不重新注册触控 ISR。
+  - 实现方案：`orb_hal_display.c` 在注册触控时挂接 `esp_lv_adapter_touch_callbacks_t.on_interrupt`（IRAM 回调），由 `esp_lv_adapter` 永久独占 `GPIO11` 的 ISR，`orb_hal_power.c` **不再**对 `GPIO11` 调用 `gpio_isr_handler_add/remove()`。进入轻睡时 `orb_hal_display_arm_touch_wake(true, ...)` 仅切换触发方式为 ESP32-S3 轻睡所需的 `GPIO_INTR_LOW_LEVEL` 并使能 `gpio_wakeup_enable()`，首次触发后在 `on_interrupt` 中立刻 `gpio_intr_disable(GPIO11)` 防止电平风暴；唤醒时 `orb_hal_display_arm_touch_wake(false, ...)` 禁用 wakeup、恢复原边沿触发 `GPIO_INTR_NEGEDGE`（同时恢复 `gpio.c:167` 的 `isr_clr_on_entry_mask`）并重新 `gpio_intr_enable(GPIO11)`；随后在 `orb_hal_display_resume_lvgl()` 中调用 `esp_lv_adapter_touch_notify_interrupt(s_touch_indev)` 补一次立即采样，使 LVGL 立刻同步手指按住/已抬起状态。
+- **PWR 唤醒完整手势消费**：`orb_power_on_button()` 按按键位图 `swallow_btn_mask` 消费从 `SLEEP` 唤醒的整次按键手势（`PRESS` 唤醒后同步吞噬配对的 `SHORT_CLICK` / `RELEASE`，但仍保留 3 s `LONG_PRESS` 关机）；固件侧 `WAKE_BIT_PWR` 唤醒后在恢复 LVGL 前调用 `orb_hal_buttons_sync_wake_pwr()`：若 120 ms `SLPOUT` 结束后手指仍按住 PWR，锁存消抖状态为按下并调用 `orb_power_swallow_button_until_release(ORB_BTN_PWR)`，待松手发出的 `SHORT_CLICK` 被完整消费，不触发回主页；若手指在 `SLPOUT` 期间已松开，则不遗留吞噬状态，下一次主动短按 PWR 立即正常回主页。
 - **熄屏硬件动作**：
-  - 显示：`esp_lv_adapter_pause()` 停 LVGL 刷新和内部 tick 定时器 → CO5300 亮度归 0 + `DISPOFF (0x28)` + `SLPIN (0x10)`（省去 `DSTBON`，唤醒仅 ~120 ms，无需 1.2 s 完整复位）。
+  - 显示：暂停 LVGL → 代次复核 → CO5300 亮度归 0 + `DISPOFF (0x28)` + `SLPIN (0x10)`（省去 `DSTBON`，唤醒仅 ~120 ms，无需 1.2 s 完整复位）。
   - 音频：`orb_hal_audio_force_pa_off()` 清空播放缓冲并立刻拉低 `GPIO46`。
   - IMU：`orb_hal_imu_set_low_power_wom(true)` 关闭陀螺仪、加速度计降为 `21 Hz` 低功耗模式，写入 `CAL1_L = 120 mg`、`CAL1_H = 0x02`、发 `CTRL9 = 0x08` 锁存 WoM 并开启 `CTRL1 INT1_EN`（`GPIO21` 唤醒）。
   - Wi-Fi：亮屏 `WIFI_PS_MIN_MODEM`，熄屏 `WIFI_PS_MAX_MODEM`。
-  - 唤醒源：`GPIO11`（CST9217 Touch INT 低电平）、`GPIO21`（QMI8658 WoM 高电平）、`GPIO3`（PWR 高电平）。
+  - 唤醒源：`GPIO11`（CST9217 Touch INT 低电平，复用 adapter ISR）、`GPIO21`（QMI8658 WoM 高电平）、`GPIO3`（PWR 高电平）。
 
-### 3.2 `idf.py size` 体积与 DIRAM 对比（基线 `19d5640` vs 本任务）
+### 3.2 轻度睡眠与 USB Serial/JTAG（`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION` 评估与默认配置）
+
+- **问题背景**：ESP32-S3 的内置 USB Serial/JTAG PHY 不支持轻度睡眠（`!SOC_USB_SERIAL_JTAG_SUPPORT_LIGHT_SLEEP`），且本项目默认启用第二控制台 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y`。未启用保护时，设备插电脑 USB-C 调试并在 60 s 空闲熄屏进入 Auto Light Sleep 后，宿主机的 `/dev/cu.usbmodem*` 串口会失联，需物理重新插拔才能恢复。
+- **ESP-IDF 机制核查**（`esp_driver_usb_serial_jtag/src/usb_serial_jtag_connection_monitor.c`）：
+  - 该监视器因 `CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG_ENABLED=y` **已默认编译并运行 1 ms tick hook**；开启 `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` 仅增加 1 个 `ESP_PM_NO_LIGHT_SLEEP` 锁句柄（约 40 B RAM，代码增量极小）。
+  - 它通过检测 USB Full-Speed 主机每 1 ms 发送的 **SOF 帧**判断连接状态：
+    - **接电脑 USB-C 调试（有 USB Host SOF）**：自动持有 `ESP_PM_NO_LIGHT_SLEEP`，阻止进轻睡，保证 `idf.py monitor` 与串口命令全程不断链；此时熄屏、PA 关断、IMU WoM、Wi-Fi `MAX_MODEM` 与 DFS 80 MHz 仍照常生效。
+    - **纯电池供电 或 接普通 5V USB-C 充电头（无 USB Host / 无 SOF）**：连续 3 ms 未收到 SOF（`USJ_DISCONNECT_CONFIRM_PERIOD_MS = 3`）后自动释放该锁，Tickless Auto Light Sleep **100% 正常进入，电池待机零额外功耗**。
+- **推荐默认配置（已启用）**：在 `firmware/sdkconfig.defaults` 默认开启 **`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y`**。日常接电脑带屏/熄屏调试不掉串口，拔线电池使用或插充电头不影响轻睡续航。
+- **实板测流注意事项**：使用 PPK2 测熄屏轻睡电流时本就需拔掉 USB-C 从电池座供电（无 SOF，自动进轻睡）；若需要在轻睡期间同时抓取串口日志，请使用 **UART0（TX/RX）**，或在专用测试配置中覆写 `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=n`（预期 USJ 在轻睡时失联）。
+
+### 3.3 `idf.py size` 体积与 DIRAM 对比（基线 `19d5640` vs 本任务）
 
 | 指标 | 基线（`p2pre`） | 本任务（含 `PM_ENABLE` + `TICKLESS_IDLE`） | 变化量 |
 | --- | ---: | ---: | ---: |
@@ -93,6 +110,11 @@
 | **DIRAM 剩余** | `196,633 B` (`57.54%`) | `192,137 B` (`56.22%`) | `-4,496 B`（仍远低于 75% 红线） |
 | **Flash Code (`.text`)** | `1,811,408 B` | `1,833,940 B` | `+22,532 B` |
 | **`orb_badge.bin` 体积** | `0x23a010` (`2,334,736 B`, 36% free) | `0x241960` (`2,365,792 B`, 36% free) | `+31,056 B` (`+30.3 KB`) |
+
+> **R3 修复（`d57c370` → 本次提交，含 GPIO11 触控单一所有权、休眠/唤醒代次串行化、PWR 完整手势消费、`CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y`）实测增量**：
+> - DIRAM 已用：`168,871 B` (`49.41%`) → **`169,063 B` (`49.47%`)**（**`+192 B`**，余 `172,697 B`）
+> - `orb_badge.bin`：`2,716,896 B` → **`2,719,024 B` (`0x297d30`)**（**`+2,128 B`**，余 `950,992 B` / `26%` free）
+> - 新增 FreeRTOS 任务：`0`（零额外片内任务栈）
 
 ---
 
@@ -168,12 +190,13 @@
   - `power_battery <pct> <charging 0|1> [usb 0|1]`：注入电量/充电状态
   - `power_time <hour> <min> [valid 0|1]`：注入 SNTP 本地时间
   - `power_set_bright <pct>` / `power_set_off_s <s>`：调整用户亮度与自动熄屏秒数并写 KV
-  - `power_pickup` / `power_pwr_hold` / `power_status`
+  - `power_pickup` / `power_pwr_click`（完整 `PRESS + SHORT_CLICK` 手势）/ `power_pwr_hold` / `power_status`
 
 运行命令：
 
 ```sh
 ./sim/build/orb_sim --script sim/scripts/p2_power_capture.txt --out docs/screenshots/p2pre/power
+ctest --test-dir sim/build -R orb_power --output-on-failure
 ```
 
 ---
@@ -188,10 +211,20 @@
    - 验证 CO5300 `DISPOFF (0x28)` + `SLPIN (0x10)` 组合是否将屏耗降至 `< 0.2 mA` 且 `SLPOUT (0x11)` 120 ms 唤醒无花屏；
    - 验证 Tickless Light Sleep 是否正常进入（`esp_pm_dump_locks` 无遗留锁，I2S/ES8311/ES7210 空闲时不拉高静态电流；若 ES8311/ES7210 空闲耗电 > 3 mA，需在熄屏时增加 Codec standby 寄存器写入）；
    - 验证 `GPIO46`（PA）在熄屏瞬间电压为 `0 V`。
-4. **测量点 4 — 唤醒源与防误触实测**：
-   - 验证 QMI8658 WoM（`CAL1_L=120 mg`, `CTRL9=0x08`, `CTRL1 INT1_EN`）在 `GPIO21` 上是否准确输出高电平脉冲，以及桌面轻敲不误唤醒、拿起必唤醒；
-   - 验证 CST9217 `GPIO11` 低电平唤醒后，第一下触摸确实被 `wake_shield` 吞噬、不误触进入应用；
-   - 验证扣放熄屏后桌面微震不误唤醒，翻回正面立即亮屏，且 MOSS 在扣放/超时熄屏时立刻断开 WSS。
+4. **测量点 4 — 唤醒源、触控 ISR 恢复与防误触实测（阻塞项 R3 必验）**：
+   - **CST9217 触控 ISR 单一所有权验证（首触 + 连续二触/三触 + 多轮休眠）**：
+     1. 主页默认 60 s（或设置页调为 30 s）等待自动熄屏进入轻睡（或扣放后翻面测试前先测亮屏→熄屏）。
+     2. **短触唤醒**：手指轻点屏幕中心（MOSS 球体，< 80 ms 抬手）→ 确认屏幕在 ~120 ms 内亮起且保持在主页（首触被吞噬，不进入 MOSS）。
+     3. **连续两次应用触控**：紧接着第 2 次点按中心进入 MOSS，第 3 次点按 MOSS 脸部启动对话（或左滑轮播再点按进入电子沙漏）→ 确认两次触控均正常触发、无触控失灵。
+     4. **长按触摸唤醒**：再次熄屏后手指按住屏幕 > 400 ms 不松手 → 确认亮屏后按住期间不误触底层应用，松手后紧接着点按/滑动立刻生效。
+     5. **多轮循环**：连续重复「熄屏 → 触摸唤醒 → 滑动/点按 → 熄屏 → PWR 唤醒 → 点按 → 熄屏 → 拿起唤醒 → 点按」至少 5 轮，确认 `GPIO11` 始终维持 `GPIO_INTR_NEGEDGE` 且每轮触控 100% 正常。
+   - **PWR 唤醒不回主页验证**：
+     1. 进入任意应用（如电子挂画或电子沙漏），等待熄屏或扣放熄屏。
+     2. 短按 PWR（测试极快点按 < 80 ms 与稍慢按压 ~300 ms 两种节奏）→ 确认屏幕唤醒且**停留在当前应用内、不返回主页**。
+     3. 唤醒后再次短按 PWR → 确认正常返回主页。
+   - **休眠/唤醒竞争回归**：在接近自动熄屏瞬间点击屏幕或翻面，观察日志中出现 `Sleep request superseded ...; aborting` 且屏幕保持正常亮度（不出现黑屏）。
+   - **QMI8658 WoM 与扣放**：验证 `GPIO21` 上高电平脉冲准确触发，桌面轻敲不误唤醒、拿起必唤醒；扣放熄屏后桌面微震不误唤醒，翻回正面立即亮屏，且 MOSS 在扣放/超时熄屏时立刻断开 WSS。
+   - **USB Serial/JTAG 行为**：接电脑 USB-C 运行 `idf.py monitor`，等待 60 s 熄屏后确认串口持续输出日志不断联（`esp_pm_dump_locks` 可见 `usb_serial_jtag` 锁）；拔掉 USB-C 仅电池供电，PPK2 确认熄屏 3 s 内落入 ~2.5–6 mA 轻睡电流。
 5. **测量点 5 — PWR 长按 3 s 关机与唤醒**：
    - 确认 `GPIO3` 实际有效电平（高/低）及与 AXP2101 `PWRON` 的硬件关系，以及 AXP2101 硬件强关时长（`REG 0x27`）；
    - 电池模式下测量长按 PWR 3 s 后 AXP2101 关机静态电流（目标 `< 100 µA`）及短按 PWR 能否正常开机；

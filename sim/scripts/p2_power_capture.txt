@@ -144,3 +144,64 @@ wait 650
 power_status
 assert_app home
 assert_state awake non_black
+
+# 16. R3 Regression: PWR wake (full PRESS + SHORT_CLICK) inside an app MUST NOT return Home
+power_set_bright 80
+power_set_off_s 60
+# Swipe from MOSS (0) to Hourglass (2): two left drags then tap center
+down 360 233
+drag_to 110 233 140
+up
+wait 360
+down 360 233
+drag_to 110 233 140
+up
+wait 360
+tap 233 233 64
+wait 420
+power_status
+# Put device to sleep via idle timeout (60s) while inside Hourglass (idle state has no stay-awake hold)
+fast_forward 62000
+power_status
+# Full PRESS + SHORT_CLICK PWR wake gesture -> MUST wake and stay in Hourglass (active_app=2)
+power_pwr_click
+wait 320
+power_status
+shot 13_pwr_wake_stays_in_app.png
+assert_app hourglass
+assert_state awake non_black
+# Second intentional PWR click -> MUST return Home (active_app=-1)
+power_pwr_click
+wait 420
+power_status
+assert_app home
+
+# 17. R3 Regression: Sleep -> Touch #1 wakes (swallowed) -> Touch #2 & Touch #3 both delivered to app
+# Swipe back from Hourglass (2) to MOSS (0)
+down 110 233
+drag_to 360 233 140
+up
+wait 360
+down 110 233
+drag_to 360 233 140
+up
+wait 360
+# Idle sleep on Home
+fast_forward 62000
+power_status
+# Touch #1 on center MOSS orb: wakes only, does NOT enter MOSS
+tap 233 204 64
+wait 160
+power_status
+assert_app home
+assert_state awake
+# Touch #2 on center MOSS orb: enters MOSS (active_app=0)
+tap 233 204 64
+wait 420
+power_status
+assert_app moss
+# Touch #3 on MOSS face: starts fake MOSS session (2nd consecutive app touch after wake)
+tap 233 210 64
+wait 900
+power_status
+shot 14_wake_two_touches_moss.png

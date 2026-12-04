@@ -318,6 +318,23 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME moss_duplex COMMAND test_moss_duplex WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
+# Task R3 (Power & Wake): sleep/wake race, forced wake brightness, touch wake & PWR gesture tests
+add_executable(test_orb_power
+    tests/test_orb_power.c
+    ../ui/orb_power.c
+    ../ui/orb_theme.c
+)
+target_include_directories(test_orb_power PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_orb_power PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_orb_power PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME orb_power COMMAND test_orb_power WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 # Isolate all CTest suites from host ~/.config/orb-badge/secrets.env and MOSS_API_KEY
 set(_orb_ctest_empty_home "${CMAKE_BINARY_DIR}/ctest_empty_home")
 file(MAKE_DIRECTORY "${_orb_ctest_empty_home}")
@@ -329,6 +346,7 @@ set_tests_properties(
     moss_emotion_rules
     orb_ota_setup
     moss_duplex
+    orb_power
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )

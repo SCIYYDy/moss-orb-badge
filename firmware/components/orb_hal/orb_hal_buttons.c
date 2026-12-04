@@ -131,3 +131,21 @@ bool orb_hal_buttons_pwr_is_pressed(void)
     if (!s_btns_ready) return false;
     return gpio_get_level(ORB_GPIO_BTN_PWR) == s_btns[0].active_level;
 }
+
+bool orb_hal_buttons_sync_wake_pwr(void)
+{
+    if (!s_btns_ready) return false;
+
+    btn_state_t *pwr = &s_btns[0];
+    uint32_t t = now_ms();
+    bool pressed = (gpio_get_level(pwr->gpio) == pwr->active_level);
+
+    pwr->stable_pressed = pressed;
+    pwr->raw_last = pressed;
+    pwr->long_sent = false;
+    pwr->last_change_ms = t;
+    if (pressed) {
+        pwr->press_start_ms = t;
+    }
+    return pressed;
+}

@@ -2,6 +2,7 @@
 #include "bsp/display.h"
 #include "bsp/esp-bsp.h"
 #include "bsp/touch.h"
+#include "driver/gpio.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
@@ -13,11 +14,47 @@
 #define CO5300_DCS_SLPOUT 0x11u
 
 static const char *TAG = "orb_hal_disp";
-static bool                      s_disp_ready = false;
-static bool                      s_disp_sleeping = false;
-static esp_lcd_panel_handle_t    s_panel_handle = NULL;
-static esp_lcd_panel_io_handle_t s_io_handle = NULL;
-static esp_lcd_touch_handle_t    s_touch_handle = NULL;
+static bool                        s_disp_ready = false;
+static bool                        s_disp_sleeping = false;
+static bool                        s_lvgl_paused = false;
+static esp_lcd_panel_handle_t      s_panel_handle = NULL;
+static esp_lcd_panel_io_handle_t   s_io_handle = NULL;
+static esp_lcd_touch_handle_t      s_touch_handle = NULL;
+static lv_indev_t                 *s_touch_indev = NULL;
+
+/*
+ * Touch GPIO11 (BSP_LCD_TOUCH_INT) single-owner wake bridge:
+ * esp_lv_adapter owns the GPIO11 ISR permanently via esp_lcd_touch_register_interrupt_callback().
+ * We hook esp_lv_adapter_touch_callbacks_t.on_interrupt so light-sleep wake reuses the same
+ * ISR without ever calling gpio_isr_handler_add/remove() on GPIO11.
+ */
+static portMUX_TYPE                s_touch_wake_mux = portMUX_INITIALIZER_UNLOCKED;
+static volatile bool               s_touch_wake_armed = false;
+static orb_hal_touch_wake_isr_cb_t s_touch_wake_cb = NULL;
+static void                       *s_touch_wake_arg = NULL;
+
+static void IRAM_ATTR touch_on_interrupt_isr(esp_lcd_touch_handle_t tp, void *user_ctx)
+{
+    (void)user_ctx;
+    orb_hal_touch_wake_isr_cb_t cb = NULL;
+    void *arg = NULL;
+
+    portENTER_CRITICAL_ISR(&s_touch_wake_mux);
+    if (s_touch_wake_armed) {
+        s_touch_wake_armed = false;
+        cb = s_touch_wake_cb;
+        arg = s_touch_wake_arg;
+    }
+    portEXIT_CRITICAL_ISR(&s_touch_wake_mux);
+
+    if (cb) {
+        /* Silence level-triggered wake IRQ until arm_touch_wake(false) restores edge mode */
+        if (tp && tp->config.int_gpio_num != GPIO_NUM_NC) {
+            gpio_intr_disable(tp->config.int_gpio_num);
+        }
+        cb(arg);
+    }
+}
 
 static void rounder_event_cb(lv_event_t *e)
 {
@@ -104,9 +141,12 @@ esp_err_t orb_hal_display_init(void)
         ESP_LOGE(TAG, "bsp_touch_new failed: %s", esp_err_to_name(err));
         return err != ESP_OK ? err : ESP_FAIL;
     }
-    const esp_lv_adapter_touch_config_t touch_cfg =
+    esp_lv_adapter_touch_config_t touch_cfg =
         ESP_LV_ADAPTER_TOUCH_DEFAULT_CONFIG(disp, s_touch_handle);
-    if (!esp_lv_adapter_register_touch(&touch_cfg)) {
+    touch_cfg.callbacks.on_interrupt = touch_on_interrupt_isr;
+    touch_cfg.callbacks.user_ctx = NULL;
+    s_touch_indev = esp_lv_adapter_register_touch(&touch_cfg);
+    if (!s_touch_indev) {
         ESP_LOGE(TAG, "esp_lv_adapter_register_touch returned NULL");
         return ESP_FAIL;
     }
@@ -120,6 +160,7 @@ esp_err_t orb_hal_display_init(void)
 
     s_disp_ready = true;
     s_disp_sleeping = false;
+    s_lvgl_paused = false;
     ESP_LOGI(TAG, "CO5300 466x466 AMOLED + CST9217 touch initialized (SLPIN/DISPOFF sleep ready)");
     return ESP_OK;
 }
@@ -143,18 +184,43 @@ esp_err_t orb_hal_display_set_brightness(uint8_t percent)
     return bsp_display_brightness_set((int)percent);
 }
 
-esp_err_t orb_hal_display_set_sleep(bool sleep, bool deep_standby)
+esp_err_t orb_hal_display_pause_lvgl(int32_t timeout_ms)
+{
+    if (!s_disp_ready) return ESP_ERR_INVALID_STATE;
+    if (s_lvgl_paused) return ESP_OK;
+
+    esp_err_t err = esp_lv_adapter_pause(timeout_ms);
+    if (err == ESP_OK) {
+        s_lvgl_paused = true;
+    } else {
+        ESP_LOGW(TAG, "esp_lv_adapter_pause returned %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t orb_hal_display_resume_lvgl(void)
+{
+    if (!s_disp_ready) return ESP_ERR_INVALID_STATE;
+    if (!s_lvgl_paused) return ESP_OK;
+
+    /* Force one immediate touch sample on wake so LVGL syncs finger pressed/released state */
+    orb_hal_display_touch_notify();
+
+    esp_err_t err = esp_lv_adapter_resume();
+    if (err == ESP_OK) {
+        s_lvgl_paused = false;
+    } else {
+        ESP_LOGW(TAG, "esp_lv_adapter_resume returned %s", esp_err_to_name(err));
+    }
+    return err;
+}
+
+esp_err_t orb_hal_display_panel_sleep(bool sleep, bool deep_standby)
 {
     if (!s_disp_ready) return ESP_ERR_INVALID_STATE;
 
     if (sleep) {
         if (s_disp_sleeping && !deep_standby) return ESP_OK;
-
-        /* Pause LVGL worker & stop its internal tick timer before QSPI sleep cmds */
-        esp_err_t err = esp_lv_adapter_pause(1000);
-        if (err != ESP_OK) {
-            ESP_LOGW(TAG, "esp_lv_adapter_pause returned %s", esp_err_to_name(err));
-        }
 
         (void)bsp_display_brightness_set(0);
         if (s_panel_handle) {
@@ -181,11 +247,72 @@ esp_err_t orb_hal_display_set_sleep(bool sleep, bool deep_standby)
         (void)esp_lcd_panel_disp_on_off(s_panel_handle, true);
     }
 
-    esp_err_t err = esp_lv_adapter_resume();
-    if (err != ESP_OK) {
-        ESP_LOGW(TAG, "esp_lv_adapter_resume returned %s", esp_err_to_name(err));
-    }
     s_disp_sleeping = false;
-    ESP_LOGI(TAG, "AMOLED resumed from sleep");
+    ESP_LOGI(TAG, "AMOLED panel resumed from sleep");
     return ESP_OK;
+}
+
+esp_err_t orb_hal_display_set_sleep(bool sleep, bool deep_standby)
+{
+    if (!s_disp_ready) return ESP_ERR_INVALID_STATE;
+
+    if (sleep) {
+        (void)orb_hal_display_pause_lvgl(1000);
+        return orb_hal_display_panel_sleep(true, deep_standby);
+    }
+
+    esp_err_t err = orb_hal_display_panel_sleep(false, false);
+    if (err != ESP_OK) return err;
+    return orb_hal_display_resume_lvgl();
+}
+
+esp_err_t orb_hal_display_arm_touch_wake(bool enable, orb_hal_touch_wake_isr_cb_t cb, void *arg)
+{
+    if (!s_disp_ready || !s_touch_handle) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    gpio_num_t int_gpio = s_touch_handle->config.int_gpio_num;
+    if (int_gpio == GPIO_NUM_NC) {
+        return ESP_ERR_NOT_SUPPORTED;
+    }
+
+    if (enable) {
+        /* ESP32-S3 GPIO light-sleep wakeup requires level trigger (active-low for CST9217) */
+        gpio_int_type_t wake_level = s_touch_handle->config.levels.interrupt
+                                         ? GPIO_INTR_HIGH_LEVEL
+                                         : GPIO_INTR_LOW_LEVEL;
+        (void)gpio_intr_disable(int_gpio);
+        portENTER_CRITICAL(&s_touch_wake_mux);
+        s_touch_wake_cb = cb;
+        s_touch_wake_arg = arg;
+        s_touch_wake_armed = true;
+        portEXIT_CRITICAL(&s_touch_wake_mux);
+
+        (void)gpio_set_intr_type(int_gpio, wake_level);
+        (void)gpio_wakeup_enable(int_gpio, wake_level);
+        return gpio_intr_enable(int_gpio);
+    }
+
+    /* Restore CST9217 driver's original edge trigger (GPIO_INTR_NEGEDGE) and keep adapter ISR enabled */
+    gpio_int_type_t active_edge = s_touch_handle->config.levels.interrupt
+                                      ? GPIO_INTR_POSEDGE
+                                      : GPIO_INTR_NEGEDGE;
+    (void)gpio_intr_disable(int_gpio);
+    portENTER_CRITICAL(&s_touch_wake_mux);
+    s_touch_wake_armed = false;
+    s_touch_wake_cb = NULL;
+    s_touch_wake_arg = NULL;
+    portEXIT_CRITICAL(&s_touch_wake_mux);
+
+    (void)gpio_wakeup_disable(int_gpio);
+    (void)gpio_set_intr_type(int_gpio, active_edge);
+    return gpio_intr_enable(int_gpio);
+}
+
+void orb_hal_display_touch_notify(void)
+{
+    if (s_touch_indev) {
+        (void)esp_lv_adapter_touch_notify_interrupt(s_touch_indev);
+    }
 }

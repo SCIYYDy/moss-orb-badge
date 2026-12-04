@@ -39,9 +39,12 @@ static bool                    s_no_ls_held = false;
 
 static SemaphoreHandle_t       s_ctrl_sem = NULL;
 static SemaphoreHandle_t       s_wake_sem = NULL;
-static volatile bool           s_req_sleep = false;
-static volatile bool           s_req_facedown = false;
-static volatile bool           s_req_poweroff = false;
+static portMUX_TYPE            s_req_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t                s_req_epoch = 0;
+static uint32_t                s_req_sleep_ui_epoch = 0;
+static bool                    s_req_sleep = false;
+static bool                    s_req_facedown = false;
+static bool                    s_req_poweroff = false;
 static volatile uint32_t       s_wake_bits = 0;
 
 static esp_err_t axp_read_reg(uint8_t reg, uint8_t *val)
@@ -62,13 +65,23 @@ static void IRAM_ATTR wake_gpio_isr(void *arg)
     uint32_t bit = (uint32_t)(uintptr_t)arg;
     s_wake_bits |= bit;
 
-    if (bit == WAKE_BIT_TOUCH) {
-        gpio_intr_disable(BSP_LCD_TOUCH_INT);
-    } else if (bit == WAKE_BIT_IMU) {
+    if (bit == WAKE_BIT_IMU) {
         gpio_intr_disable(ORB_GPIO_IMU_INT1);
     } else if (bit == WAKE_BIT_PWR) {
         gpio_intr_disable(ORB_GPIO_BTN_PWR);
     }
+
+    if (s_wake_sem) {
+        BaseType_t hpw = pdFALSE;
+        xSemaphoreGiveFromISR(s_wake_sem, &hpw);
+        if (hpw) portYIELD_FROM_ISR();
+    }
+}
+
+static void IRAM_ATTR on_touch_wake_isr(void *arg)
+{
+    (void)arg;
+    s_wake_bits |= WAKE_BIT_TOUCH;
 
     if (s_wake_sem) {
         BaseType_t hpw = pdFALSE;
@@ -105,11 +118,13 @@ static void arm_wake_gpios(bool enable)
 
         s_wake_bits = 0;
 
-        /* CST9217 Touch INT (GPIO11, active-low) */
-        gpio_set_intr_type(BSP_LCD_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
-        gpio_isr_handler_add(BSP_LCD_TOUCH_INT, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_TOUCH);
-        gpio_wakeup_enable(BSP_LCD_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
-        gpio_intr_enable(BSP_LCD_TOUCH_INT);
+        /*
+         * CST9217 Touch INT (GPIO11, active-low):
+         * Keep esp_lv_adapter as the sole GPIO11 ISR owner; switch trigger to
+         * LOW_LEVEL wakeup via orb_hal_display_arm_touch_wake() instead of
+         * overwriting/removing the adapter's ISR handler.
+         */
+        (void)orb_hal_display_arm_touch_wake(true, on_touch_wake_isr, NULL);
 
         /* QMI8658 IMU INT1 WoM (GPIO21, active-high) */
         gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
@@ -125,16 +140,15 @@ static void arm_wake_gpios(bool enable)
 
         (void)esp_sleep_enable_gpio_wakeup();
     } else {
-        gpio_intr_disable(BSP_LCD_TOUCH_INT);
+        /* Restore GPIO11 to CST9217 edge trigger (NEGEDGE) with adapter ISR intact */
+        (void)orb_hal_display_arm_touch_wake(false, NULL, NULL);
+
         gpio_intr_disable(ORB_GPIO_IMU_INT1);
         gpio_intr_disable(ORB_GPIO_BTN_PWR);
-        gpio_isr_handler_remove(BSP_LCD_TOUCH_INT);
         gpio_isr_handler_remove(ORB_GPIO_IMU_INT1);
         gpio_isr_handler_remove(ORB_GPIO_BTN_PWR);
-        gpio_wakeup_disable(BSP_LCD_TOUCH_INT);
         gpio_wakeup_disable(ORB_GPIO_IMU_INT1);
         gpio_wakeup_disable(ORB_GPIO_BTN_PWR);
-        gpio_set_intr_type(BSP_LCD_TOUCH_INT, GPIO_INTR_DISABLE);
         gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_DISABLE);
         gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_DISABLE);
     }
@@ -249,16 +263,35 @@ bool orb_hal_power_read(orb_power_status_t *out)
 
 void orb_hal_power_request_screen_off(bool due_to_facedown)
 {
+    uint32_t ui_epoch = orb_power_get_state_epoch();
+    portENTER_CRITICAL(&s_req_mux);
+    s_req_epoch++;
     s_req_facedown = due_to_facedown;
     s_req_sleep = true;
+    s_req_sleep_ui_epoch = ui_epoch;
+    portEXIT_CRITICAL(&s_req_mux);
+
     if (s_ctrl_sem) {
         xSemaphoreGive(s_ctrl_sem);
     }
 }
 
+void orb_hal_power_notify_screen_on(void)
+{
+    portENTER_CRITICAL(&s_req_mux);
+    s_req_epoch++;
+    s_req_sleep = false;
+    portEXIT_CRITICAL(&s_req_mux);
+}
+
 void orb_hal_power_request_power_off(void)
 {
+    portENTER_CRITICAL(&s_req_mux);
+    s_req_epoch++;
     s_req_poweroff = true;
+    s_req_sleep = false;
+    portEXIT_CRITICAL(&s_req_mux);
+
     if (s_ctrl_sem) {
         xSemaphoreGive(s_ctrl_sem);
     }
@@ -305,24 +338,65 @@ static void execute_power_off_sequence(void)
     esp_deep_sleep_start();
 }
 
-static void execute_screen_off_sleep_cycle(bool facedown)
+static bool sleep_request_is_stale(uint32_t req_epoch)
+{
+    bool stale;
+    portENTER_CRITICAL(&s_req_mux);
+    stale = (s_req_epoch != req_epoch) || s_req_poweroff;
+    portEXIT_CRITICAL(&s_req_mux);
+    return stale;
+}
+
+static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, uint32_t ui_epoch)
 {
     /* Allow LVGL task one beat to flush the black wake_shield before pausing */
     vTaskDelay(pdMS_TO_TICKS(35));
 
-    (void)orb_hal_display_set_sleep(true, false);
+    /* Fast-path abort if UI already woke or superseded this sleep request */
+    if (sleep_request_is_stale(req_epoch)) {
+        ESP_LOGI(TAG, "Sleep request superseded during flush window (epoch=%lu); aborting",
+                 (unsigned long)req_epoch);
+        return;
+    }
+
+    /* Pause LVGL worker BEFORE touching panel hardware so no UI wake can race */
+    if (orb_hal_display_pause_lvgl(1000) != ESP_OK) {
+        ESP_LOGW(TAG, "Aborting screen-off sleep: failed to pause LVGL worker");
+        return;
+    }
+
+    /* Authoritative post-pause validation: LVGL is quiescent now */
+    bool ui_still_sleeping = false;
+    uint8_t restore_bright = 0;
+    if (orb_hal_display_lock(1000)) {
+        ui_still_sleeping = (orb_power_get_state() == ORB_POWER_STATE_SLEEP) &&
+                            (orb_power_get_state_epoch() == ui_epoch);
+        restore_bright = orb_power_get_applied_brightness();
+        orb_hal_display_unlock();
+    }
+
+    if (sleep_request_is_stale(req_epoch) || !ui_still_sleeping) {
+        ESP_LOGI(TAG, "Sleep request superseded before panel sleep (epoch=%lu); restoring active UI",
+                 (unsigned long)req_epoch);
+        if (restore_bright > 0u) {
+            (void)orb_hal_display_set_brightness(restore_bright);
+        }
+        (void)orb_hal_display_resume_lvgl();
+        return;
+    }
+
+    (void)orb_hal_display_panel_sleep(true, false);
     orb_hal_audio_force_pa_off();
     (void)orb_hal_imu_set_low_power_wom(true);
     orb_hal_power_apply_wifi_ps(true);
 
-    /* Clear any stale wake semaphore token before arming wake GPIOs */
-    if (s_wake_sem) {
-        (void)xSemaphoreTake(s_wake_sem, 0);
-    }
-
     orb_power_activity_t wake_src = ORB_POWER_ACT_TOUCH;
 
     for (;;) {
+        /* Clear any stale wake semaphore token before arming wake GPIOs */
+        if (s_wake_sem) {
+            (void)xSemaphoreTake(s_wake_sem, 0);
+        }
         arm_wake_gpios(true);
         pm_set_no_light_sleep(false); /* Tickless idle now enters automatic light sleep */
 
@@ -361,15 +435,32 @@ static void execute_screen_off_sleep_cycle(bool facedown)
         break;
     }
 
-    /* Restore active peripherals */
+    /* Restore active peripherals and wake panel while LVGL is still paused */
     orb_hal_power_apply_wifi_ps(false);
     (void)orb_hal_imu_set_low_power_wom(false);
-    (void)orb_hal_display_set_sleep(false, false);
+    (void)orb_hal_display_panel_sleep(false, false);
 
+    /*
+     * Synchronize UI state, wake-gesture guards, and forced panel brightness
+     * BEFORE resuming the LVGL worker so the waking touch/PWR press cannot race
+     * ahead of orb_power_wake() and trigger an unintended app click or Go-Home.
+     */
+    bool woke_ui = false;
     if (orb_hal_display_lock(1000)) {
+        bool pwr_held = (wake_src == ORB_POWER_ACT_BUTTON) && orb_hal_buttons_sync_wake_pwr();
         orb_power_wake(wake_src);
+        if (pwr_held) {
+            orb_power_swallow_button_until_release(ORB_BTN_PWR);
+        }
+        woke_ui = true;
         orb_hal_display_unlock();
     }
+    if (!woke_ui) {
+        (void)orb_hal_display_set_brightness(orb_power_get_brightness());
+    }
+
+    /* Resumes LVGL worker and queues one touch sample via esp_lv_adapter_touch_notify_interrupt() */
+    (void)orb_hal_display_resume_lvgl();
 }
 
 void orb_hal_power_service_sleep_wait(void)
@@ -381,16 +472,32 @@ void orb_hal_power_service_sleep_wait(void)
 
     (void)xSemaphoreTake(s_ctrl_sem, pdMS_TO_TICKS(1000));
 
+    bool do_poweroff = false;
+    bool do_sleep = false;
+    bool fd = false;
+    uint32_t req_ep = 0;
+    uint32_t ui_ep = 0;
+
+    portENTER_CRITICAL(&s_req_mux);
     if (s_req_poweroff) {
+        do_poweroff = true;
         s_req_poweroff = false;
         s_req_sleep = false;
+    } else if (s_req_sleep) {
+        do_sleep = true;
+        fd = s_req_facedown;
+        req_ep = s_req_epoch;
+        ui_ep = s_req_sleep_ui_epoch;
+        s_req_sleep = false;
+    }
+    portEXIT_CRITICAL(&s_req_mux);
+
+    if (do_poweroff) {
         execute_power_off_sequence();
         return;
     }
 
-    if (s_req_sleep) {
-        bool fd = s_req_facedown;
-        s_req_sleep = false;
-        execute_screen_off_sleep_cycle(fd);
+    if (do_sleep) {
+        execute_screen_off_sleep_cycle(fd, req_ep, ui_ep);
     }
 }

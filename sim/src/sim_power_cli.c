@@ -2,6 +2,7 @@
 #include "sim_platform.h"
 #include "sim_live_cli.h"
 #include "orb_power.h"
+#include "orb_ui.h"
 #include "lvgl.h"
 
 #include <SDL.h>
@@ -115,6 +116,15 @@ bool sim_power_cli_handle_script(const char *cmd, const char *line, sim_power_st
         return true;
     }
 
+    if (strcmp(cmd, "power_pwr_click") == 0) {
+        /* Full hardware-accurate PWR click gesture: PRESS followed by SHORT_CLICK */
+        sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_PRESS);
+        if (step_fn) step_fn(64u);
+        sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_SHORT_CLICK);
+        if (step_fn) step_fn(32u);
+        return true;
+    }
+
     if (strcmp(cmd, "power_pwr_hold") == 0) {
         sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_LONG_PRESS);
         if (step_fn) step_fn(32u);
@@ -157,10 +167,12 @@ bool sim_power_cli_handle_script(const char *cmd, const char *line, sim_power_st
         orb_power_get_battery(&st);
         (void)orb_platform_kv_get_i32(ORB_POWER_KV_SCREEN_OFF_S, &kv_off);
         (void)orb_platform_kv_get_i32(ORB_POWER_KV_BRIGHTNESS, &kv_br);
-        printf("[sim_power] state=%d user_bright=%u%% applied_bright=%u%% off_s=%u "
+        printf("[sim_power] state=%d epoch=%u active_app=%d user_bright=%u%% applied_bright=%u%% off_s=%u "
                "kv=(%d,%d) screen_off=%d idle=%ums holds=0x%x "
                "frame_shift=(%.2f,%.2f) ui_shift=(%d,%d) batt=%d%% chg=%d\n",
                (int)orb_power_get_state(),
+               (unsigned)orb_power_get_state_epoch(),
+               (int)orb_ui_active_app_index(),
                (unsigned)orb_power_get_brightness(),
                (unsigned)orb_power_get_applied_brightness(),
                (unsigned)orb_power_get_screen_off_s(),

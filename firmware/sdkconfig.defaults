@@ -182,3 +182,5 @@ CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
 # OTA App Rollback Protection (confirm new firmware valid only after boot self-test passes)
 # Note: NVS Encryption (CONFIG_NVS_ENCRYPTION / HMAC eFuse) is intentionally kept OFF by default.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Keep USB Serial/JTAG alive when connected to a USB host (SOF-gated; releases NO_LIGHT_SLEEP on battery/wall charger)
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y

@@ -147,8 +147,16 @@ void orb_power_set_brightness(uint8_t pct);
 /** State & telemetry queries. */
 orb_power_state_t orb_power_get_state(void);
 bool              orb_power_is_sleeping(void);
+uint32_t          orb_power_get_state_epoch(void);
 uint8_t           orb_power_get_applied_brightness(void);
 uint32_t          orb_power_get_idle_ms(void);
+
+/**
+ * Mark a physical button gesture as wake-only so its remaining events
+ * (PRESS / SHORT_CLICK / RELEASE) are swallowed until the key is released.
+ * Used by firmware HAL when hardware wake occurred while a key is still held.
+ */
+void orb_power_swallow_button_until_release(orb_btn_id_t id);
 
 /** Burn-in protection offsets: smooth float [-4, +4] for Frame, integer [-2, +2] for static UI. */
 void orb_power_get_frame_shift(float *out_dx, float *out_dy);

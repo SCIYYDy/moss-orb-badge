@@ -36,11 +36,18 @@ extern "C" {
 esp_err_t orb_hal_init(void);
 
 /* ---- Display & Touch (BSP CO5300 + CST9217 + esp_lv_adapter) ---- */
+typedef void (*orb_hal_touch_wake_isr_cb_t)(void *arg);
+
 esp_err_t orb_hal_display_init(void);
 bool      orb_hal_display_lock(uint32_t timeout_ms);
 void      orb_hal_display_unlock(void);
 esp_err_t orb_hal_display_set_brightness(uint8_t percent);
+esp_err_t orb_hal_display_pause_lvgl(int32_t timeout_ms);
+esp_err_t orb_hal_display_resume_lvgl(void);
+esp_err_t orb_hal_display_panel_sleep(bool sleep, bool deep_standby);
 esp_err_t orb_hal_display_set_sleep(bool sleep, bool deep_standby);
+esp_err_t orb_hal_display_arm_touch_wake(bool enable, orb_hal_touch_wake_isr_cb_t cb, void *arg);
+void      orb_hal_display_touch_notify(void);
 
 /* ---- IMU (QMI8658 over shared BSP I2C) ---- */
 esp_err_t orb_hal_imu_init(void);
@@ -55,6 +62,7 @@ bool      orb_hal_power_read(orb_power_status_t *out);
 esp_err_t orb_hal_power_configure_pm(void);
 void      orb_hal_power_apply_wifi_ps(bool screen_off);
 void      orb_hal_power_request_screen_off(bool due_to_facedown);
+void      orb_hal_power_notify_screen_on(void);
 void      orb_hal_power_request_power_off(void);
 void      orb_hal_power_service_sleep_wait(void);
 
@@ -62,6 +70,7 @@ void      orb_hal_power_service_sleep_wait(void);
 esp_err_t orb_hal_buttons_init(void);
 bool      orb_hal_buttons_poll(orb_btn_event_t *out);
 bool      orb_hal_buttons_pwr_is_pressed(void);
+bool      orb_hal_buttons_sync_wake_pwr(void);
 
 /* ---- Audio (ES8311 speaker PA=GPIO46 + ES7210 dual-mic + MIC3 AEC ref) ---- */
 esp_err_t orb_hal_audio_init(void);

@@ -16,6 +16,12 @@ static void hal_on_screen_off(bool due_to_facedown)
     orb_hal_power_request_screen_off(due_to_facedown);
 }
 
+static void hal_on_screen_on(orb_power_activity_t wake_reason)
+{
+    (void)wake_reason;
+    orb_hal_power_notify_screen_on();
+}
+
 static void hal_on_power_off(void)
 {
     orb_hal_power_request_power_off();
@@ -23,7 +29,7 @@ static void hal_on_power_off(void)
 
 static const orb_power_platform_ops_t s_hal_power_ops = {
     .on_screen_off = hal_on_screen_off,
-    .on_screen_on  = NULL, /* Hardware already restored before orb_power_wake() */
+    .on_screen_on  = hal_on_screen_on,
     .on_power_off  = hal_on_power_off,
 };
 

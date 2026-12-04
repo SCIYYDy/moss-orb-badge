@@ -38,15 +38,17 @@ typedef struct {
     lv_obj_t                *wake_shield; /* Top-layer opaque black / wake touch absorber */
 
     orb_power_state_t        state;
+    uint32_t                 state_epoch;      /* Increments on sleep/wake/power-off */
     uint32_t                 holds;
     uint32_t                 screen_off_s;     /* User setting: 30, 60, 300, or 0 (never) */
     uint8_t                  user_brightness;  /* User setting: 20..100 (default 80) */
     uint8_t                  applied_brightness;
     bool                     slept_by_facedown;
 
-    /* First-touch-only-wakes guard */
+    /* First-touch / wake-button gesture swallow guards */
     bool                     swallow_until_release;
     bool                     prev_ptr_pressed;
+    uint8_t                  swallow_btn_mask; /* Bitmask (1u << orb_btn_id_t) */
 
     /* Timestamps (monotonic uptime ms) */
     uint32_t                 last_activity_ms;
@@ -112,13 +114,18 @@ static uint8_t scale_brightness(uint8_t base_pct, uint8_t scale_pct)
     return (uint8_t)v;
 }
 
-static void apply_brightness(uint8_t pct)
+static void apply_brightness_ex(uint8_t pct, bool force)
 {
     if (pct > 100u) pct = 100u;
-    if (s_p.applied_brightness != pct) {
+    if (force || s_p.applied_brightness != pct) {
         s_p.applied_brightness = pct;
         orb_platform_set_brightness(pct);
     }
+}
+
+static void apply_brightness(uint8_t pct)
+{
+    apply_brightness_ex(pct, false);
 }
 
 static void refresh_wall_night_mode(uint32_t now_ms, bool force)
@@ -375,11 +382,13 @@ void orb_power_sleep_now(bool due_to_facedown)
     fire_sleep_callbacks();
 
     s_p.state = ORB_POWER_STATE_SLEEP;
+    s_p.state_epoch++;
     s_p.slept_by_facedown = due_to_facedown;
     s_p.swallow_until_release = false;
+    s_p.swallow_btn_mask = 0u;
 
     update_wake_shield();
-    apply_brightness(0u);
+    apply_brightness_ex(0u, true);
 
     if (s_p.ops.on_screen_off) {
         s_p.ops.on_screen_off(due_to_facedown);
@@ -397,6 +406,7 @@ void orb_power_wake(orb_power_activity_t source)
 
     bool was_sleeping = (s_p.state == ORB_POWER_STATE_SLEEP);
     s_p.state = ORB_POWER_STATE_ACTIVE;
+    s_p.state_epoch++;
     s_p.slept_by_facedown = false;
     s_p.last_activity_ms = now_ms;
 
@@ -415,7 +425,9 @@ void orb_power_wake(orb_power_activity_t source)
 
     update_wake_shield();
     refresh_wall_night_mode(now_ms, true);
-    apply_brightness(desired_active_brightness());
+    /* Always force panel brightness write on wake so HAL panel-off never leaves
+     * the hardware dimmed/zeroed behind a stale UI applied_brightness cache. */
+    apply_brightness_ex(desired_active_brightness(), true);
 
     if (was_sleeping) {
         lv_obj_t *scr = lv_screen_active();
@@ -430,9 +442,11 @@ void orb_power_request_power_off(void)
     if (!s_p.inited) return;
     fire_sleep_callbacks();
     s_p.state = ORB_POWER_STATE_OFF;
+    s_p.state_epoch++;
     s_p.swallow_until_release = false;
+    s_p.swallow_btn_mask = 0u;
     update_wake_shield();
-    apply_brightness(0u);
+    apply_brightness_ex(0u, true);
 
     if (s_p.ops.on_power_off) {
         s_p.ops.on_power_off();
@@ -487,20 +501,36 @@ bool orb_power_on_button(const orb_btn_event_t *evt, uint32_t now_ms)
 {
     if (!s_p.inited || !evt) return true;
 
+    uint8_t btn_bit = ((unsigned)evt->id < 8u) ? (uint8_t)(1u << (unsigned)evt->id) : 0u;
+
     if (evt->id == ORB_BTN_PWR && evt->type == ORB_BTN_EVT_LONG_PRESS) {
+        s_p.swallow_btn_mask &= (uint8_t)~btn_bit;
         orb_power_request_power_off();
         return false;
     }
 
+    if (s_p.state == ORB_POWER_STATE_OFF) {
+        return false;
+    }
+
     if (s_p.state == ORB_POWER_STATE_SLEEP) {
-        /* Wake on any physical key click/press, consume the waking event */
-        if (evt->type == ORB_BTN_EVT_PRESS || evt->type == ORB_BTN_EVT_SHORT_CLICK) {
+        /* Wake on physical key press or synthetic short-click; consume the full gesture */
+        if (evt->type == ORB_BTN_EVT_PRESS) {
             orb_power_wake(ORB_POWER_ACT_BUTTON);
+            s_p.swallow_btn_mask |= btn_bit;
+        } else if (evt->type == ORB_BTN_EVT_SHORT_CLICK) {
+            orb_power_wake(ORB_POWER_ACT_BUTTON);
+            s_p.swallow_btn_mask &= (uint8_t)~btn_bit;
         }
         return false;
     }
 
-    if (s_p.state == ORB_POWER_STATE_OFF) {
+    /* Swallow the remainder of the waking button press until release/short-click */
+    if ((s_p.swallow_btn_mask & btn_bit) != 0u) {
+        s_p.last_activity_ms = now_ms;
+        if (evt->type == ORB_BTN_EVT_SHORT_CLICK || evt->type == ORB_BTN_EVT_RELEASE) {
+            s_p.swallow_btn_mask &= (uint8_t)~btn_bit;
+        }
         return false;
     }
 
@@ -721,6 +751,17 @@ orb_power_state_t orb_power_get_state(void)
 bool orb_power_is_sleeping(void)
 {
     return s_p.state == ORB_POWER_STATE_SLEEP || s_p.state == ORB_POWER_STATE_OFF;
+}
+
+uint32_t orb_power_get_state_epoch(void)
+{
+    return s_p.state_epoch;
+}
+
+void orb_power_swallow_button_until_release(orb_btn_id_t id)
+{
+    if (!s_p.inited || (unsigned)id >= 8u) return;
+    s_p.swallow_btn_mask |= (uint8_t)(1u << (unsigned)id);
 }
 
 uint8_t orb_power_get_applied_brightness(void)
