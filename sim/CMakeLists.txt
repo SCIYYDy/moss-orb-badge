@@ -147,3 +147,20 @@ target_link_libraries(test_orb_media PRIVATE m)
 if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(test_orb_media PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
+
+# Unit tests for MOSS emotion fallback rules & 600ms live state machine (Task D)
+add_executable(test_moss_emotion_rules
+    tests/test_moss_emotion_rules.c
+    ../ui/apps/moss/orb_moss_emotion_rules.c
+    ../ui/apps/moss/orb_moss_live.c
+)
+target_compile_definitions(test_moss_emotion_rules PRIVATE ORB_MOSS_LIVE_TESTING)
+target_include_directories(test_moss_emotion_rules PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+)
+target_link_libraries(test_moss_emotion_rules PRIVATE lvgl Threads::Threads m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_moss_emotion_rules PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()

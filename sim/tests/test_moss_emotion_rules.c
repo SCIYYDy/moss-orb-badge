@@ -1,0 +1,478 @@
+#include "apps/moss/orb_moss.h"
+#include "apps/moss/orb_moss_emotion_rules.h"
+#include "apps/moss/orb_moss_live.h"
+#include "apps/orb_live_async.h"
+#include "orb_platform_audio.h"
+#include "orb_platform_net.h"
+#include "svc_live.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ---- Test Declarations for ORB_MOSS_LIVE_TESTING Hooks ---- */
+void orb_moss_live_test_reset(void);
+void orb_moss_live_test_inject_audio_started(const char *run_id, const char *turn_id,
+                                            const char *kind);
+void orb_moss_live_test_inject_transcript(svc_live_role_t role, const char *text,
+                                          bool is_final);
+void orb_moss_live_test_inject_emotion(const char *emo_str, float intensity);
+void orb_moss_live_test_inject_audio_stop(const char *run_id, const char *turn_id);
+void orb_moss_live_test_inject_interrupted(const char *run_id, const char *turn_id,
+                                           const char *partial_text);
+void orb_moss_live_test_tick(uint64_t now_ms);
+void orb_moss_live_test_end_session(uint32_t *out_total, uint32_t *out_tool,
+                                    uint32_t *out_fallback, uint32_t *out_kept,
+                                    uint32_t *out_overridden);
+
+/* ---- Stub & Spy Platform Implementation for State Machine Tests ---- */
+
+static uint64_t s_now_ms = 1000;
+static int      s_emo_push_count = 0;
+static orb_moss_emotion_t s_last_pushed_emo = ORB_MOSS_EMO_NEUTRAL;
+static float              s_last_pushed_int = 0.0f;
+
+static void reset_spies(void)
+{
+    s_emo_push_count  = 0;
+    s_last_pushed_emo = ORB_MOSS_EMO_NEUTRAL;
+    s_last_pushed_int = 0.0f;
+}
+
+orb_moss_emotion_t orb_moss_emotion_from_str(const char *name)
+{
+    if (!name) return ORB_MOSS_EMO_NEUTRAL;
+    if (strcmp(name, "happy") == 0)     return ORB_MOSS_EMO_HAPPY;
+    if (strcmp(name, "sad") == 0)       return ORB_MOSS_EMO_SAD;
+    if (strcmp(name, "angry") == 0)     return ORB_MOSS_EMO_ANGRY;
+    if (strcmp(name, "surprised") == 0) return ORB_MOSS_EMO_SURPRISED;
+    if (strcmp(name, "thinking") == 0)  return ORB_MOSS_EMO_THINKING;
+    if (strcmp(name, "sleepy") == 0)    return ORB_MOSS_EMO_SLEEPY;
+    if (strcmp(name, "love") == 0)      return ORB_MOSS_EMO_LOVE;
+    return ORB_MOSS_EMO_NEUTRAL;
+}
+
+const char *orb_moss_emotion_to_str(orb_moss_emotion_t emotion)
+{
+    switch (emotion) {
+        case ORB_MOSS_EMO_HAPPY:     return "happy";
+        case ORB_MOSS_EMO_SAD:       return "sad";
+        case ORB_MOSS_EMO_ANGRY:     return "angry";
+        case ORB_MOSS_EMO_SURPRISED: return "surprised";
+        case ORB_MOSS_EMO_THINKING:  return "thinking";
+        case ORB_MOSS_EMO_SLEEPY:    return "sleepy";
+        case ORB_MOSS_EMO_LOVE:      return "love";
+        default:                     return "neutral";
+    }
+}
+
+void orb_moss_push_state(orb_moss_state_t state) { (void)state; }
+void orb_moss_push_user_text(const char *text, bool is_final) { (void)text; (void)is_final; }
+void orb_moss_push_bot_text(const char *text, bool is_final) { (void)text; (void)is_final; }
+void orb_moss_push_level(float mic, float speaker) { (void)mic; (void)speaker; }
+
+void orb_moss_push_emotion(orb_moss_emotion_t emotion, float intensity)
+{
+    s_emo_push_count++;
+    s_last_pushed_emo = emotion;
+    s_last_pushed_int = intensity;
+}
+
+bool orb_live_async_call(lv_async_cb_t cb, void *user_data)
+{
+    if (cb) cb(user_data);
+    return true;
+}
+
+float orb_live_rms_to_level(float rms) { return rms; }
+
+uint64_t orb_net_now_ms(void) { return s_now_ms; }
+void *orb_net_malloc(size_t size) { return malloc(size); }
+void *orb_net_calloc(size_t n, size_t size) { return calloc(n, size); }
+void orb_net_free(void *ptr) { free(ptr); }
+bool orb_net_get_api_key(char *out, size_t out_cap)
+{
+    if (out && out_cap) out[0] = '\0';
+    return false;
+}
+
+bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, void *ud)
+{
+    (void)cfg; (void)cb; (void)ud;
+    return false;
+}
+void orb_audio_mic_stop(void) {}
+float orb_audio_mic_get_rms(void) { return 0.0f; }
+size_t orb_audio_play_write(const int16_t *pcm, size_t samples, uint32_t timeout_ms)
+{
+    (void)pcm; (void)timeout_ms;
+    return samples;
+}
+uint64_t orb_audio_play_flush(void) { return 0; }
+uint64_t orb_audio_play_get_played_samples(void) { return 0; }
+size_t orb_audio_play_get_buffered_samples(void) { return 0; }
+float orb_audio_play_get_rms(void) { return 0.0f; }
+
+svc_live_t *svc_live_create(const svc_live_config_t *cfg) { (void)cfg; return NULL; }
+int svc_live_connect(svc_live_t *live) { (void)live; return -1; }
+void svc_live_disconnect(svc_live_t *live) { (void)live; }
+void svc_live_destroy(svc_live_t *live) { (void)live; }
+void svc_live_poll(svc_live_t *live) { (void)live; }
+int svc_live_send_pcm(svc_live_t *live, const uint8_t *pcm, size_t len)
+{
+    (void)live; (void)pcm; (void)len;
+    return 0;
+}
+int svc_live_set_mic(svc_live_t *live, bool enabled) { (void)live; (void)enabled; return 0; }
+int svc_live_chunk_played(svc_live_t *live, const char *r, const char *t, const char *c)
+{
+    (void)live; (void)r; (void)t; (void)c;
+    return 0;
+}
+int svc_live_playback_stopped(svc_live_t *live, const char *r, const char *t, uint32_t ms)
+{
+    (void)live; (void)r; (void)t; (void)ms;
+    return 0;
+}
+svc_live_state_t svc_live_get_state(const svc_live_t *live)
+{
+    (void)live;
+    return SVC_LIVE_STATE_READY;
+}
+svc_live_emotion_t svc_live_parse_emotion(const char *str)
+{
+    return (svc_live_emotion_t)orb_moss_emotion_from_str(str);
+}
+
+/* ---- Assertion Helper ---- */
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, #cond); \
+        exit(1); \
+    } \
+} while (0)
+
+/* ---- Sample Dataset: Probe Logs + 40+ Custom Samples ---- */
+
+typedef struct {
+    const char        *source;      /* "probe" or "custom" */
+    const char        *user_text;
+    const char        *bot_text;
+    orb_moss_emotion_t expected;
+    orb_moss_emotion_t alt_allowed; /* ORB_MOSS_EMO_COUNT if exact match required */
+    bool               forbid_happy;
+} emo_sample_t;
+
+static const emo_sample_t s_samples[] = {
+    /* === Real transcripts from docs/probe-logs/ === */
+    {
+        "probe",
+        "给我讲个简短的小笑话吧。",
+        "好呀，那我给你讲个短的。有一只小企鹅，它特别怕冷，就把自己裹成一团。结果第二天，它变成了一颗糯米糍。 嘿嘿，累的时候就瘫一会儿吧，我陪你。",
+        ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "今天有点累。",
+        "嗯",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "给我讲个简短的小笑话吧。",
+        "那我再",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "",
+        "大家好，今天同步一下Orb Badge桌面小圆屏项目第一阶段的进展。",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "",
+        "王威Sherry ESP32-S3原品版，预计周五到货，到货后我第一时间焊接调试麦克风和功放。",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "",
+        "音频固定用十六千赫兹单声道十六位小端PCM。",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "",
+        "没问题，下周一中午前提交仓库，咱们下周三再碰一次联调。",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "",
+        "好的，今天下午就把证书链核对清楚，没别的问题就先散会吧。",
+        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+    },
+    {
+        "probe",
+        "等一下，先别讲了，换个话题，用一句话夸夸我吧。",
+        "好的，我想想怎么夸你。",
+        ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_NEUTRAL, false
+    },
+
+    /* === Custom Samples (40+ covering all 8 emotions, EN/ZH, emojis, negations, user context) === */
+    /* HAPPY (6) */
+    { "custom", "小圆，今天心情怎么样？", "超开心呀！见到你就亮起来了！", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "我拿到offer了！", "恭喜你呀！太棒了吧！🎉", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "Tell me good news", "Haha, today is an awesome and wonderful day!", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "嘻嘻，这件事也太好笑了吧😄", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Yay! Congrats on finishing the milestone! ^o^", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "好耶，周末终于可以好好去玩啦！", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+
+    /* SAD + User Sad Comfort (7) */
+    { "custom", "其实开玩笑的，手机摔碎屏了", "呜呜好心疼，没划伤手吧？", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_COUNT, true },
+    { "custom", "我好难过，今天被批评了", "别难过啦，抱抱你，一切都会好起来的！", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_SAD, true },
+    { "custom", "我好难过", "怎么了呀，发生什么事了？", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_LOVE, true },
+    { "custom", "我失恋了好伤心", "会好起来的，我一直陪着你。", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_SAD, true },
+    { "custom", "I'm so sad today", "Don't cry, I'm here with you. 😢", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_LOVE, true },
+    { "custom", "", "我今天真的不太开心，好委屈。", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_COUNT, true },
+    { "custom", "", "I feel so heartbroken and lonely today...", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_COUNT, true },
+
+    /* ANGRY (5) */
+    { "custom", "那个路人撞了我还跑了", "太过分了！撞人怎能不道歉！", ORB_MOSS_EMO_ANGRY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "真是气死我了，这也太不讲道理了吧！😠", ORB_MOSS_EMO_ANGRY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "This is outrageous and completely unacceptable!", ORB_MOSS_EMO_ANGRY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "好烦死了，怎么每次都这样！😡", ORB_MOSS_EMO_ANGRY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "I am so angry and furious right now! >:(", ORB_MOSS_EMO_ANGRY, ORB_MOSS_EMO_COUNT, false },
+
+    /* SURPRISED (5) */
+    { "custom", "我刚中了个超级大奖！", "哇真的吗？快讲是什么奖品！", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "天哪！不会吧，这也太不可思议了？！", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Whoa, OMG! Is that really true?! 🤯", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "竟然还有这种操作，真是让人震惊！", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Wow, I am completely shocked and amazed! 😲", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+
+    /* THINKING (5) */
+    { "custom", "这道题怎么解？", "让我想想，这个问题要分析一下条件。", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Hmm, let me think carefully about this. 🤔", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "容我想想，难道说还有另一种可能？", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "我正在仔细想想，琢磨一下这个方案。", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Wondering why that happened, let me ponder... 🧐", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+
+    /* SLEEPY (5) */
+    { "custom", "好晚了，明天还要早起呢", "哈欠…我也困了，晚安好梦", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "好困啊，我要去睡觉了，晚安💤", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Yawn... I'm feeling so sleepy, goodnight! 😴", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "忙了一整天真的好疲惫，早点睡吧。", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "So drowsy and exhausted, sweet dreams, zzz.", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_COUNT, false },
+
+    /* LOVE (5) */
+    { "custom", "算啦，有你陪着我就好多了", "嘿嘿，我也最喜欢陪你啦！", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_HAPPY, false },
+    { "custom", "", "好喜欢你呀，给你一个大大的抱抱！❤️", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Aww, I love you so much! Sending big hugs! 🥰", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "摸摸头，我会一直陪着你的，好暖心。💕", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "贴贴比心，今天也要超级爱你哦！", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
+
+    /* NEUTRAL & Conservative Guards (10) */
+    { "custom", "今天星期几？", "今天是星期四，天气晴朗，气温二十度。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "帮我设个闹钟", "好的，已经帮你记下来了！", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "你想听什么风格的音乐？", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "我不喜欢吃香菜，但也没关系。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "我一点都不困，也不生气。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "The ambassador wore a glove made of wool.", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "I am not sad and not angry at all.", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "毫无疑问，不用想都知道流程已经结束了。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "好的。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    { "custom", "", "Ok, I will check the schedule for tomorrow.", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+};
+
+static void run_accuracy_suite(void)
+{
+    size_t n = sizeof(s_samples) / sizeof(s_samples[0]);
+    int per_total[ORB_MOSS_EMO_COUNT]   = {0};
+    int per_correct[ORB_MOSS_EMO_COUNT] = {0};
+    int total_correct = 0;
+    int neutral_fp    = 0;
+    int probe_total   = 0;
+    int probe_correct = 0;
+
+    printf("\n=== MOSS Emotion Fallback Rule Accuracy Suite (%zu samples) ===\n", n);
+
+    for (size_t i = 0; i < n; i++) {
+        const emo_sample_t *sm = &s_samples[i];
+        orb_moss_emo_eval_t ev;
+        orb_moss_emotion_eval(sm->bot_text, sm->user_text, &ev);
+
+        bool ok = (ev.emotion == sm->expected) ||
+                  (sm->alt_allowed != ORB_MOSS_EMO_COUNT && ev.emotion == sm->alt_allowed);
+        if (sm->forbid_happy && ev.emotion == ORB_MOSS_EMO_HAPPY) {
+            ok = false;
+        }
+
+        per_total[sm->expected]++;
+        if (ok) {
+            per_correct[sm->expected]++;
+            total_correct++;
+        } else {
+            printf("  [MISS #%zu] src=%s exp=%s pred=%s(%.2f) reason=%s bot=\"%s\"\n",
+                   i, sm->source, orb_moss_emotion_to_str(sm->expected),
+                   orb_moss_emotion_to_str(ev.emotion), (double)ev.intensity,
+                   ev.reason, sm->bot_text);
+        }
+
+        if (sm->expected == ORB_MOSS_EMO_NEUTRAL &&
+            sm->alt_allowed == ORB_MOSS_EMO_COUNT &&
+            ev.emotion != ORB_MOSS_EMO_NEUTRAL) {
+            neutral_fp++;
+        }
+        if (strcmp(sm->source, "probe") == 0) {
+            probe_total++;
+            if (ok) probe_correct++;
+        }
+
+        /* Sanity check intensity bounds */
+        CHECK(ev.intensity >= 0.0f && ev.intensity <= 1.0f);
+    }
+
+    printf("\n| Emotion   | Samples | Correct | Accuracy |\n");
+    printf("|-----------|---------|---------|----------|\n");
+    for (int e = 0; e < (int)ORB_MOSS_EMO_COUNT; e++) {
+        double acc = per_total[e] > 0 ? (100.0 * per_correct[e] / per_total[e]) : 0.0;
+        printf("| %-9s | %7d | %7d | %6.1f%%  |\n",
+               orb_moss_emotion_to_str((orb_moss_emotion_t)e),
+               per_total[e], per_correct[e], acc);
+    }
+    double overall_acc = 100.0 * total_correct / (double)n;
+    double probe_acc   = probe_total > 0 ? (100.0 * probe_correct / probe_total) : 0.0;
+    printf("|-----------|---------|---------|----------|\n");
+    printf("| TOTAL     | %7zu | %7d | %6.1f%%  |\n", n, total_correct, overall_acc);
+    printf("Probe-log subset: %d/%d (%.1f%%) | Neutral false-positives: %d\n\n",
+           probe_correct, probe_total, probe_acc, neutral_fp);
+
+    CHECK(n >= 39);
+    CHECK(neutral_fp == 0);
+    CHECK(overall_acc >= 95.0);
+    CHECK(probe_correct == probe_total);
+}
+
+static void test_rule_table_metadata(void)
+{
+    size_t count = 0;
+    const orb_moss_emo_rule_t *rules = orb_moss_emotion_get_rules(&count);
+    CHECK(rules != NULL);
+    CHECK(count >= 100);
+
+    /* Null / empty edge cases */
+    orb_moss_emo_eval_t ev;
+    orb_moss_emotion_eval(NULL, NULL, &ev);
+    CHECK(ev.emotion == ORB_MOSS_EMO_NEUTRAL && !ev.matched);
+
+    orb_moss_emotion_eval("", "我好难过", &ev);
+    CHECK(ev.emotion == ORB_MOSS_EMO_NEUTRAL && !ev.matched);
+
+    printf("[PASS] test_rule_table_metadata (%zu rules)\n", count);
+}
+
+static void test_live_state_machine_injected_events(void)
+{
+    printf("=== Testing orb_moss_live.c 600ms Fallback & Override State Machine ===\n");
+    s_now_ms = 1000;
+    orb_moss_live_test_reset();
+    reset_spies();
+
+    /* Round 1: Model omits set_emotion -> 600ms fallback pushes SAD/LOVE, then late tool overrides to SURPRISED */
+    orb_moss_live_test_inject_audio_started("run-1", "1", "speech");
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "我好难过，手机摔碎了", true);
+    s_now_ms = 1200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "别难过啦，", false);
+    orb_moss_live_test_tick(1799); /* 599 ms since first text -> MUST NOT fire */
+    CHECK(s_emo_push_count == 0);
+
+    s_now_ms = 1800; /* exactly 600 ms */
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "别难过啦，抱抱你，会好起来的！", false);
+    orb_moss_live_test_tick(1800);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE || s_last_pushed_emo == ORB_MOSS_EMO_SAD);
+    CHECK(s_last_pushed_emo != ORB_MOSS_EMO_HAPPY);
+
+    /* Late set_emotion arrives at +900ms -> must override fallback */
+    s_now_ms = 2100;
+    orb_moss_live_test_inject_emotion("surprised", 0.85f);
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+    CHECK(fabsf(s_last_pushed_int - 0.85f) < 1e-3f);
+
+    /* Round 2: Model calls set_emotion normally BEFORE 600ms -> fallback must NOT fire */
+    reset_spies();
+    s_now_ms = 3000;
+    orb_moss_live_test_inject_audio_started("run-2", "2", "speech");
+    s_now_ms = 3250;
+    orb_moss_live_test_inject_emotion("happy", 0.70f);
+    CHECK(s_emo_push_count == 1);
+    s_now_ms = 3350;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "太棒了！", true);
+    s_now_ms = 4200;
+    orb_moss_live_test_tick(4200);
+    CHECK(s_emo_push_count == 1); /* Unchanged */
+
+    /* Round 3: Backchannel "嗯" without set_emotion -> 保持 (no emotion push at >=600ms) */
+    reset_spies();
+    s_now_ms = 5000;
+    orb_moss_live_test_inject_audio_started("run-3", "3", "backchannel");
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "今天有点累。", true);
+    s_now_ms = 5200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "嗯", true);
+    s_now_ms = 6000;
+    orb_moss_live_test_tick(6000);
+    CHECK(s_emo_push_count == 0); /* Kept previous face emotion! */
+
+    /* Round 4: Model omits set_emotion completely -> fallback triggers and settles as fallback */
+    reset_spies();
+    s_now_ms = 7000;
+    orb_moss_live_test_inject_audio_started("run-4", "4", "speech");
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "好晚了，明天早起", true);
+    s_now_ms = 7200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "好的，", false);
+    s_now_ms = 7800;
+    orb_moss_live_test_tick(7800); /* Partial "好的，" -> 保持 so far */
+    CHECK(s_emo_push_count == 0);
+    s_now_ms = 8200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "好的，哈欠…我也困了，晚安好梦", true);
+    CHECK(s_emo_push_count == 1); /* Caught at final text! */
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SLEEPY);
+
+    /* Round 5: Barge-in before 600ms -> no fallback pushed, settles as 保持 */
+    reset_spies();
+    s_now_ms = 9000;
+    orb_moss_live_test_inject_audio_started("run-5", "5", "speech");
+    s_now_ms = 9200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "那我再哈哈", false);
+    s_now_ms = 9500;
+    orb_moss_live_test_inject_audio_stop("run-5", "5");
+    orb_moss_live_test_inject_interrupted("run-5", "5", "那我再");
+    s_now_ms = 10200;
+    orb_moss_live_test_tick(10200);
+    CHECK(s_emo_push_count == 0); /* Suppressed due to barge-in interruption */
+
+    /* End session and verify round stats & tool call rate */
+    uint32_t total = 0, tool = 0, fb = 0, kept = 0, overridden = 0;
+    orb_moss_live_test_end_session(&total, &tool, &fb, &kept, &overridden);
+    CHECK(total == 5);
+    CHECK(tool == 2);       /* Round 1 (late override) + Round 2 */
+    CHECK(fb == 1);         /* Round 4 */
+    CHECK(kept == 2);       /* Round 3 (backchannel) + Round 5 (barge-in) */
+    CHECK(overridden == 1); /* Round 1 */
+
+    printf("[PASS] test_live_state_machine_injected_events\n");
+}
+
+int main(void)
+{
+    test_rule_table_metadata();
+    run_accuracy_suite();
+    test_live_state_machine_injected_events();
+    printf("ALL MOSS EMOTION TESTS PASSED\n");
+    return 0;
+}

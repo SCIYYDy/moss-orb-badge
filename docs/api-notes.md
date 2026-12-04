@@ -306,3 +306,30 @@
    - 在 466×466 圆屏上对比 `512x512`、`480x480` 与 `1024x1024` 缩图，**清晰度肉眼几乎无差异**（`480`/`512` 无任何发糊或锯齿）。
    - **推荐固件默认请求 `size: "512x512"`**（`prompt_enhance: false`）：相比 `1024x1024`，生成快一倍以上（**8.8s vs 19.5s**）、下载大小降为 **1/4**（770 KB vs 3.0 MB）、解码内存降为 **1/4**，且 `512` 相比屏幕直径 `466` 在四周恰好富余 **23 px** 边距，足以支撑陀螺仪视差平移（若 `480x480` 则只有 7 px 视差余量）。
 
+---
+
+## 9. MOSS Live `set_emotion` 漏调兜底策略（任务 D）
+
+实测中 `moss-live-1.0` 并非每轮都会调用 `set_emotion`（如 `kind="backchannel"` 短附和 `"嗯"`、部分快速问答或模型偶发漏调）。若不处理，屏幕表情会一直停留在上一轮的情绪上。
+
+### 9.1 600 ms 状态机与覆盖优先级 (`ui/apps/moss/orb_moss_live.c`)
+
+1. **按轮次跟踪 (`run_id` / `turn_id`)**：`on_live_audio_started` 开启一轮（若 `set_emotion` 或 `output.transcript.updated` 略早到达则自动关联到同一轮），同时快照当前 `user_text`。
+2. **600 ms 首字计时器**：以该轮首段非空 `output.transcript.updated` 到达时刻为 `t0`。工作线程每 `16 ms` 轮询检查：若 `now - t0 >= 600 ms` 且仍未收到本轮 `set_emotion`（且未发生 `barge-in` 打断），调用 `orb_moss_emotion_eval(bot_text, user_text, &ev)` 做本地规则判定：
+   - **命中非 `neutral` 情绪**（`ev.matched == true`）：推送该情绪与强度到 UI，记为 `fallback`；
+   - **未命中 / 保持 `neutral`**：不推送情绪切换（保持上一表情，记为 `保持`）；若直到 `output.transcript.done` 仍无 `set_emotion` 且此前 600 ms 尚处于 `保持`，对完整回复再复核一次以捕捉句尾情绪词。
+3. **迟到工具调用覆盖**：若 600 ms 推送了 `fallback` 后同一轮又收到服务端 `set_emotion`，立即以服务端工具调用的 `emotion` 与 `intensity` 覆盖 UI，并在统计中记录 `tool(override)`。
+4. **会话统计**：每轮结算打印情绪来源（`tool` / `fallback` / `保持` / `tool(override)`），退出会话（`worker_stop_session`）时打印本会话总轮数与工具调用率 `tool_rate`。
+
+### 9.2 数据驱动本地规则引擎 (`ui/apps/moss/orb_moss_emotion_rules.c/.h`)
+
+- **零堆分配 / 零片内 DIRAM**：规则表 `s_emo_rules[]`（309 条中英文关键词、Emoji/颜文字、标点及否定抑制词）与上下文表 `s_ctx_rules[]` 均声明为 `static const`，在 ESP32-S3 上驻留 `.rodata`（Flash/PSRAM XIP），`.bss`/`.data` 为 `0 B`。
+- **宁可保持 `neutral` 也不要错判**：
+  - 阈值 `EMO_TRIGGER_THRESHOLD = 0.62f`，且互斥高分冲突（差值 `< 0.12f`）时退回 `neutral`；
+  - `≤ 3` 字符且无明确情绪词的短附和（如 `"嗯"`）直接保持 `neutral`；
+  - 英文采用 ASCII 大小写不敏感整词边界匹配（避免 `"sad"` 误命中 `"ambassador"`、`"love"` 误命中 `"glove"`）；
+  - 否定/安抚短语通过负权重规则抵消正向子串（如 `"不开心"` → `HAPPY -1.0, SAD +0.85`；`"别难过"` → 抑制单纯 `SAD` 并转向 `LOVE`）。
+- **用户话语联合参与**：当用户明显表达难过/委屈（`user_scores[SAD] >= 0.55`）且回复为非短附和时，自动抑制误判为 `happy` 并提升 `sad`/`love` 共情权重（例如用户说「我好难过」，bot 安慰「别难过啦，会好起来的」不会误判为 `happy`）。
+- **验证**：`sim/tests/test_moss_emotion_rules.c`（57 条样例含 `docs/probe-logs/` 真实文本 + 48 条自编中英/Emoji/否定/上下文样例）总准确率 `57/57 (100.0%)`，`neutral` 误判率 `0`；5 轮注入状态机单测与真实云端单轮 `--live --mic-file`（`question.wav`）均通过。
+
+
