@@ -5,19 +5,23 @@
 ![LVGL 9](https://img.shields.io/badge/LVGL-9-brightgreen)
 ![Status WIP](https://img.shields.io/badge/Status-WIP-orange)
 
-基于 Waveshare ESP32-S3-Touch-AMOLED-1.75C 的圆形吧唧造型交互终端固件，集全双工语音伙伴、电子吧唧、物理沙漏、体感小游戏与会议纪要于一体。
+基于 Waveshare ESP32-S3-Touch-AMOLED-1.75C 的圆形吧唧造型交互终端固件，集全双工语音伙伴、电子吧唧、物理沙漏、体感小游戏、会议纪要与设备设置于一体。
 
-> **moss-orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, and live meeting transcription.
+> **moss-orb-badge** is an open-source firmware and macOS simulator project for the circular Waveshare ESP32-S3-Touch-AMOLED-1.75C badge. Built on ESP-IDF v5.5.5 and LVGL 9, it connects directly to cloud AI services without a custom backend—featuring an emotional voice companion, wireless photo/GIF/video badge display, physics-based hourglass, motion-controlled mini-game, live meeting transcription, and on-device settings / OTA.
 
 <p align="center">
-  <img src="docs/readme/hero_banner.png" alt="moss-orb-badge 主页与 5 个应用总览" width="100%" />
+  <img src="docs/readme/hero_banner.png" alt="moss-orb-badge 主页与 6 个应用总览（macOS 模拟器截图）" width="100%" />
+</p>
+
+<p align="center">
+  <sub>注：以下界面截图与动图均由 macOS 桌面模拟器（<code>orb_sim --fake</code>）渲染生成。</sub>
 </p>
 
 <table align="center">
   <tr>
-    <td align="center"><img src="docs/readme/home_swipe.gif" width="210" alt="主页滑动切换" /><br /><sub>主页滑动切换</sub></td>
-    <td align="center"><img src="docs/readme/moss_emotions.gif" width="210" alt="MOSS 情绪切换" /><br /><sub>MOSS 情绪切换</sub></td>
-    <td align="center"><img src="docs/readme/frame_motion.gif" width="210" alt="电子挂画动效" /><br /><sub>电子挂画动效</sub></td>
+    <td align="center"><img src="docs/readme/home_swipe.gif" width="210" alt="主页滑动切换（模拟器）" /><br /><sub>主页滑动切换</sub></td>
+    <td align="center"><img src="docs/readme/moss_emotions.gif" width="210" alt="MOSS 情绪切换（模拟器）" /><br /><sub>MOSS 情绪切换</sub></td>
+    <td align="center"><img src="docs/readme/frame_motion.gif" width="210" alt="电子挂画动效（模拟器）" /><br /><sub>电子挂画动效</sub></td>
   </tr>
 </table>
 
@@ -32,6 +36,7 @@
 | <a href="docs/readme/app_hourglass.png"><img src="docs/readme/app_hourglass.png" width="88" alt="电子沙漏" /></a> | **电子沙漏** | 沙粒实时物理模拟，随机身倾斜按重力流动 | 翻转开始计时；手指沿屏幕边缘画圈设定时长（类表冠交互） |
 | <a href="docs/readme/app_snake.png"><img src="docs/readme/app_snake.png" width="88" alt="体感小游戏" /></a> | **体感小游戏** | 首发体感贪吃蛇，在圆形场地中运行 | 倾斜机身控制转向 |
 | <a href="docs/readme/app_meeting_recording.png"><img src="docs/readme/app_meeting_recording.png" width="88" alt="会议纪要" /></a> | **会议纪要** | 基于 `moss-transcribe-diarize-flash` 实时转写并区分说话人，屏幕滚动显示字幕；结束后由 `Nex-N2.6` 生成纪要（[纪要完成页预览](docs/readme/app_meeting_summary.png)） | 同 Wi-Fi 下扫码在线查看或下载 Markdown |
+| <a href="docs/readme/app_settings.png"><img src="docs/readme/app_settings.png" width="88" alt="设置" /></a> | **设置** | 集中管理 BLE 重新配网、扫码配置/擦除 API Key、亮屏时间与亮度调节、提示音开关、在线/网页 OTA 升级及恢复出厂 | 列表点按进入子页，长按确认擦除或重置 |
 
 ### 设计语言与全局规则
 
@@ -136,7 +141,7 @@ flowchart LR
 ## 路线图
 
 - **第一阶段（已完成）**：固件骨架搭建、Mac 模拟器、5 个应用 UI、云端直连 C 客户端与联调验证
-- **当前阶段（到货前改进）**：CI 自动构建与测试、熄屏防烧屏策略、OTA 升级、网页端配置 API Key、情绪表达兜底优化
+- **当前阶段（到货前改进）**：CI 自动构建与测试、熄屏防烧屏策略、OTA 升级、网页端配置 API Key、「设置」第 6 应用与全双工打断优化
 - **第二阶段（等实板到货后）**：外设逐项驱动验证（屏幕、触控、双麦回采、功放、IMU、PMIC）、应用逐个上板与整机功耗打磨
 
 ---

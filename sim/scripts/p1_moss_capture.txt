@@ -7,6 +7,8 @@ tap 233 233 64
 wait 420
 
 # 1. Emotion 1: neutral (default idle state)
+assert_app moss
+assert_state awake non_black
 shot 01_emo_neutral.png
 
 # 2. Cycle to happy (BOOT short click) & capture 3-frame emotion transition (320ms interpolation)
@@ -58,14 +60,20 @@ wait 420
 #    Step 1: listening (600..2200ms), user final at +800ms, mic peak at +1156ms (t=1756ms)
 tap 233 210 64
 wait 1760
+assert_app moss
+assert_state awake non_black
 shot 09_state_listening.png
 
 # 10. Step 2: thinking (2200..3600ms) -> t=2800ms
 wait 1040
+assert_app moss
+assert_state awake non_black
 shot 10_state_thinking.png
 
 # 11. Step 3: speaking happy (3600..6000ms), bot final at +600ms, spk peak at +1036ms (t=4636ms)
 wait 1840
+assert_app moss
+assert_state awake non_black
 shot 11_state_speaking.png
 
 # Test barge-in interruption tap during speaking -> transitions immediately to listening
@@ -75,6 +83,8 @@ wait 480
 # 12. Shake -> 2-second dizzy face
 key SHAKE
 wait 360
+assert_app moss
+assert_state awake non_black
 shot 12_imu_dizzy.png
 
 # Wait for 2-second dizzy recovery
@@ -83,8 +93,12 @@ wait 2100
 # 13. Flip face-down -> sleep mode with floating Z's & mic muted
 key FLIP
 wait 640
+assert_app moss
+assert_state sleep
 shot 13_imu_sleep.png
 
 # Flip back up to wake
 key FLIP
 wait 400
+assert_app moss
+assert_state awake

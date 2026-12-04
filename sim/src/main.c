@@ -1,8 +1,14 @@
 #include "lvgl.h"
+#include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_platform_net.h"
+#include "orb_power.h"
 #include "orb_theme.h"
 #include "orb_ui.h"
 #include "orb_platform_ota.h"
+#include "apps/settings/orb_settings.h"
+#include "sys/orb_sys_prov.h"
+#include "sys/orb_sys_setup.h"
 #include "sim_platform.h"
 #include "sim_audio.h"
 #include "sim_fonts.h"
@@ -159,6 +165,187 @@ static void headless_step_ms(uint32_t total_ms)
     }
 }
 
+static bool has_only_whitespace(const char *s)
+{
+    while (s && *s) {
+        if (!isspace((unsigned char)*s)) return false;
+        s++;
+    }
+    return true;
+}
+
+static bool match_settings_page_name(const char *name, orb_settings_page_t *out)
+{
+    if (!name || !out) return false;
+    if (strcmp(name, "list") == 0)       { *out = ORB_SETTINGS_PAGE_LIST; return true; }
+    if (strcmp(name, "wifi") == 0)       { *out = ORB_SETTINGS_PAGE_WIFI; return true; }
+    if (strcmp(name, "key") == 0)        { *out = ORB_SETTINGS_PAGE_API_KEY; return true; }
+    if (strcmp(name, "key_qr") == 0)     { *out = ORB_SETTINGS_PAGE_API_KEY_QR; return true; }
+    if (strcmp(name, "key_erase") == 0)  { *out = ORB_SETTINGS_PAGE_API_KEY_ERASE; return true; }
+    if (strcmp(name, "timeout") == 0)    { *out = ORB_SETTINGS_PAGE_SCREEN_OFF; return true; }
+    if (strcmp(name, "brightness") == 0) { *out = ORB_SETTINGS_PAGE_BRIGHTNESS; return true; }
+    if (strcmp(name, "sound") == 0)      { *out = ORB_SETTINGS_PAGE_SOUND; return true; }
+    if (strcmp(name, "ota") == 0)        { *out = ORB_SETTINGS_PAGE_OTA; return true; }
+    if (strcmp(name, "ota_online") == 0) { *out = ORB_SETTINGS_PAGE_OTA_ONLINE; return true; }
+    if (strcmp(name, "ota_qr") == 0)     { *out = ORB_SETTINGS_PAGE_OTA_UPLOAD_QR; return true; }
+    if (strcmp(name, "factory") == 0)    { *out = ORB_SETTINGS_PAGE_FACTORY_RESET; return true; }
+    return false;
+}
+
+static const char *current_app_id(void)
+{
+    int32_t idx = orb_ui_active_app_index();
+    if (idx < 0) return "home";
+    const orb_app_desc_t *app = orb_app_get((uint32_t)idx);
+    return (app && app->id) ? app->id : "unknown";
+}
+
+static bool check_script_assert_app(const char *expected, int line_no)
+{
+    const char *actual = current_app_id();
+    if (strcmp(actual, expected) != 0) {
+        fprintf(stderr, "orb_sim: line %d assert_app failed: expected '%s', got '%s'\n",
+                line_no, expected, actual);
+        return false;
+    }
+    return true;
+}
+
+static bool check_script_assert_state(const char *spec, int line_no)
+{
+    if (strcmp(spec, "awake") == 0) {
+        if (orb_power_is_sleeping() || sim_platform_is_screen_off()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'awake' failed (pwr=%d, screen_off=%d)\n",
+                    line_no, (int)orb_power_get_state(), (int)sim_platform_is_screen_off());
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "sleep") == 0) {
+        if (!orb_power_is_sleeping() || !sim_platform_is_screen_off()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'sleep' failed (pwr=%d, screen_off=%d)\n",
+                    line_no, (int)orb_power_get_state(), (int)sim_platform_is_screen_off());
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "dim") == 0) {
+        if (orb_power_get_state() != ORB_POWER_STATE_DIM) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'dim' failed (pwr=%d)\n",
+                    line_no, (int)orb_power_get_state());
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "active") == 0) {
+        if (orb_power_get_state() != ORB_POWER_STATE_ACTIVE) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'active' failed (pwr=%d)\n",
+                    line_no, (int)orb_power_get_state());
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "overlay") == 0) {
+        if (!orb_sys_is_overlay_active()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'overlay' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "no_overlay") == 0) {
+        if (orb_sys_is_overlay_active()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'no_overlay' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "prov") == 0) {
+        if (!orb_sys_prov_is_visible()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'prov' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "onboarding") == 0) {
+        if (!orb_settings_is_onboarding()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'onboarding' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "has_key") == 0) {
+        if (!orb_net_has_api_key()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'has_key' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "no_key") == 0) {
+        if (orb_net_has_api_key()) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'no_key' failed\n", line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strcmp(spec, "non_black") == 0) {
+        sim_live_lvgl_lock(UINT32_MAX);
+        lv_refr_now(NULL);
+        sim_live_lvgl_unlock();
+        bool any_lit = false;
+        for (size_t i = 0; i < (size_t)(SIM_W * SIM_H); i++) {
+            if (s_panel_fb[i] != 0) {
+                any_lit = true;
+                break;
+            }
+        }
+        if (!any_lit) {
+            fprintf(stderr, "orb_sim: line %d assert_state 'non_black' failed (framebuffer is all black)\n",
+                    line_no);
+            return false;
+        }
+        return true;
+    }
+    if (strncmp(spec, "focus:", 6) == 0) {
+        const char *want = spec + 6;
+        if (orb_ui_active_app_index() >= 0) {
+            fprintf(stderr, "orb_sim: line %d assert_state '%s' failed (not on home, active='%s')\n",
+                    line_no, spec, current_app_id());
+            return false;
+        }
+        const orb_app_desc_t *fapp = orb_app_get(orb_ui_focused_index());
+        const char *actual = (fapp && fapp->id) ? fapp->id : "unknown";
+        if (strcmp(actual, want) != 0) {
+            fprintf(stderr, "orb_sim: line %d assert_state '%s' failed (focused='%s')\n",
+                    line_no, spec, actual);
+            return false;
+        }
+        return true;
+    }
+    if (strncmp(spec, "settings:", 9) == 0) {
+        orb_settings_page_t want_pg;
+        if (!match_settings_page_name(spec + 9, &want_pg)) {
+            fprintf(stderr, "orb_sim: line %d unknown settings page '%s' in assert_state\n",
+                    line_no, spec + 9);
+            return false;
+        }
+        if (strcmp(current_app_id(), "settings") != 0) {
+            fprintf(stderr, "orb_sim: line %d assert_state '%s' failed (active app='%s')\n",
+                    line_no, spec, current_app_id());
+            return false;
+        }
+        orb_settings_page_t cur_pg = orb_settings_current_page();
+        if (cur_pg != want_pg) {
+            fprintf(stderr, "orb_sim: line %d assert_state '%s' failed (actual page=%d)\n",
+                    line_no, spec, (int)cur_pg);
+            return false;
+        }
+        return true;
+    }
+
+    fprintf(stderr, "orb_sim: line %d unknown assert_state '%s'\n", line_no, spec);
+    return false;
+}
+
 static int run_headless_script(const char *script_path, const char *out_dir,
                                bool live_mode, uint16_t web_port)
 {
@@ -188,97 +375,168 @@ static int run_headless_script(const char *script_path, const char *out_dir,
         if (*p == '\0' || *p == '#') continue;
 
         char cmd[64] = {0};
-        if (sscanf(p, "%63s", cmd) != 1) continue;
+        int cmd_end = 0;
+        if (sscanf(p, "%63s%n", cmd, &cmd_end) != 1) continue;
+        const char *args = p + cmd_end;
 
         if (strcmp(cmd, "wait") == 0) {
-            int ms = 0;
-            if (sscanf(p, "%*s %d", &ms) == 1 && ms >= 0) {
-                headless_step_ms((uint32_t)ms);
+            int ms = 0, n = 0;
+            if (sscanf(args, "%d%n", &ms, &n) != 1 || ms < 0 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'wait'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            headless_step_ms((uint32_t)ms);
         } else if (strcmp(cmd, "down") == 0) {
-            int x = 0, y = 0;
-            if (sscanf(p, "%*s %d %d", &x, &y) == 2) {
-                s_ptr_x = x;
-                s_ptr_y = y;
-                s_ptr_pressed = true;
-                headless_step_ms(SIM_STEP_MS);
+            int x = 0, y = 0, n = 0;
+            if (sscanf(args, "%d %d%n", &x, &y, &n) != 2 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'down'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            s_ptr_x = x;
+            s_ptr_y = y;
+            s_ptr_pressed = true;
+            headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "move") == 0) {
-            int x = 0, y = 0;
-            if (sscanf(p, "%*s %d %d", &x, &y) == 2) {
-                s_ptr_x = x;
-                s_ptr_y = y;
-                headless_step_ms(SIM_STEP_MS);
+            int x = 0, y = 0, n = 0;
+            if (sscanf(args, "%d %d%n", &x, &y, &n) != 2 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'move'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            s_ptr_x = x;
+            s_ptr_y = y;
+            headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "drag_to") == 0) {
-            int x2 = 0, y2 = 0, dur = 100;
-            if (sscanf(p, "%*s %d %d %d", &x2, &y2, &dur) >= 2) {
-                int x1 = s_ptr_x, y1 = s_ptr_y;
-                int steps = dur / SIM_STEP_MS;
-                if (steps < 1) steps = 1;
-                for (int i = 1; i <= steps; i++) {
-                    float t = (float)i / (float)steps;
-                    s_ptr_x = x1 + (int32_t)lroundf((float)(x2 - x1) * t);
-                    s_ptr_y = y1 + (int32_t)lroundf((float)(y2 - y1) * t);
-                    headless_step_ms(SIM_STEP_MS);
-                }
+            int x2 = 0, y2 = 0, dur = 100, n = 0;
+            int cnt = sscanf(args, "%d %d %d%n", &x2, &y2, &dur, &n);
+            if (cnt < 2 || dur < 0 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'drag_to'\n", line_no);
+                fclose(fp);
+                return 1;
+            }
+            int x1 = s_ptr_x, y1 = s_ptr_y;
+            int steps = dur / SIM_STEP_MS;
+            if (steps < 1) steps = 1;
+            for (int i = 1; i <= steps; i++) {
+                float t = (float)i / (float)steps;
+                s_ptr_x = x1 + (int32_t)lroundf((float)(x2 - x1) * t);
+                s_ptr_y = y1 + (int32_t)lroundf((float)(y2 - y1) * t);
+                headless_step_ms(SIM_STEP_MS);
             }
         } else if (strcmp(cmd, "up") == 0) {
+            if (!has_only_whitespace(args)) {
+                fprintf(stderr, "orb_sim: line %d unexpected args for 'up'\n", line_no);
+                fclose(fp);
+                return 1;
+            }
             s_ptr_pressed = false;
             headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "tap") == 0) {
-            int x = SIM_W / 2, y = SIM_H / 2, hold = 64;
-            if (sscanf(p, "%*s %d %d %d", &x, &y, &hold) >= 2) {
-                s_ptr_x = x;
-                s_ptr_y = y;
-                s_ptr_pressed = true;
-                headless_step_ms((uint32_t)(hold > 0 ? hold : SIM_STEP_MS));
-                s_ptr_pressed = false;
-                headless_step_ms(SIM_STEP_MS);
+            int x = SIM_W / 2, y = SIM_H / 2, hold = 64, n = 0;
+            int cnt = sscanf(args, "%d %d %d%n", &x, &y, &hold, &n);
+            if (cnt < 2 || hold < 0 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'tap'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            s_ptr_x = x;
+            s_ptr_y = y;
+            s_ptr_pressed = true;
+            headless_step_ms((uint32_t)(hold > 0 ? hold : SIM_STEP_MS));
+            s_ptr_pressed = false;
+            headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "key") == 0) {
             char k[32] = {0};
-            if (sscanf(p, "%*s %31s", k) == 1) {
-                if (strcasecmp(k, "H") == 0 || strcasecmp(k, "PWR") == 0) {
-                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_SHORT_CLICK);
-                } else if (strcasecmp(k, "PWR_LONG") == 0) {
-                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_LONG_PRESS);
-                } else if (strcasecmp(k, "PWR_DOWN") == 0) {
-                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_PRESS);
-                } else if (strcasecmp(k, "PWR_UP") == 0) {
-                    sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_RELEASE);
-                } else if (strcasecmp(k, "B") == 0 || strcasecmp(k, "BOOT") == 0) {
-                    sim_platform_push_btn(ORB_BTN_BOOT, ORB_BTN_EVT_SHORT_CLICK);
-                } else if (strcasecmp(k, "SPACE") == 0 || strcasecmp(k, "SHAKE") == 0) {
-                    sim_platform_trigger_shake();
-                } else if (strcasecmp(k, "F") == 0 || strcasecmp(k, "FLIP") == 0) {
-                    sim_platform_trigger_flip();
-                } else {
-                    fprintf(stderr, "orb_sim: line %d unknown key '%s'\n", line_no, k);
-                }
-                headless_step_ms(SIM_STEP_MS);
+            int n = 0;
+            if (sscanf(args, "%31s%n", k, &n) != 1 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'key'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            if (strcasecmp(k, "H") == 0 || strcasecmp(k, "PWR") == 0) {
+                sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_SHORT_CLICK);
+            } else if (strcasecmp(k, "PWR_LONG") == 0) {
+                sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_LONG_PRESS);
+            } else if (strcasecmp(k, "PWR_DOWN") == 0) {
+                sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_PRESS);
+            } else if (strcasecmp(k, "PWR_UP") == 0) {
+                sim_platform_push_btn(ORB_BTN_PWR, ORB_BTN_EVT_RELEASE);
+            } else if (strcasecmp(k, "B") == 0 || strcasecmp(k, "BOOT") == 0) {
+                sim_platform_push_btn(ORB_BTN_BOOT, ORB_BTN_EVT_SHORT_CLICK);
+            } else if (strcasecmp(k, "SPACE") == 0 || strcasecmp(k, "SHAKE") == 0) {
+                sim_platform_trigger_shake();
+            } else if (strcasecmp(k, "F") == 0 || strcasecmp(k, "FLIP") == 0) {
+                sim_platform_trigger_flip();
+            } else {
+                fprintf(stderr, "orb_sim: line %d unknown key '%s'\n", line_no, k);
+                fclose(fp);
+                return 1;
+            }
+            headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "tilt") == 0) {
             float tx = 0.0f, ty = 0.0f;
-            if (sscanf(p, "%*s %f %f", &tx, &ty) == 2) {
-                sim_platform_set_tilt(tx, ty);
-                headless_step_ms(SIM_STEP_MS);
+            int n = 0;
+            if (sscanf(args, "%f %f%n", &tx, &ty, &n) != 2 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'tilt'\n", line_no);
+                fclose(fp);
+                return 1;
             }
+            sim_platform_set_tilt(tx, ty);
+            headless_step_ms(SIM_STEP_MS);
         } else if (strcmp(cmd, "shot") == 0) {
             char fname[256] = {0};
-            if (sscanf(p, "%*s %255s", fname) == 1) {
-                /* Ensure pending LVGL refr completes before snapshot */
-                sim_live_lvgl_lock(UINT32_MAX);
-                lv_refr_now(NULL);
-                sim_live_lvgl_unlock();
-                char full_path[768];
-                snprintf(full_path, sizeof(full_path), "%s/%s", out_dir, fname);
-                if (!sim_save_png_masked(full_path, s_panel_fb, SIM_W, SIM_H)) {
+            int n = 0;
+            if (sscanf(args, "%255s%n", fname, &n) != 1 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'shot'\n", line_no);
+                fclose(fp);
+                return 1;
+            }
+            /* Ensure pending LVGL refr completes before snapshot */
+            sim_live_lvgl_lock(UINT32_MAX);
+            lv_refr_now(NULL);
+            sim_live_lvgl_unlock();
+            char full_path[768];
+            snprintf(full_path, sizeof(full_path), "%s/%s", out_dir, fname);
+            if (!sim_save_png_masked(full_path, s_panel_fb, SIM_W, SIM_H)) {
+                fclose(fp);
+                return 1;
+            }
+            shots_saved++;
+            printf("[orb_sim] saved %s (t=%ums)\n", full_path, orb_platform_uptime_ms());
+        } else if (strcmp(cmd, "assert_app") == 0) {
+            char expected[64] = {0};
+            int n = 0;
+            if (sscanf(args, "%63s%n", expected, &n) != 1 || !has_only_whitespace(args + n)) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'assert_app'\n", line_no);
+                fclose(fp);
+                return 1;
+            }
+            if (!check_script_assert_app(expected, line_no)) {
+                fclose(fp);
+                return 1;
+            }
+        } else if (strcmp(cmd, "assert_state") == 0) {
+            const char *cur = args;
+            int checked = 0;
+            while (*cur) {
+                while (*cur && isspace((unsigned char)*cur)) cur++;
+                if (*cur == '\0') break;
+                char tok[64] = {0};
+                int n = 0;
+                if (sscanf(cur, "%63s%n", tok, &n) != 1) break;
+                cur += n;
+                checked++;
+                if (!check_script_assert_state(tok, line_no)) {
                     fclose(fp);
                     return 1;
                 }
-                shots_saved++;
-                printf("[orb_sim] saved %s (t=%ums)\n", full_path, orb_platform_uptime_ms());
+            }
+            if (checked == 0) {
+                fprintf(stderr, "orb_sim: line %d invalid args for 'assert_state'\n", line_no);
+                fclose(fp);
+                return 1;
             }
         } else if (sim_live_cli_handle_script(cmd, p, headless_step_ms)) {
             /* handled */
@@ -296,6 +554,8 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             headless_step_ms(SIM_STEP_MS);
         } else {
             fprintf(stderr, "orb_sim: line %d unknown command '%s'\n", line_no, cmd);
+            fclose(fp);
+            return 1;
         }
     }
 
@@ -468,11 +728,23 @@ int main(int argc, char **argv)
     uint16_t web_port = 8787;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--script") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--script") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for --script\n");
+                return 2;
+            }
             script_path = argv[++i];
-        } else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--out") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for --out\n");
+                return 2;
+            }
             out_dir = argv[++i];
-        } else if (strcmp(argv[i], "--mic-file") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--mic-file") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for --mic-file\n");
+                return 2;
+            }
             mic_file = argv[++i];
         } else if (strcmp(argv[i], "--fake") == 0) {
             mode_override = -1;
@@ -480,12 +752,25 @@ int main(int argc, char **argv)
             mode_override = 1;
         } else if (strcmp(argv[i], "--no-aec") == 0) {
             sim_audio_set_aec_enabled(false);
-        } else if (strcmp(argv[i], "--web-port") == 0 && i + 1 < argc) {
-            int p = atoi(argv[++i]);
-            if (p >= 0 && p <= 65535) web_port = (uint16_t)p;
+        } else if (strcmp(argv[i], "--web-port") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for --web-port\n");
+                return 2;
+            }
+            char *endp = NULL;
+            long p = strtol(argv[++i], &endp, 10);
+            if (!endp || *endp != '\0' || p < 0 || p > 65535) {
+                fprintf(stderr, "Invalid --web-port: %s\n", argv[i]);
+                return 2;
+            }
+            web_port = (uint16_t)p;
         } else if (strcmp(argv[i], "--audio-selftest") == 0) {
             run_audio_selftest = true;
-        } else if (strcmp(argv[i], "--audio-out") == 0 && i + 1 < argc) {
+        } else if (strcmp(argv[i], "--audio-out") == 0) {
+            if (i + 1 >= argc) {
+                fprintf(stderr, "Missing value for --audio-out\n");
+                return 2;
+            }
             audio_out_wav = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
             print_usage(argv[0]);
@@ -515,6 +800,9 @@ int main(int argc, char **argv)
 
     if (script_path) {
         bool live_mode = (mode_override == 1);
+        if (!live_mode) {
+            setenv("ORB_DISABLE_HOST_SECRETS", "1", 1);
+        }
         int rc = run_headless_script(script_path, out_dir, live_mode, web_port);
         sim_live_shutdown();
         sim_platform_shutdown();
@@ -522,5 +810,8 @@ int main(int argc, char **argv)
     }
 
     bool live_mode = (mode_override != -1);
+    if (!live_mode) {
+        setenv("ORB_DISABLE_HOST_SECRETS", "1", 1);
+    }
     return run_interactive_sdl(live_mode, web_port);
 }

@@ -5,6 +5,8 @@
 wait 64
 
 # 1. Home position 0: MOSS
+assert_app home
+assert_state awake focus:moss non_black
 shot 01_home_0_moss.png
 
 # 2. Left-swipe transition (4 frames: start -> mid -> late -> settled on pos 1: 电子挂画)
@@ -18,6 +20,8 @@ drag_to 96 233 80
 shot 08_swipe_left_3_late.png
 up
 wait 460
+assert_app home
+assert_state awake focus:frame non_black
 shot 09_swipe_left_4_settled.png
 shot 02_home_1_frame.png
 
@@ -26,11 +30,15 @@ down 360 233
 drag_to 120 233 140
 up
 wait 460
+assert_app home
+assert_state awake focus:hourglass non_black
 shot 03_home_2_hourglass.png
 
 # 4. Enter 电子沙漏, then right-swipe back (3 frames: entered -> mid right-swipe -> returned Home)
 tap 233 233 64
 wait 460
+assert_app hourglass
+assert_state awake non_black
 shot 10_app_back_1_entered.png
 
 down 36 233
@@ -40,6 +48,8 @@ shot 11_app_back_2_dragging.png
 drag_to 320 233 64
 up
 wait 340
+assert_app home
+assert_state awake focus:hourglass non_black
 shot 12_app_back_3_returned.png
 
 # 5. Swipe left to Home position 3: 贪吃蛇
@@ -47,6 +57,8 @@ down 360 233
 drag_to 120 233 140
 up
 wait 460
+assert_app home
+assert_state awake focus:snake non_black
 shot 04_home_3_snake.png
 
 # 6. Swipe left to Home position 4: 会议纪要
@@ -54,16 +66,28 @@ down 360 233
 drag_to 120 233 140
 up
 wait 460
+assert_app home
+assert_state awake focus:meeting non_black
 shot 05_home_4_meeting.png
 
-# 7. Swipe left once more (cyclic wrap back to MOSS), tap to enter MOSS, then press H (PWR) to return Home
+# 7. Swipe left past 5 (Settings) to wrap back to 0 (MOSS), tap to enter MOSS, then press H (PWR) to return Home
 down 360 233
 drag_to 120 233 140
 up
 wait 460
+assert_state focus:settings
+down 360 233
+drag_to 120 233 140
+up
+wait 460
+assert_state focus:moss
 tap 233 233 64
 wait 460
+assert_app moss
+assert_state awake non_black
 shot 13_app_moss_before_h.png
 key H
 wait 460
+assert_app home
+assert_state awake focus:moss non_black
 shot 14_pwr_h_home.png

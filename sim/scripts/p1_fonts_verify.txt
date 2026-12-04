@@ -15,6 +15,8 @@ wait 450
 # Real live_probe.jsonl L586 (shows GB2312 L2 糍 & 瘫 clearly within 1-line subtitle)
 font_moss 给我讲个简短的小笑话吧。|小企鹅变成糯米糍，累了就瘫会儿吧。
 wait 120
+assert_app moss
+assert_state awake non_black
 shot 01_moss_live_reply_probe.png
 
 # Exact reproduction of previously-broken 02_moss_speaking_turn1.png ("好嘞") + key chat chars
@@ -38,6 +40,8 @@ down 233 233
 wait 700
 up
 wait 1100
+assert_app frame
+assert_state awake non_black
 shot 07_frame_preset_after.png
 
 # Return Home
@@ -66,6 +70,8 @@ font_meeting_seg seg_0001 S01 大家好，今天同步一下Orb Badge桌面小�
 font_meeting_seg seg_0002 S02 王威Sherry ESP32-S3原品版，预计周五到货，第一时间焊接调试麦克风和功放。
 font_meeting_seg seg_0003 S01 设备端存储有限，需要定一下本地缓存策略，同时确定接口验证的格式标准。
 wait 160
+assert_app meeting
+assert_state awake non_black
 shot 03_meeting_asr_probe_1.png
 
 # Inject real meeting_transcript.json segments (part 2: S02/S03/S01)
@@ -78,6 +84,8 @@ shot 04_meeting_asr_probe_2.png
 # Inject real sample_meeting_summary.md (part 1: main points)
 font_meeting_sum Orb Badge 桌面小圆屏项目 · 第一阶段进展同步|ESP32-S3原品版周五到货，S02焊接调试麦克风和功放|音频统一16kHz单声道16位小端PCM，保留最近五场|S03核对TLS证书链与断线重连策略，热点网页扫码下载
 wait 160
+assert_app meeting
+assert_state awake non_black
 shot 05_meeting_summary_probe_1.png
 
 # Inject real sample_meeting_summary.md (part 2: decisions & action items)

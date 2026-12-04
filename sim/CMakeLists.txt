@@ -317,3 +317,18 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(test_moss_duplex PRIVATE -Wall -Wextra -Wno-unused-parameter)
 endif()
 add_test(NAME moss_duplex COMMAND test_moss_duplex WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# Isolate all CTest suites from host ~/.config/orb-badge/secrets.env and MOSS_API_KEY
+set(_orb_ctest_empty_home "${CMAKE_BINARY_DIR}/ctest_empty_home")
+file(MAKE_DIRECTORY "${_orb_ctest_empty_home}")
+set_tests_properties(
+    orb_media
+    svc_live
+    svc_asr_rt
+    ribbon_v5
+    moss_emotion_rules
+    orb_ota_setup
+    moss_duplex
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

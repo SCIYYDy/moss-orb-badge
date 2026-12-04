@@ -15,7 +15,7 @@
 | Job | Runner / 镜像 | 检查内容 | 产物（Artifact） |
 | --- | --- | --- | --- |
 | `firmware` | `ubuntu-latest` + 容器 `espressif/idf:v5.5.5` | 构建 ESP32-S3 固件（含 1 次失败重试）、将 `idf.py size` 摘要写入 Job Summary、校验静态 DIRAM `<= DIRAM_MAX_PCT`（默认 `75.0%`） | `firmware-esp32s3`（`orb_badge.bin`、`assets.bin`、`bootloader.bin`、`partition-table.bin`、`flash_args`） |
-| `simulator` | `macos-latest`（Apple Silicon） | 构建模拟器与全部纯 C 单测、`ctest` 一次性跑完 4 套离线用例、以 `--fake` + `SDL_VIDEODRIVER=dummy` 无界面跑完 `sim/scripts/` 下全部非 net 截图脚本 | `sim-screenshots`（各非 net 脚本生成的 PNG 截图） |
+| `simulator` | `macos-latest`（Apple Silicon） | 构建模拟器与全部纯 C 单测、`ctest --no-tests=error` 一次性跑完 7 套离线用例（启用凭据隔离）、以 `--fake` + `SDL_VIDEODRIVER=dummy` 无界面跑完 `sim/scripts/` 下全部 9 套非 net 截图脚本并校验预期截图数与关键帧 SHA-256 唯一性 | `sim-screenshots`（各非 net 脚本生成的 PNG 截图） |
 
 ### 为什么模拟器 Job 选择 `macos-latest`
 
@@ -41,14 +41,14 @@
 | 阶段 | 冷缓存（首次） | 热缓存（命中） |
 | --- | ---: | ---: |
 | `firmware`（容器拉取 + 依赖 + 编译 + size 检查 + 上传） | ~4–5 min | ~1.5–2.5 min |
-| `simulator`（brew 装依赖 + LVGL + 编译 + ctest + 6 套截图 + 上传） | ~2–3 min | ~1–1.5 min |
+| `simulator`（brew 装依赖 + LVGL + 编译 + ctest + 9 套截图 + 上传） | ~2–3 min | ~1–1.5 min |
 | **总墙钟耗时** | **~4–5 min** | **~1.5–2.5 min** |
 
 ---
 
 ## 3. 离线纯 C 单测一览（`sim/tests/`）
 
-所有单测共用轻量断言头 [`sim/tests/orb_test.h`](../sim/tests/orb_test.h)，由 `ctest` 统一执行，**不联网、不读密钥**：
+所有单测共用轻量断言或测试辅助宏（[`sim/tests/orb_test.h`](../sim/tests/orb_test.h)），由 `ctest` 统一执行；`sim/CMakeLists.txt` 与 CI 均为所有单测注入 `ORB_DISABLE_HOST_SECRETS=1`、空临时 `HOME`、不存在的 `ORB_SECRETS_PATH` 与空 `MOSS_API_KEY`，确保**不联网、不读宿主机密钥**：
 
 | CTest 名称 | 可执行文件 | 覆盖范围 |
 | --- | --- | --- |
@@ -56,6 +56,9 @@
 | `svc_live` | `test_svc_live` | 回放 `docs/probe-logs/live_probe.jsonl` 全部 702 行（305 条 RX JSON + 201 帧二进制音频），断言 `set_emotion` 参数解析与去重、强度裁剪、`response.audio.context` 与二进制帧精确配对、播放回执（`playback.chunk.completed` / `playback.completed`）及工具回执（`conversation.item.create` / `response.create`）JSON 字段、Turn 4 打断序列（`response.audio.stop` → `playback.stopped` → `response.interrupted`）与 10 秒回复看门狗 |
 | `svc_asr_rt` | `test_svc_asr_rt` | 回放 `docs/probe-logs/asr_probe.jsonl` 全部 98 行，断言 `partial` 仅接受严格更大 `revision`（拒绝重复/倒退及 `done` 后的晚到 `partial`）、`done` 覆盖（含无 `revision` 及 `speaker` + `speaker_status:"unresolved"` 共存）、`seg_0004`/`seg_0009` 说话人修正（`S03 → S01`）、50ms PCM 分块与尾包 flush、以及 `session.stop` 报文严格为 `{"type":"session.stop"}`（不含 `event_id`） |
 | `ribbon_v5` | `test_ribbon_v5` | 固定笔画输入验证 v5 飘带影响区像素数、根部位移恒为 0、增益与摆幅沿笔画递增并在末端达到最大、全屏位移场及平滑切线无 NaN/Inf、同步与分块异步重建完全一致、退化重合笔画安全无 NaN，以及 `orb_media_fx_defaults()` 与 `docs/media-format.md` 逐字段一致 |
+| `moss_emotion_rules` | `test_moss_emotion_rules` | 校验 `orb_moss_emotion_rules` 规则表元数据、600ms 情绪兜底状态机、迟到 `set_emotion` 工具覆盖，以及短附和与打断场景 |
+| `orb_ota_setup` | `test_orb_ota_setup` | 校验 API Key 脱敏、会议纪要保留上限与挂画空间回收、`/setup` 与 `/api/setup/*` / `/api/ota*` 回环 HTTP 集成测试，以及设置项与擦除流程 |
+| `moss_duplex` | `test_moss_duplex` | 校验 MOSS Live 全双工仅服务端停播状态机、`input.speech.*` 拒识边界与真打断刷新队列行为 |
 
 ---
 
@@ -110,18 +113,24 @@ macOS 依赖（首次安装）：
 brew install cmake ninja pkg-config sdl2 libpng libwebsockets cjson jpeg-turbo
 ```
 
-构建并一次性跑完全部 4 套单测：
+构建并一次性跑完全部 7 套单测（`sim/CMakeLists.txt` 已为全部 CTest 用例自动设置 `ORB_DISABLE_HOST_SECRETS=1` 与空临时 `HOME`）：
 
 ```sh
 cmake -G Ninja -B sim/build sim
 cmake --build sim/build -j
-ctest --test-dir sim/build --output-on-failure -V
+ctest --test-dir sim/build --output-on-failure --no-tests=error -V
 ```
 
 ### 4.3 无界面跑全部非 net 截图脚本（离线假后端）
 
 ```sh
 SDL_VIDEODRIVER=dummy SDL_AUDIODRIVER=dummy bash -euo pipefail -c '
+  empty_home="$(mktemp -d)"
+  trap "rm -rf $empty_home" EXIT
+  export ORB_DISABLE_HOST_SECRETS=1
+  export HOME="$empty_home"
+  export ORB_SECRETS_PATH="$empty_home/nonexistent_secrets.env"
+  unset MOSS_API_KEY
   rm -rf /tmp/orb-ci-screenshots
   mkdir -p /tmp/orb-ci-screenshots
   for script in sim/scripts/*.txt; do

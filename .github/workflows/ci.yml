@@ -211,12 +211,25 @@ jobs:
 
       - name: Run C unit tests (ctest)
         run: |
-          ctest --test-dir sim/build --output-on-failure -V
+          empty_home="$(mktemp -d)"
+          trap 'rm -rf "$empty_home"' EXIT
+          ORB_DISABLE_HOST_SECRETS=1 \
+          HOME="$empty_home" \
+          ORB_SECRETS_PATH="$empty_home/nonexistent_secrets.env" \
+          MOSS_API_KEY="" \
+            ctest --test-dir sim/build --output-on-failure --no-tests=error -V
 
       - name: Run all non-net headless screenshot scripts (offline fake backend)
         shell: bash
         run: |
           set -euo pipefail
+          empty_home="$(mktemp -d)"
+          trap 'rm -rf "$empty_home"' EXIT
+          export ORB_DISABLE_HOST_SECRETS=1
+          export HOME="$empty_home"
+          export ORB_SECRETS_PATH="$empty_home/nonexistent_secrets.env"
+          unset MOSS_API_KEY
+
           rm -rf ci-screenshots
           mkdir -p ci-screenshots
 
@@ -242,12 +255,101 @@ jobs:
             total_png=$((total_png + cnt))
           done
 
+          python3 - <<'PY'
+          import hashlib
+          import re
+          import sys
+          from pathlib import Path
+
+          expected_counts = {
+              "frame_capture": 23,
+              "meeting_capture": 6,
+              "p1_capture": 14,
+              "p1_fonts_verify": 7,
+              "p1_hourglass_snake": 7,
+              "p1_moss_capture": 16,
+              "p2_ota_setup_capture": 18,
+              "p2_power_capture": 12,
+              "readme_capture": 92,
+          }
+          # Intentional same-frame dual-name aliases or animation frames
+          alias_shots = {
+              ("p1_capture", "02_home_1_frame.png"),
+              ("frame_capture", "01_view_fx_default.png"),
+              ("p1_moss_capture", "02_emo_happy.png"),
+          }
+
+          errors = []
+          for script in sorted(Path("sim/scripts").glob("*.txt")):
+              name = script.stem
+              if "net" in name:
+                  continue
+              if name not in expected_counts:
+                  errors.append(f"Unexpected non-net script '{name}' missing from expected_counts")
+                  continue
+
+              out_dir = Path("ci-screenshots") / name
+              pngs = sorted(out_dir.glob("*.png"))
+              exp = expected_counts[name]
+              if len(pngs) != exp:
+                  errors.append(f"{name}: expected {exp} PNGs, got {len(pngs)}")
+
+              # Parse shot commands in script execution order
+              shots = []
+              for raw in script.read_text(encoding="utf-8").splitlines():
+                  s = raw.strip()
+                  if not s or s.startswith("#"):
+                      continue
+                  m = re.match(r"^shot\s+(\S+)$", s)
+                  if m:
+                      shots.append(m.group(1))
+
+              # Check consecutive key screenshots do not have identical SHA-256
+              prev_key_name = None
+              prev_key_sha = None
+              for fname in shots:
+                  p = out_dir / fname
+                  if not p.is_file():
+                      errors.append(f"{name}: missing declared shot '{fname}'")
+                      continue
+                  if fname.startswith(("gif_", "seq_")) or (name, fname) in alias_shots:
+                      continue
+                  sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                  if prev_key_sha is not None and sha == prev_key_sha:
+                      errors.append(
+                          f"{name}: consecutive key shots '{prev_key_name}' and '{fname}' "
+                          f"have identical SHA-256 ({sha[:12]})"
+                      )
+                  prev_key_name = fname
+                  prev_key_sha = sha
+
+              if name == "readme_capture":
+                  statics = sorted(out_dir.glob("static_*.png"))
+                  if len(statics) != 8:
+                      errors.append(f"readme_capture: expected 8 static_*.png files, got {len(statics)}")
+                  seen_static = {}
+                  for p in statics:
+                      sha = hashlib.sha256(p.read_bytes()).hexdigest()
+                      if sha in seen_static:
+                          errors.append(
+                              f"readme_capture: static shots '{seen_static[sha]}' and '{p.name}' "
+                              f"have identical SHA-256 ({sha[:12]})"
+                          )
+                      seen_static[sha] = p.name
+
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}", file=sys.stderr)
+              sys.exit(1)
+          print("Screenshot count and SHA-256 uniqueness checks passed.")
+          PY
+
           echo "Completed $ran non-net screenshot scripts ($total_png PNGs total)."
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
               echo "## Simulator Unit Tests & Headless Screenshots"
               echo ""
-              echo "- **Unit tests**: \`ctest\` passed (all offline C suites)"
+              echo "- **Unit tests**: \`ctest --no-tests=error\` passed (7 offline C suites)"
               echo "- **Headless scripts**: $ran non-net scripts completed, **$total_png PNGs** archived"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

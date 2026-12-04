@@ -26,8 +26,11 @@ up
 wait 460
 
 # Enter 会议纪要 app
+assert_state focus:meeting
 tap 233 233 64
 wait 460
+assert_app meeting
+assert_state awake
 
 # 1. Start recording by tapping the large circular record button
 tap 233 178 64
@@ -35,11 +38,15 @@ tap 233 178 64
 # Advance ~21.05s through asr_probe.jsonl replay:
 # Shows S1, S2, and seg_0004 speaker correction S03 -> S01 in progress
 wait 21050
+assert_app meeting
+assert_state awake non_black
 shot 02_recording.png
 
 # 2. Press and hold stop button (~56% of 1s ring)
 down 233 402
 wait 560
+assert_app meeting
+assert_state awake non_black
 shot 03_hold_stop.png
 
 # Complete 1s hold -> stop() -> generating state
@@ -48,15 +55,21 @@ up
 
 # 3. Generating summary screen
 wait 800
+assert_app meeting
+assert_state awake non_black
 shot 04_generating.png
 
 # 4. Wait for summary generation (~2.6s total) -> Summary page with 3 bullets & QR
 wait 2000
+assert_app meeting
+assert_state awake non_black
 shot 05_summary.png
 
 # 5. Tap QR code card to zoom in
 tap 233 347 64
 wait 120
+assert_app meeting
+assert_state awake non_black
 shot 06_qr_zoom.png
 
 # 6. Tap to dismiss QR zoom, then right-swipe to return to Idle (now showing last meeting!)
@@ -66,4 +79,6 @@ down 140 233
 drag_to 184 233 80
 up
 wait 160
+assert_app meeting
+assert_state awake non_black
 shot 01_idle.png

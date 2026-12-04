@@ -142,3 +142,5 @@ power_status
 key F
 wait 650
 power_status
+assert_app home
+assert_state awake non_black

@@ -8,8 +8,8 @@ Repository: `https://github.com/SCIYYDy/moss-orb-badge`
 
 ```mermaid
 flowchart TD
-    Apps["ui/apps/ (5 Apps: MOSS, Frame, Hourglass, Snake, Meeting)"] --> Framework["ui/orb_app.c (Lifecycle, Global Back Gesture, IMU Filter)"]
-    Launcher["ui/orb_launcher.c (Circular 5-App Home Carousel)"] --> Framework
+    Apps["ui/apps/ (6 Apps: MOSS, Frame, Hourglass, Snake, Meeting, Settings)"] --> Framework["ui/orb_app.c (Lifecycle, Global Back Gesture, IMU Filter)"]
+    Launcher["ui/orb_launcher.c (Circular 6-App Home Carousel)"] --> Framework
     Theme["ui/orb_theme.c + ui/orb_orb_art.c + ui/fonts/"] --> Launcher
     Theme --> Apps
     Framework --> Contract["ui/orb_platform.h (Platform Abstraction Contract)"]
@@ -32,13 +32,14 @@ moss-orb-badge/
 │   ├── orb_orb_art.h / .c       # Boot-time procedural bitmap cache (orbs, halos, glows)
 │   ├── orb_launcher.h / .c      # Circular Home carousel with follow-finger swipe
 │   ├── orb_app.h / .c           # App registry, on_enter/on_exit/on_tick, global back swipe
-│   ├── apps/                    # 5 P1 placeholder applications
+│   ├── apps/                    # 6 applications (MOSS, Frame, Hourglass, Snake, Meeting, Settings)
 │   │   ├── orb_apps.h / .c
 │   │   ├── orb_app_moss.c
 │   │   ├── orb_app_frame.c
 │   │   ├── orb_app_hourglass.c
 │   │   ├── orb_app_snake.c
-│   │   └── orb_app_meeting.c
+│   │   ├── orb_app_meeting.c
+│   │   └── orb_app_settings.c
 │   └── fonts/                   # Zero-copy LVGL binary font loader + OFL licenses
 │       ├── orb_fonts.h / .c     # Direct mmap reader for lv_font_conv --format bin + ORBA v1 pack
 │       └── licenses/            # SIL OFL 1.1 licenses (Noto Sans SC + Outfit)
@@ -116,13 +117,13 @@ Verified against `waveshare/esp32_s3_touch_amoled_1_75c` v3.0.0 (`include/bsp/es
 We place LVGL's double partial draw buffers in **8MB Octal PSRAM (80 MHz)**, matching Waveshare BSP 3.0.0 (`esp_lv_adapter`: `buffer_height = 50`, `use_psram = true`, `require_double_buffer = true` → `466 × 50 × 2 = 46.6 KB × 2 ≈ 93 KB`).
 
 **Rationale & Trade-offs:**
-- **Internal SRAM preservation**: ESP32-S3 has ~512 KB total internal SRAM (~300 KB usable after ROM/IDF/FreeRTOS). Keeping ~93–180 KB of LVGL draw buffers out of internal SRAM reserves fast DMA-capable SRAM for future Wi-Fi/BLE stacks, TLS sockets, I2S AEC audio DMA buffers, and LVGL IRAM fast paths (`CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=y`, `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16384`).
+- **Internal SRAM preservation**: ESP32-S3 has ~512 KB total internal SRAM (~300 KB usable after ROM/IDF/FreeRTOS). Keeping ~93–180 KB of LVGL draw buffers out of internal SRAM reserves fast DMA-capable SRAM for Wi-Fi/BLE stacks, TLS sockets, I2S AEC audio DMA buffers, and system stacks (`CONFIG_LV_ATTRIBUTE_FAST_MEM_USE_IRAM=n`, `CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048`, `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=49152`; see `docs/memory-budget.md`).
 - **Sufficient throughput for 30+ fps**: Octal 80 MHz PSRAM combined with 64 KB D-Cache (64 B cache line) and asynchronous QSPI SPI DMA (`CONFIG_BSP_LCD_TRANS_QUEUE_DEPTH=10`) transfers a 46.6 KB strip in `< 2.5 ms` at 40–80 MHz QSPI. Partial invalidation ensures typical frames redraw only 1–3 strips.
 - **Fallback option**: If profiling on real hardware shows full-screen swipe frames dipping below 30 fps due to PSRAM contention during simultaneous Wi-Fi + audio streaming, `orb_hal_display.c` can switch to `bsp_display_start_with_config()` with smaller 24-line internal SRAM strips (~45 KB total) without touching `ui/`.
 
 ### 4.2 Pre-Rendered Bitmap Caching (`ui/orb_orb_art.c`)
 - Full-screen per-frame blur, multi-stop gradients, and shadow rendering are avoided completely.
-- At startup, `orb_art_init()` procedurally renders the 5 hero orbs (`264×264` ARGB8888), 5 edge-peek spheres (`96×96` ARGB8888), MOSS ambient glow (`320×320` ARGB8888), Frame sunset artwork (`466×466` RGB565), and Hourglass sand mound (`260×100` ARGB8888) **once** into LVGL draw buffers allocated from PSRAM (~2.4 MB of 8 MB PSRAM, **0 KB Flash**).
+- At startup, `orb_art_init()` procedurally renders the 6 hero orbs (`264×264` ARGB8888), 6 edge-peek spheres (`96×96` ARGB8888), MOSS ambient glow (`320×320` ARGB8888), Frame sunset artwork (`466×466` RGB565), and Hourglass sand mound (`260×100` ARGB8888) **once** into LVGL draw buffers allocated from PSRAM (~2.7 MB of 8 MB PSRAM, **0 KB Flash**).
 - Idle animations only mutate small bounding boxes (hero orb vertical float, 20×32 eye height, 5 small wave bars, 4 tiny 6×6 sand grains).
 
 ---

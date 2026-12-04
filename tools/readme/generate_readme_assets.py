@@ -11,7 +11,10 @@ Usage:
   python3 tools/readme/generate_readme_assets.py
 """
 
+from __future__ import annotations
+
 import argparse
+import hashlib
 import math
 import os
 import shutil
@@ -161,8 +164,8 @@ def generate_device_overlays(tmp_dir: Path) -> tuple[Path, Path]:
     return mask_path, bezel_path
 
 
-def run_cmd(cmd: list[str]) -> None:
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+def run_cmd(cmd: list[str], env: dict[str, str] | None = None) -> None:
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
     if res.returncode != 0:
         print(res.stdout, file=sys.stderr)
         raise RuntimeError(f"Command failed ({res.returncode}): {' '.join(cmd)}")
@@ -198,7 +201,7 @@ def frame_single_png(
 
 
 def build_hero_banner(framed_pngs: list[Path], dst_png: Path) -> None:
-    """Arrange 6 framed device PNGs horizontally with clean spacing."""
+    """Arrange framed device PNGs horizontally with clean spacing."""
     tile = 260
     gap = 12
     pad = 8
@@ -297,12 +300,21 @@ def main() -> int:
             if not args.sim.exists():
                 print(f"Error: simulator binary not found at {args.sim}", file=sys.stderr)
                 return 1
+            empty_home = tmp_path / "empty_home"
+            empty_home.mkdir(parents=True, exist_ok=True)
+            sim_env = os.environ.copy()
+            sim_env["ORB_DISABLE_HOST_SECRETS"] = "1"
+            sim_env["HOME"] = str(empty_home)
+            sim_env["ORB_SECRETS_PATH"] = str(empty_home / "nonexistent_secrets.env")
+            sim_env.pop("MOSS_API_KEY", None)
+            sim_env.setdefault("SDL_VIDEODRIVER", "dummy")
+            sim_env.setdefault("SDL_AUDIODRIVER", "dummy")
             print(f"[1/4] Capturing screenshots via {args.sim} ...")
             run_cmd([
                 str(args.sim), "--fake",
                 "--script", str(args.script),
                 "--out", str(raw_dir),
-            ])
+            ], env=sim_env)
 
         print("[2/4] Generating circular bezel + shadow overlays ...")
         mask_png, bezel_png = generate_device_overlays(tmp_path)
@@ -316,9 +328,17 @@ def main() -> int:
             "static_snake.png": "app_snake.png",
             "static_meeting_recording.png": "app_meeting_recording.png",
             "static_meeting_summary.png": "app_meeting_summary.png",
+            "static_settings.png": "app_settings.png",
         }
+        seen_shas: dict[str, str] = {}
         for raw_name, out_name in static_map.items():
-            frame_single_png(raw_dir / raw_name, args.out / out_name, mask_png, bezel_png, size=360)
+            raw_p = raw_dir / raw_name
+            sha = hashlib.sha256(raw_p.read_bytes()).hexdigest()
+            if sha in seen_shas:
+                print(f"ERROR: {raw_name} has identical SHA-256 to {seen_shas[sha]} ({sha})", file=sys.stderr)
+                return 1
+            seen_shas[sha] = raw_name
+            frame_single_png(raw_p, args.out / out_name, mask_png, bezel_png, size=360)
 
         hero_inputs = [
             args.out / "home_moss.png",
@@ -327,6 +347,7 @@ def main() -> int:
             args.out / "app_hourglass.png",
             args.out / "app_snake.png",
             args.out / "app_meeting_recording.png",
+            args.out / "app_settings.png",
         ]
         build_hero_banner(hero_inputs, args.out / "hero_banner.png")
 

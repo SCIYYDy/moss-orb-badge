@@ -12,11 +12,15 @@ down 120 233
 drag_to 360 233 140
 up
 wait 460
+assert_app home
+assert_state awake focus:settings non_black
 shot 01_home_6th_settings.png
 
 # 2. Tap to enter Settings -> List top (Wi-Fi / API Key / 亮屏时间 / 亮度)
 tap 233 233 64
 wait 460
+assert_app settings
+assert_state awake settings:list has_key non_black
 shot 02_settings_list_top.png
 
 # 3. Scroll down Settings list -> Bottom items (亮度 / 提示音 / 固件升级 / 恢复出厂)
@@ -29,28 +33,38 @@ wait 80
 # 4. Wi-Fi subpage
 settings_page wifi
 wait 80
+assert_app settings
+assert_state settings:wifi non_black
 shot 04_settings_wifi.png
 
 # 5. API Key subpage (Unset state)
 clear_key
 settings_page key
 wait 80
+assert_app settings
+assert_state settings:key no_key non_black
 shot 05_settings_apikey_unset.png
 
 # 6. API Key -> Scan QR (/setup?token=<once>)
 settings_page key_qr
 wait 80
+assert_app settings
+assert_state settings:key_qr non_black
 shot 06_settings_apikey_qr.png
 
 # 7. API Key QR real-time saved feedback (masked last 4 only)
 set_key sk-moss-live-key-9f2a
 setup_ok ****9f2a
 wait 120
+assert_app settings
+assert_state has_key non_black
 shot 07_settings_apikey_qr_ok.png
 
 # 8. API Key subpage (Configured state -> 已设置 ••••9f2a)
 settings_page key
 wait 80
+assert_app settings
+assert_state settings:key has_key non_black
 shot 08_settings_apikey_set.png
 
 # 9. API Key -> Erase Key long-press 1.5s confirm progress (~65%)
@@ -65,26 +79,36 @@ wait 80
 # 10. Screen-off timeout single-select subpage
 settings_page timeout
 wait 80
+assert_app settings
+assert_state settings:timeout non_black
 shot 10_settings_screen_off.png
 
 # 11. Brightness circular LVGL arc slider (20-100%)
 settings_page brightness
 wait 80
+assert_app settings
+assert_state settings:brightness non_black
 shot 11_settings_brightness.png
 
 # 12. Sound feedback toggle subpage
 settings_page sound
 wait 80
+assert_app settings
+assert_state settings:sound non_black
 shot 12_settings_sound.png
 
 # 13. Firmware OTA subpage (version + Check Online + Web Upload)
 settings_page ota
 wait 80
+assert_app settings
+assert_state settings:ota non_black
 shot 13_settings_ota.png
 
 # 14. Factory Reset long-press 2.0s confirm progress (~65%)
 settings_page factory
 wait 80
+assert_app settings
+assert_state settings:factory non_black
 down 233 233
 wait 1300
 shot 14_settings_factory_reset_hold.png
@@ -98,6 +122,8 @@ clear_wifi
 clear_key
 boot_eval
 wait 120
+assert_app settings
+assert_state overlay prov onboarding non_black
 shot 15_first_use_auto_ble_prov.png
 net_hide
 wait 64
@@ -108,16 +134,21 @@ setup_url http://192.168.1.42/setup?token=f0e1d2c3b4a5
 clear_key
 boot_eval
 wait 120
+assert_app settings
+assert_state no_overlay onboarding settings:key_qr non_black
 shot 16_first_use_auto_apikey_qr.png
 
 # 17. Global OTA Progress (64%) & Ready to Reboot (100%)
 ota_progress 64 v0.3.0
 wait 80
+assert_state overlay non_black
 shot 17_ota_flashing_64pct.png
 
 ota_progress 100 v0.3.0
 wait 80
+assert_state overlay non_black
 shot 18_ota_ready_reboot.png
 
 sys_hide
 wait 64
+assert_state no_overlay

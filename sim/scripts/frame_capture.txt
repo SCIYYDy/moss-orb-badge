@@ -8,8 +8,11 @@ down 360 233
 drag_to 110 233 140
 up
 wait 420
+assert_state focus:frame
 tap 233 233 64
 wait 420
+assert_app frame
+assert_state awake non_black
 
 # 2. 10-frame motion sequence (every 100ms, 10 frames) with auto-sheen sweep + wind + ribbons + fog + particles
 # Note: auto-sheen sweeps during t in [0.0s .. 1.6s] of every 6s cycle!
@@ -78,10 +81,14 @@ wait 128
 # 7. Long-press screen -> Voice Recording (mic halo + volume)
 down 233 233
 wait 960
+assert_app frame
+assert_state awake non_black
 shot 07_voice_recording.png
 # Release -> short ASR delay (~350ms) -> Preset Picker (国风仙侠)
 up
 wait 520
+assert_app frame
+assert_state awake non_black
 shot 08_preset_xianxia.png
 
 # 8. Swipe left to select Preset 2 (赛博霓虹)
@@ -89,25 +96,37 @@ down 350 233
 drag_to 120 233 140
 up
 wait 200
+assert_app frame
+assert_state awake non_black
 shot 09_preset_cyber.png
 
 # 9. Tap Generate button (233, 398) -> ~10s Waiting Animation
 tap 233 398 64
 wait 2400
+assert_app frame
+assert_state awake non_black
 shot 10_generating_early.png
 wait 4800
+assert_app frame
+assert_state awake non_black
 shot 11_generating_late.png
 
 # 10. Wait for fake backend to complete (~9.6s total) -> Live-FX Preview
 wait 3200
 tilt 0.45 -0.20
 wait 320
+assert_app frame
+assert_state awake non_black
 shot 12_preview_generated.png
 
 # 11. Tap Keep button (233, 374) -> atomic write to current.orbm & return to pure View
 tap 233 374 64
 wait 320
+assert_app frame
+assert_state awake non_black
 shot 13_saved_new_art.png
 # Press PWR (H) to cleanly exit Frame and print FX CPU stats
 key H
 wait 320
+assert_app home
+assert_state focus:frame

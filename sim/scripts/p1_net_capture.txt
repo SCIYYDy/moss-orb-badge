@@ -6,16 +6,20 @@ wait 64
 # 1. BLE Provisioning QR Code Page (waiting for ESP BLE Provisioning App scan)
 net_prov
 wait 80
+assert_app home
+assert_state overlay prov non_black
 shot 01_prov_qr.png
 
 # 2. Connecting to Wi-Fi / Hotspot state
 net_connecting iPhone-Hotspot
 wait 80
+assert_state overlay non_black
 shot 02_prov_connecting.png
 
 # 3. Provisioning Succeeded: Wi-Fi SSID + IP displayed
 net_connected OrbStudio-5G 192.168.1.42
 wait 260
+assert_state overlay non_black
 shot 03_prov_connected.png
 
 # 4. Dismiss via right-swipe back to Home
@@ -24,4 +28,6 @@ wait 16
 drag_to 240 233 112
 up
 wait 480
+assert_app home
+assert_state no_overlay focus:moss non_black
 shot 04_prov_dismissed_home.png

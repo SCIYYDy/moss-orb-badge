@@ -146,6 +146,13 @@ static bool load_key_from_secrets_file(char *buf, size_t buf_size)
     return found;
 }
 
+static bool is_host_secrets_disabled(void)
+{
+    const char *v = getenv("ORB_DISABLE_HOST_SECRETS");
+    if (!v || v[0] == '\0') return false;
+    return (strcmp(v, "1") == 0 || strcasecmp(v, "true") == 0 || strcasecmp(v, "yes") == 0);
+}
+
 bool orb_net_get_api_key(char *buf, size_t buf_size)
 {
     if (!buf || buf_size < 2) return false;
@@ -156,7 +163,7 @@ bool orb_net_get_api_key(char *buf, size_t buf_size)
         return true;
     }
 
-    if (s_api_key_erased) {
+    if (s_api_key_erased || is_host_secrets_disabled()) {
         return false;
     }
 

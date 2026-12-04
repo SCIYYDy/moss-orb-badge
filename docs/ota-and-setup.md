@@ -170,9 +170,8 @@
 
 ## 6. 设计取舍与合并注意事项（供独立代码审查 & 指挥合并）
 
-1. **与任务 B 的 `ui/orb_power.h` 临时弱符号桩**：
-   - 新增头文件 [ui/orb_power.h](../ui/orb_power.h) 与临时弱符号实现 [ui/apps/settings/orb_power_stub.c](../ui/apps/settings/orb_power_stub.c)（使用 `__attribute__((weak))`，直接读写 KV `pwr_off_s` / `pwr_bright` 并调 `orb_platform_set_brightness()`）。
-   - **合并指引**：合入任务 B 的强符号 `orb_power` 实现后，直接删除 `ui/apps/settings/orb_power_stub.c` 并去掉 `ui/CMakeLists.txt` 对应一行即可（若先合入也不会触发符号冲突）。
+1. **与任务 B 的 `ui/orb_power.h` 电源管理合并**：
+   - 新增头文件 [ui/orb_power.h](../ui/orb_power.h)，并已合入任务 B 的强符号实现 [ui/orb_power.c](../ui/orb_power.c)（原先的临时弱符号桩已移除）。
 2. **范围外最小改动清单（请指挥合并核对）**：
    - [ui/orb_orb_art.h](../ui/orb_orb_art.h) & [ui/orb_orb_art.c](../ui/orb_orb_art.c)：末尾追加 `ORB_ART_SETTINGS` 枚举与冷灰/银白 8 齿齿轮光球渲染，供 `orb_launcher.c` 渲染主页第 6 个应用。
    - [ui/orb_platform_net.h](../ui/orb_platform_net.h)：追加 `orb_net_clear_api_key()` 与 `orb_net_clear_wifi()` 声明（由 `orb_net_wifi.c` 和 `sim_net.c` 实现）。
