@@ -144,9 +144,7 @@
 - **无持久暂存空间时不原地擦写 `assets` & 回收前复核**：
   - **已选方案 A（保留原字库并返回空间错误 `ORB_OTA_ERR_SPACE` / HTTP `507`）**，彻底移除原地擦写 `mmap` 字库路径。
   - **不选方案 B（新增第二个 2 MB `assets_1` 分区）的理由**：当前 16 MB Flash 分区表仅余 384 KiB 未分配空间，新增 2 MiB `assets_1` 必须将 `media`（FATFS）从 6.5 MiB 压缩至 4.5 MiB（-31%），直接挤压电子挂画与会议纪要容量，且会破坏分区表兼容性。
-  - **低空间零误删会议纪要（R8 阻塞 2 加固）**：`/media` 空间紧张时，无论是 `POST /api/media` 还是 `assets` OTA，均先在 PSRAM 内完整预校验整个包，并在真正写入与提交阶段采用**两级可恢复回收事务（`orb_notes_reclaim_txn_*`）**：
-    1. **Tier 1（当前剩余空间 `>= payload + 4 KiB`）**：不删任何纪要，先执行 `open → 分块 write → close/fsync → rename/atomic_replace`；仅在提交成功后才回收最旧纪要以补足提交后保留余量（挂画 `32 KiB`、单字库 `64 KiB`、组合 OTA `cur_assets + 96 KiB`）；任一写盘/重命名失败删 **0** 份纪要。
-    2. **Tier 2（当前剩余空间 `< payload + 4 KiB` 但 `free + notes >= required`）**：通过 `orb_notes_reclaim_txn_begin()` 将最小前缀的最旧纪要完整快照至 PSRAM 后再临时移除释放空间；若无法安全完成快照（如超配额/内存不足），直接返回 HTTP `507` / `ORB_OTA_ERR_SPACE` 且删 **0** 份纪要；随后执行 `open → write → close/fsync → rename/atomic_replace`，**仅在提交成功后**调用 `orb_notes_reclaim_txn_commit()` 释放快照并补足保留余量，任一步失败则先删临时文件再调用 `orb_notes_reclaim_txn_rollback()` 原样还原全部被暂移纪要（精确字节内容与原始 `mtime`，若正处于恢复出厂屏障则不还原）。
+  - **低空间零误删会议纪要（R10 定稿）**：`/media` 空间紧张时，`POST /api/media` 与 `assets` OTA 都先在 PSRAM 内完整预校验整个包；只有当前剩余空间 `>= payload + 4 KiB` 时才写入（`open → 分块 write → close/fsync → rename/atomic_replace`），任一步失败删 **0** 份纪要；仅在提交成功后才按保留规则回收最旧纪要以补足提交后余量（挂画 `32 KiB`、单字库 `64 KiB`、组合 OTA `cur_assets + 96 KiB`）。剩余空间不足时直接返回 HTTP `507` / `ORB_OTA_ERR_SPACE`，**不再先删纪要腾空间**；R8 曾用的「PSRAM 快照 + 先删后还原」两级回收（`orb_notes_reclaim_txn_*`）因无法跨掉电保护，已在 R10 移除。详见下文 R10 小节。
 
 ### 3.3.1 第三轮复验加固（R8）
 

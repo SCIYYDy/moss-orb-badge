@@ -1086,7 +1086,7 @@ static void build_live_page(lv_obj_t *parent)
     lv_obj_set_style_text_align(s_mt.live_drop_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_mt.live_drop_lbl, ORB_FONT_BODY, 0);
     lv_obj_set_style_text_color(s_mt.live_drop_lbl, orb_color_hex(0xFDE68A), 0);
-    lv_label_set_text(s_mt.live_drop_lbl, "缓冲超限 · 遗漏 0.1 秒");
+    lv_label_set_text(s_mt.live_drop_lbl, "录音遗漏 0.1 秒");
 
     /* Bottom single stop button with 1-second circular hold progress */
     s_mt.stop_wrap = lv_obj_create(s_mt.page_live);
@@ -1538,7 +1538,7 @@ void orb_meeting_push_audio_drop(uint32_t dropped_frames, uint32_t dropped_ms)
         float sec = (float)dropped_ms * 0.001f;
         if (sec < 0.1f) sec = 0.1f;
         char dbuf[48];
-        snprintf(dbuf, sizeof(dbuf), "缓冲超限 · 遗漏 %.1f 秒", (double)sec);
+        snprintf(dbuf, sizeof(dbuf), "录音遗漏 %.1f 秒", (double)sec);
         lv_label_set_text(s_mt.live_drop_lbl, dbuf);
     }
     update_drop_pill_visibility();
