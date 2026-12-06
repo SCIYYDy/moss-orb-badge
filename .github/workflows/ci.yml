@@ -148,6 +148,34 @@ jobs:
               sys.exit(1)
           PY
 
+      - name: Run Xtensa stack-frame audit and self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          . /opt/esp/idf/export.sh
+          objdump_bin="$(command -v xtensa-esp32s3-elf-objdump)"
+          if [ -z "$objdump_bin" ]; then
+            echo "::error::xtensa-esp32s3-elf-objdump not found after IDF export!"
+            exit 1
+          fi
+          python3 -m unittest discover -s tools/stack -p "test_*.py" -v
+          python3 tools/stack/check_stack_frames.py \
+            --elf firmware/build/orb_badge.elf \
+            --objdump "$objdump_bin" \
+            --sdkconfig firmware/sdkconfig
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo ""
+              echo "## Xtensa Stack Frame Audit"
+              echo ""
+              python3 tools/stack/check_stack_frames.py \
+                --elf firmware/build/orb_badge.elf \
+                --objdump "$objdump_bin" \
+                --sdkconfig firmware/sdkconfig \
+                --markdown
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
       - name: Upload firmware artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -345,11 +373,12 @@ jobs:
           PY
 
           echo "Completed $ran non-net screenshot scripts ($total_png PNGs total)."
+          suite_count="$(ctest --test-dir sim/build -N | sed -n 's/^Total Tests: //p')"
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             {
               echo "## Simulator Unit Tests & Headless Screenshots"
               echo ""
-              echo "- **Unit tests**: \`ctest --no-tests=error\` passed (7 offline C suites)"
+              echo "- **Unit tests**: \`ctest --no-tests=error\` passed (${suite_count:-unknown} offline C suites)"
               echo "- **Headless scripts**: $ran non-net scripts completed, **$total_png PNGs** archived"
             } >> "$GITHUB_STEP_SUMMARY"
           fi

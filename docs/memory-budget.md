@@ -194,7 +194,11 @@
 | WS RX 字幕定稿 → 句尾情绪兜底 | `websocket_task` (`6144 B` 片内 SRAM) | **`1040 B`** | `2048 B` | **`3088 B`** | `+3056 B` | PASS |
 | WS TX 单一发送线程 + 写失败断线分发 | `orb_ws_tx` (`5120 B` 片内 SRAM) | **`992 B`** | `2560 B` | **`3552 B`** | `+1568 B` | PASS |
 
-> **自动化门禁**：仓库新增 CI 可执行的 [`tools/stack/check_stack_frames.py`](../tools/stack/check_stack_frames.py)，在 `idf.py build` 后运行 `python3 tools/stack/check_stack_frames.py` 即可解析 `xtensa-esp32s3-elf-objdump -d` 的 `entry a1, ...` 指令（兼容十六进制/十进制与 GCC `$isra`/`$constprop` 后缀，同时检测动态 SP 调整），超过单函数或调用链阈值时直接非零退出。
+> **自动化门禁**：[`tools/stack/check_stack_frames.py`](../tools/stack/check_stack_frames.py) 已接入 CI `firmware` job（`.github/workflows/ci.yml`），在 `idf.py build` 后使用容器内的 `xtensa-esp32s3-elf-objdump` 自动运行（配套负例与回归单测见 [`tools/stack/test_check_stack_frames.py`](../tools/stack/test_check_stack_frames.py)）：
+> - **工具链与反汇编校验**：先通过 `objdump -i` 与 `objdump -f` 确认目标是 `elf32-xtensa` / `architecture: xtensa`，再校验 `-d` 产出非空反汇编及有效函数/`entry` 帧（拦截 `--objdump /usr/bin/true` 等空覆盖）；
+> - **显式内联白名单与缺失失败**：`REQUIRED_TASK_ENTRIES`（`moss_worker_task_fn`、`esp_websocket_client_task`、`ws_tx_task_fn`）及清单内其余符号默认要求在 ELF 中存在且具有 `entry a1, <size>`；仅明确列在 `ALLOWED_INLINED` 中、且外层调用者存在于 ELF 内的静态辅助函数（当前 5 个）才允许按内联 `0 B` 计，其余缺失或有符号但无 `entry` 序言的均直接非零失败；
+> - **任务栈大小动态解析**：`orb_moss_live`、`websocket_task`、`orb_ws_tx` 的栈字节数不再硬编码，而是直接从权威源码常量（`ui/apps/moss/orb_moss_live.c` 的 `MOSS_WORKER_STACK_BYTES`、`firmware/components/orb_net/orb_net_ws.c` 的 `ORB_WS_TX_TASK_STACK` 与 `wcfg.task_stack`）读取（因这些应用级任务栈并未在 `sdkconfig` 中配置），并结合 `firmware/sdkconfig` 校验 PSRAM 任务栈所需的 `CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y`；
+> - **全函数体动态 SP 检测与取舍**：扫描被审计函数的**全部指令**（不再截断于前 12 条），拦截 Xtensa Windowed ABI 的 `movsp a1, ...`（`alloca`/VLA/`>32 KiB` 栈帧）以及 `addi`/`addi.n`/`addmi`/`sub`/`add`/`add.n a1, a1, ...`；对清单/调用链内的被审计函数采用 fail-closed（动态 SP 或无 `entry` 一律失败），而对清单外无关的 FreeRTOS 汇编异常向量/启动桩（如 `_xt_handle_exc`）不作全局拦截以避免误报。
 
 ---
 
