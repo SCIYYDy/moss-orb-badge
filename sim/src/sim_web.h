@@ -31,6 +31,7 @@ extern "C" {
 typedef void (*sim_web_media_updated_cb_t)(void *user_ctx);
 typedef void (*sim_web_key_updated_cb_t)(const char *masked_key, void *user_ctx);
 typedef void (*sim_web_key_failed_cb_t)(const char *reason, void *user_ctx);
+typedef void (*sim_web_token_rotated_cb_t)(const char *new_token, void *user_ctx);
 
 /** Start HTTP server on 127.0.0.1:<port> (falls back to ephemeral port if busy). */
 bool sim_web_start(uint16_t port,
@@ -43,6 +44,12 @@ void sim_web_set_key_updated_cb(sim_web_key_updated_cb_t cb, void *user_ctx);
 
 /** Register callback invoked when MOSS API key validation fails via POST /api/setup/key. */
 void sim_web_set_key_failed_cb(sim_web_key_failed_cb_t cb, void *user_ctx);
+
+/** Register callback invoked on ANY main one-time token rotation (media/key/ota/apply/reboot). */
+void sim_web_set_token_rotated_cb(sim_web_token_rotated_cb_t cb, void *user_ctx);
+
+/** Force-rotate the main one-time token and notify the registered token-rotated callback. */
+void sim_web_rotate_token(char *out_buf, size_t buf_sz);
 
 /** Stop the HTTP server thread and close the listening socket. */
 void sim_web_stop(void);

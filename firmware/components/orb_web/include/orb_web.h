@@ -33,6 +33,7 @@ extern "C" {
 typedef void (*orb_web_media_updated_cb_t)(void *user_ctx);
 typedef void (*orb_web_key_updated_cb_t)(const char *masked_key, void *user_ctx);
 typedef void (*orb_web_key_failed_cb_t)(const char *reason, void *user_ctx);
+typedef void (*orb_web_token_rotated_cb_t)(const char *new_token, void *user_ctx);
 
 typedef struct {
     uint16_t                   port;             /**< TCP port (0 defaults to 80) */
@@ -44,6 +45,7 @@ typedef struct {
     orb_web_media_updated_cb_t on_media_updated; /**< Callback fired after current.orbm is replaced */
     orb_web_key_updated_cb_t   on_key_updated;   /**< Callback fired after API key validated & saved */
     orb_web_key_failed_cb_t    on_key_failed;    /**< Callback fired when API key validation fails */
+    orb_web_token_rotated_cb_t on_token_rotated; /**< Callback fired on ANY main one-time token rotation */
     void                      *user_ctx;         /**< Opaque pointer passed to callbacks */
 } orb_web_config_t;
 
@@ -57,6 +59,7 @@ typedef struct {
     .on_media_updated = NULL, \
     .on_key_updated = NULL, \
     .on_key_failed = NULL, \
+    .on_token_rotated = NULL, \
     .user_ctx = NULL, \
 }
 
@@ -80,6 +83,9 @@ void orb_web_set_media_updated_cb(orb_web_media_updated_cb_t cb, void *user_ctx)
 
 /** Update or register the key-updated callback at runtime. */
 void orb_web_set_key_updated_cb(orb_web_key_updated_cb_t cb, void *user_ctx);
+
+/** Update or register the token-rotated callback at runtime (fires on every main token rotation). */
+void orb_web_set_token_rotated_cb(orb_web_token_rotated_cb_t cb, void *user_ctx);
 
 #ifdef __cplusplus
 }

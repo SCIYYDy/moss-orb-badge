@@ -251,8 +251,9 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
       <span class="input-btn">选择</span>
     </div>
     <div style="margin-top:10px;">
-      <label class="field-label" for="shaInput">期望 SHA-256（可选，默认自动计算文件摘要）</label>
-      <input class="input" id="shaInput" type="text" autocomplete="off" spellcheck="false" placeholder="64 位十六进制 SHA-256">
+      <label class="field-label" for="shaInput">手动核对 SHA-256（可选，留空则直接使用自动计算摘要）</label>
+      <div class="dropzone-sub" id="autoShaLine" style="margin:0 0 6px;word-break:break-all;">自动摘要：尚未选择文件</div>
+      <input class="input" id="shaInput" type="text" autocomplete="off" spellcheck="false" placeholder="可选：粘贴发布页 64 位 SHA-256 进行交叉核对">
     </div>
     <button type="button" class="btn-primary" id="uploadOtaBtn" disabled>上传并升级</button>
     <div class="prog-wrap" id="otaProgWrap">
@@ -307,6 +308,9 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
   let otaTarget = 'app';
   let selectedFile = null;
   let computedSha256 = '';
+  let fileSeq = 0;
+  let hashingFile = false;
+  let uploadingOta = false;
   let pollTimer = null;
 
   const $ = (id) => document.getElementById(id);
@@ -418,8 +422,10 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
       if (!$('manifestInput').value && d.manifest_url) {
         $('manifestInput').value = d.manifest_url;
       }
-      if (d.ota_reboot_required) {
+      if (d.ota_state === 'ready_reboot' && d.ota_reboot_required) {
         $('rebootBtn').style.display = 'block';
+      } else {
+        $('rebootBtn').style.display = 'none';
       }
     } catch (e) {
       $('topVer').textContent = '离线';
@@ -485,19 +491,53 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
     $('tabApp').classList.remove('active');
   });
 
+  function updateUploadReadyState() {
+    if (!selectedFile || hashingFile || uploadingOta) {
+      $('uploadOtaBtn').disabled = true;
+      return;
+    }
+    if (!/^[0-9a-f]{64}$/.test(computedSha256)) {
+      $('uploadOtaBtn').disabled = true;
+      showMsg($('otaMsg'), 'err', '文件 SHA-256 计算失败，请重新选择文件');
+      return;
+    }
+    const manual = $('shaInput').value.trim().toLowerCase();
+    if (manual.length > 0) {
+      if (!/^[0-9a-f]{64}$/.test(manual)) {
+        $('uploadOtaBtn').disabled = true;
+        showMsg($('otaMsg'), 'err', '手动填写的 SHA-256 须为 64 位十六进制字符');
+        return;
+      }
+      if (manual !== computedSha256) {
+        $('uploadOtaBtn').disabled = true;
+        showMsg($('otaMsg'), 'err', '手动 SHA-256 与当前所选文件不一致，请检查文件或清空手动输入');
+        return;
+      }
+    }
+    hideMsg($('otaMsg'));
+    $('uploadOtaBtn').disabled = false;
+  }
+
+  $('shaInput').addEventListener('input', updateUploadReadyState);
+
   $('dropzone').addEventListener('click', () => $('otaFile').click());
   $('otaFile').addEventListener('change', async () => {
+    const seq = ++fileSeq;
     const f = $('otaFile').files && $('otaFile').files[0];
     selectedFile = f || null;
     computedSha256 = '';
-    $('uploadOtaBtn').disabled = !selectedFile;
+    hashingFile = false;
+    $('uploadOtaBtn').disabled = true;
+    hideMsg($('otaMsg'));
     if (!selectedFile) {
       $('fileName').textContent = '选择本地 .bin 文件';
       $('fileMeta').textContent = '自动计算 SHA-256 并流式写入';
+      $('autoShaLine').textContent = '自动摘要：尚未选择文件';
       return;
     }
     $('fileName').textContent = selectedFile.name;
     $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · 正在计算 SHA-256…';
+    $('autoShaLine').textContent = '自动摘要：计算中…';
     if (selectedFile.name.toLowerCase().includes('assets')) {
       otaTarget = 'assets';
       $('tabAssets').classList.add('active');
@@ -507,25 +547,44 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
       $('tabApp').classList.add('active');
       $('tabAssets').classList.remove('active');
     }
+    hashingFile = true;
     try {
       const buf = new Uint8Array(await selectedFile.arrayBuffer());
-      computedSha256 = sha256Bytes(buf);
-      $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · sha256 ' + computedSha256.slice(0, 16) + '…';
-      if (!$('shaInput').value.trim()) {
-        $('shaInput').value = computedSha256;
-      }
+      const digest = sha256Bytes(buf);
+      if (seq !== fileSeq) return; /* Discard stale hash if user switched files mid-read */
+      computedSha256 = digest;
+      hashingFile = false;
+      $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · sha256 就绪';
+      $('autoShaLine').textContent = '自动摘要：' + computedSha256;
+      updateUploadReadyState();
     } catch (_) {
-      $('fileMeta').textContent = fmtBytes(selectedFile.size);
+      if (seq !== fileSeq) return;
+      computedSha256 = '';
+      hashingFile = false;
+      $('fileMeta').textContent = fmtBytes(selectedFile.size) + ' · 摘要计算失败';
+      $('autoShaLine').textContent = '自动摘要：计算失败';
+      updateUploadReadyState();
     }
   });
 
   $('uploadOtaBtn').addEventListener('click', () => {
-    if (!selectedFile) return;
+    if (!selectedFile || hashingFile || uploadingOta) return;
+    if (!/^[0-9a-f]{64}$/.test(computedSha256)) {
+      showMsg($('otaMsg'), 'err', '正在计算或无法计算文件 SHA-256，请稍候或重新选择文件');
+      return;
+    }
+    const manual = $('shaInput').value.trim().toLowerCase();
+    if (manual.length > 0 && manual !== computedSha256) {
+      showMsg($('otaMsg'), 'err', '手动 SHA-256 与当前文件摘要不一致');
+      return;
+    }
+    const sendSha = manual || computedSha256;
     if (!token) {
       showMsg($('otaMsg'), 'err', '缺少一次性令牌，请在设备「设置 → 固件升级」重新扫码');
       return;
     }
     hideMsg($('otaMsg'));
+    uploadingOta = true;
     $('uploadOtaBtn').disabled = true;
     $('rebootBtn').style.display = 'none';
     updateProgress(0, '正在上传到设备…');
@@ -535,10 +594,7 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
     xhr.setRequestHeader('X-Orb-Token', token);
     xhr.setRequestHeader('X-Orb-Target', otaTarget);
     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
-    const sha = ($('shaInput').value.trim() || computedSha256).toLowerCase();
-    if (/^[0-9a-f]{64}$/.test(sha)) {
-      xhr.setRequestHeader('X-Orb-Sha256', sha);
-    }
+    xhr.setRequestHeader('X-Orb-Sha256', sendSha);
     xhr.upload.onprogress = (ev) => {
       if (ev.lengthComputable && ev.total > 0) {
         const pct = Math.min(95, (ev.loaded / ev.total) * 95);
@@ -546,7 +602,8 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
       }
     };
     xhr.onload = () => {
-      $('uploadOtaBtn').disabled = false;
+      uploadingOta = false;
+      updateUploadReadyState();
       let data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
       if (xhr.status >= 200 && xhr.status < 300 && data.ok) {
@@ -562,7 +619,8 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
       }
     };
     xhr.onerror = () => {
-      $('uploadOtaBtn').disabled = false;
+      uploadingOta = false;
+      updateUploadReadyState();
       showMsg($('otaMsg'), 'err', '网络中断，旧固件不受影响');
     };
     xhr.send(selectedFile);
@@ -576,7 +634,7 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
         if (!r.ok) return;
         const d = await r.json();
         updateProgress(d.progress_pct || 0, d.stage || d.state);
-        if (d.state === 'ready_reboot') {
+        if (d.state === 'ready_reboot' && d.reboot_required) {
           clearInterval(pollTimer); pollTimer = null;
           showMsg($('otaMsg'), 'ok', '在线升级包校验通过，请点击下方按钮重启设备。');
           $('rebootBtn').style.display = 'block';
@@ -584,8 +642,10 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
           refreshStatus();
         } else if (d.state === 'error') {
           clearInterval(pollTimer); pollTimer = null;
-          showMsg($('otaMsg'), 'err', d.error || '在线升级失败');
+          $('rebootBtn').style.display = 'none';
+          showMsg($('otaMsg'), 'err', (d.error || '在线升级失败') + '（设备令牌已刷新，如需重试请重新扫码）');
           $('applyOnlineBtn').disabled = false;
+          refreshStatus();
         }
       } catch (_) {}
     }, 650);
@@ -666,11 +726,12 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
         method: 'POST',
         headers: { 'X-Orb-Token': useTok }
       });
-      if (r.ok) {
+      const data = await r.json().catch(() => ({}));
+      if (r.ok && data.ok !== false) {
         showMsg($('otaMsg'), 'ok', '设备正在重启并自检新固件，请稍候…');
       } else {
         $('rebootBtn').disabled = false;
-        showMsg($('otaMsg'), 'err', '触发重启失败 (HTTP ' + r.status + ')');
+        showMsg($('otaMsg'), 'err', data.message || ('触发重启失败 (HTTP ' + r.status + ')'));
       }
     } catch (_) {
       showMsg($('otaMsg'), 'ok', '设备已开始重启。');
