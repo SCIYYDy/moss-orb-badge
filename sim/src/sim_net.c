@@ -737,6 +737,7 @@ struct orb_ws {
     bool     connected;
     bool     closed_notified;
     bool     stop_requested;
+    bool     destroy_requested;
     bool     close_requested;
     uint16_t req_close_code;
     char     req_close_reason[128];
@@ -946,7 +947,7 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
             pthread_mutex_lock(&ws->mu);
             ws->connected = false;
             ws->wsi = NULL;
-            bool should_close = !ws->closed_notified;
+            bool should_close = !ws->closed_notified && !ws->destroy_requested;
             ws->closed_notified = true;
             ws->stop_requested = true;
             pthread_mutex_unlock(&ws->mu);
@@ -977,7 +978,7 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
             uint16_t code = ws->last_close_code ? ws->last_close_code : 1000;
             char rsn[128];
             snprintf(rsn, sizeof(rsn), "%s", ws->last_close_reason);
-            bool notify = !ws->closed_notified;
+            bool notify = !ws->closed_notified && !ws->destroy_requested;
             ws->closed_notified = true;
             ws->stop_requested = true;
             pthread_mutex_unlock(&ws->mu);
@@ -1010,6 +1011,32 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
     return 0;
 }
 
+static void sim_ws_notify_closed_once(orb_ws_t *ws, uint16_t code, const char *reason)
+{
+    if (!ws) return;
+    pthread_mutex_lock(&ws->mu);
+    ws->connected = false;
+    ws->wsi = NULL;
+    bool notify = !ws->closed_notified && !ws->destroy_requested;
+    if (notify) {
+        ws->closed_notified = true;
+    }
+    uint16_t final_code = code ? code : (ws->last_close_code ? ws->last_close_code : 1006);
+    char rsn[128];
+    snprintf(rsn, sizeof(rsn), "%s",
+             (reason && reason[0]) ? reason : ws->last_close_reason);
+    pthread_mutex_unlock(&ws->mu);
+
+    if (notify && ws->on_event) {
+        orb_ws_event_t c = {
+            .type = ORB_WS_EVT_CLOSED,
+            .close_code = final_code,
+            .close_reason = rsn,
+        };
+        ws->on_event(ws, &c, ws->user_data);
+    }
+}
+
 static void *ws_thread_main(void *arg)
 {
     orb_ws_t *ws = (orb_ws_t *)arg;
@@ -1037,6 +1064,7 @@ static void *ws_thread_main(void *arg)
             orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_IO, .err_msg = "lws_create_context failed"};
             ws->on_event(ws, &e, ws->user_data);
         }
+        sim_ws_notify_closed_once(ws, 1006, "lws_create_context failed");
         return NULL;
     }
 
@@ -1059,6 +1087,7 @@ static void *ws_thread_main(void *arg)
             orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_IO, .err_msg = "lws_client_connect failed"};
             ws->on_event(ws, &e, ws->user_data);
         }
+        sim_ws_notify_closed_once(ws, 1006, "lws_client_connect failed");
         return NULL;
     }
 
@@ -1073,16 +1102,11 @@ static void *ws_thread_main(void *arg)
 
         if (stop) break;
         if (!conn && (orb_net_now_ms() - t_start) > ws->connect_timeout_ms) {
-            pthread_mutex_lock(&ws->mu);
-            bool notify = !ws->closed_notified;
-            ws->closed_notified = true;
-            pthread_mutex_unlock(&ws->mu);
-            if (notify && ws->on_event) {
+            if (ws->on_event) {
                 orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_TIMEOUT, .err_msg = "connect timeout"};
                 ws->on_event(ws, &e, ws->user_data);
-                orb_ws_event_t c = {.type = ORB_WS_EVT_CLOSED, .close_code = 1006, .close_reason = "connect timeout"};
-                ws->on_event(ws, &c, ws->user_data);
             }
+            sim_ws_notify_closed_once(ws, 1006, "connect timeout");
             break;
         }
         if (need_write) {
@@ -1095,6 +1119,7 @@ static void *ws_thread_main(void *arg)
 
     lws_context_destroy(ws->ctx);
     ws->ctx = NULL;
+    sim_ws_notify_closed_once(ws, 0, NULL);
     return NULL;
 }
 
@@ -1224,6 +1249,7 @@ void orb_ws_destroy(orb_ws_t *ws)
 {
     if (!ws) return;
     pthread_mutex_lock(&ws->mu);
+    ws->destroy_requested = true;
     ws->stop_requested = true;
     struct lws_context *ctx = ws->ctx;
     pthread_mutex_unlock(&ws->mu);
