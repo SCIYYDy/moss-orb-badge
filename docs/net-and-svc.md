@@ -146,6 +146,7 @@ cmake --build sim/build -j
   - Base64 音频帧经 `ORB_WS_TX_AUDIO` 入队，失败时不推进 `event_seq` 且保留 `pcm_buf`；`orb_meeting_live.c` 改为 `uplink_peek()` + 成功入队后再 `uplink_consume()`（并按单调 `uplink_head_seq` 消除与 `meeting_mic_cb` 并发覆盖的重叠计数），遇到瞬时 `ORB_NET_ERR_QUEUE_FULL` 时原帧保留在环头，队列恢复后按原顺序送达，绝不静默丢帧。
   - 仅在持续背压或断线导致本地 16 KiB（~500 ms）上行环真正触顶溢出时计入丢帧统计（`dropped_audio_bytes` / `dropped_audio_frames` / `dropped_audio_ms` / `drop_gap_count`），通过 `orb_meeting_push_audio_drop()` 在录制界面给出克制的琥珀色提示条（`缓冲超限 · 遗漏 X.X 秒`，首次溢出触发一次 `ORB_FB_WARN`，长按停止时自动让位避免遮挡），并在逐字稿与生成的 Markdown 纪要（含 LLM 与兜底两条路径）追加 `## 录音遗漏标记` 注明遗漏时长与时段。
   - `svc_asr_rt.c` 用独立叶锁 `mu` 保护 `ready` / `completed` / `closed` / `stop_state` 与按序控制帧队列 `ctrl_fifo`，通过 `svc_asr_rt_stop_state()` 严格区分「未请求（`IDLE`）」「已入队待写出（`ENQUEUED`）」「底层已写出（`SENT`）」与「写出失败或关闭丢弃（`FAILED`）」，彻底消除 TX 回调先于调用方置位或跨线程竞态。`orb_meeting_live.c` 在停止阶段消费该状态：对连接仍存活时的 `session.stop` 写出失败有界重试（最多 3 次），若连接已断开、控制帧被关闭丢弃或重试耗尽则立即按断线退出，不再空等 10 秒 `session.completed`。
+  - **R10 音频 TX 回执与关闭/重连缺口记账（阻塞 3）**：`svc_asr_rt.c` 不再忽略 `ORB_WS_TX_AUDIO` 类的 TX 回执。`send_audio_chunk()` 在入队前以叶锁 `mu` 向 `audio_fifo[64]` 登记 `{seq, pcm_bytes, wire_len}`（若 `orb_ws_send_text_ex()` 返回 `QUEUE_FULL` / `CLOSED` 则按 `seq` 回滚，不误计缺口、完整保留瞬时 `QUEUE_FULL` 重试与控制帧预留配额）；`svc_asr_rt_handle_tx_result()` 在收到 `FAILED` / `DROPPED` 回执时累计 `audio_dropped_bytes` 并触发新增的 `on_audio_drop(dropped_pcm_bytes, ud)` 回调（不触发 `on_error` 以免干扰控制帧错误路径）；`svc_asr_rt_destroy()` 在 `orb_ws_destroy()` join 完毕且不再有迟到回调后，将 `audio_fifo` 中残余未确认音频及 `pcm_buf` 未冲刷尾部一次性结算给 `on_audio_drop`，做到关闭/重连零漏记、零重复计数且不做重送。`ui/apps/meeting/orb_meeting_live.c` 经 `on_asr_audio_drop` 复用现有 `mtg_record_dropped_audio_bytes()`（主动中止时由 `aborting` 屏蔽），更新会议缺口统计、逐字稿 `[录音遗漏 MM:SS 网络中断，部分语音未录入]`、录制 UI 提示与 Markdown `## 录音遗漏标记`（回归用例：`test_asr_audio_tx_receipt_failed_dropped_and_destroy_settlement`、`test_meeting_ws_dropped_and_failed_audio_marks_gap_and_summary`）。
 - **底层 WS 发送返回值与未完成关闭回执（`orb_net_ws.c`、`sim_net.c`）**：
   - 固件 `orb_net_ws.c` 对齐 ESP-IDF `esp_websocket_client.c:742–768`（正长度写入返回 `0` 时 SDK 已触发 `abort_connection` 并返回 `0`），模拟器 `sim_net.c` 对齐 `lws_write()` 契约：凡 `r < 0 || (size_t)r < node->len`（含正长度消息返回 `0` 及短写）一律上报 `ORB_WS_TX_OUTCOME_FAILED`（`ORB_NET_ERR_IO`），仅 `0` 长度消息返回 `0` 视为 `SENT`。
   - 明确未完成关闭回执语义：`orb_ws_close()` 不再提前覆盖 `last_close_code = 1000`；若 `esp_websocket_client_close_with_code()` 返回失败、连接尚未建立即关闭、或写失败导致连接中止，均强制停止客户端、将剩余排队帧按严格 FIFO 上报 `ORB_WS_TX_OUTCOME_DROPPED`（`ORB_NET_ERR_CLOSED`），并以异常码 `1006` 发出单次 `ORB_WS_EVT_CLOSED`（销毁期内仍保持静默防 UAF）。
@@ -175,3 +176,14 @@ cmake --build sim/build -j
 | DIRAM (`.text` + `.data` + `.bss` + `.vectors`) | 170,103 B (49.77%, 剩余 171,657 B) | 170,415 B (49.86%, 剩余 171,345 B) | **+312 B (+0.09%)** |
 
 `orb_ws_tx`（5,120 B 片内栈）静态栈深审计通过（最小剩余余量 **+1,536 B**）。
+
+### 7.7 p2pre R10 固件体积复核（`idf.py size`）
+
+对比 `p2pre` 基线（`499331d`）与 R10 修复后（ESP32-S3，含 Blocker 1/2/3）：
+
+| 指标 | `p2pre` 基线 (`499331d`) | R10 构建结果 | 增量 |
+| --- | ---: | ---: | ---: |
+| `orb_badge.bin` | 2,772,512 B（剩余 897,504 B / 24.46%） | 2,772,192 B（剩余 897,824 B / 24.46%） | **-320 B** |
+| DIRAM (`.text` + `.data` + `.bss` + `.vectors`) | 170,599 B (49.92%, 剩余 171,161 B) | 170,599 B (49.92%, 剩余 171,161 B) | **0 B** |
+
+`orb_ws_tx`（5,120 B 片内栈）静态栈深审计通过（8/8 调用链全部通过，最小剩余余量 **+1,536 B**；新增音频丢帧回调链 `asr_ws_tx_result_cb` 32 B → `svc_asr_rt_handle_tx_result` 32 B → `on_asr_audio_drop` 32 B → `mtg_record_dropped_audio_bytes` 224 B，且在 `esp_websocket_client_send_*` 返回后执行）。

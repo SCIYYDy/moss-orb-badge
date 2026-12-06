@@ -167,6 +167,17 @@
      - 若当前处于 `PENDING_VERIFY` 新槽：置位 `s_boot_assets_apply_failed = true`、保留备份并让自检失败触发 Bootloader 回滚回已验证旧槽；
      - 若当前处于已确认槽或回滚后的旧槽：若在位 `assets` 经检查为 `VALID` 则保持原样并清理残余暂存/备份；若确认为 `INVALID` 且存在 `/media/.ota_assets_bak.bin`，则对该备份执行完整 ORBA 结构与 CRC32 校验后尽力恢复回 Flash（若为 `ERR_CHECK` 则维持保守不动且保留备份）。
 
+### 3.3.2 第四轮复验收尾加固（R10）
+
+1. **移除「先删纪要 + 内存快照回滚」路径（R10 阻塞 1）**：
+   - **背景**：R8 的 Tier 2 紧空间回收先将会议纪要读入 PSRAM 快照再删除磁盘纪要，一旦后续暂存写入与快照回写双双失败（如媒体卷掉线/持续 I/O 错误）或中途掉电，已删纪要将永久丢失。
+   - **设计取舍**：彻底删除 `orb_notes_reclaim_txn_*` 快照回收代码（[ui/sys/orb_notes_policy.h](../ui/sys/orb_notes_policy.h)、[ui/sys/orb_sys_setup.c](../ui/sys/orb_sys_setup.c)）。在字库暂存（`orb_ota.c` / `sim_ota.c`）和挂画上传（`orb_web.c` / `sim_web.c`）中，**新文件提交前绝不删除任何会议纪要**——若不删纪要即放不下（`free_b < size + 4096`），立即返回空间不足（`ORB_OTA_ERR_SPACE` / HTTP `507`）；仅当新文件原子提交（`rename` / `orb_media_atomic_replace`）成功后，才按保留规则清理旧纪要维持余量。
+   - **回归用例**：`test_r10_blocker1_persistent_fault_preserves_notes`（同时阻断暂存写入与纪要回写，复验字库 OTA、流中途空间收缩与挂画上传三路径下纪要文件数、内容与总字节数均零损失）。
+2. **跨启动 NVS 重建后的字库备份保护与恢复（R10 阻塞 2）**：
+   - **背景**：`s_nvs_erased_on_boot` 仅在 NVS 整区擦除当次启动为 `true`。若早刷 `assets` 中途断电、回滚启动时发生 NVS 重建且 `/media` 当次不可用，再下一次重启时 `nvs_erased == false` 且无 `ota_txn`，原逻辑会允许自动格式化 `/media` 或无条件删除 `/media/.ota_assets_bak.bin`。
+   - **设计取舍**：不再把备份保护绑定在单次启动标志 `s_nvs_erased_on_boot` 上。开机 `orb_ota_apply_pending_assets_on_boot()`（及 `sim_ota.c` 同构路径）在 `txn_st == NONE` 且非 `PENDING_VERIFY` 时，先检查在位 `assets` 分区状态，仅当确认 `ASSETS_INSPECT_VALID` 时才允许 `/media` 首次自动格式化；统一 `nvs_erased || txn_st == NONE` 后的备份处理——`PENDING_VERIFY` 绝不删备份；确认槽/回滚槽上若 `assets` 为 `INVALID` 则校验 `/media/.ota_assets_bak.bin` 的 ORBA/CRC32 并恢复回 Flash，若为 `ERR_CHECK` 或恢复失败则保留备份；**备份文件仅在确认当前在位 `assets` 有效且无任何事务/待校验槽需要它时才允许删除**。
+   - **回归用例**：`test_r10_blocker2_nvs_erase_next_boot_recovers_backup`（早刷中途断电 → 回滚启动 NVS 重建且 `/media` 不可用 → 下次启动复核 `allow_format == false`、`ERR_CHECK`/恢复断电保留备份、`/media` 恢复后成功还原 v1 字库再清备份）。
+
 ### 3.4 模拟器与实板 OTA 差异
 
 | 维度 | ESP32-S3 实板（`firmware/components/orb_ota/`） | macOS 模拟器（`sim/src/sim_ota.c`） |
@@ -183,7 +194,7 @@
 2. **会议纪要保留上限与挂画预写回收**：
    - 接口：[ui/sys/orb_notes_policy.h](../ui/sys/orb_notes_policy.h)，实现：[ui/apps/meeting/orb_meeting_live.c](../ui/apps/meeting/orb_meeting_live.c)。
    - `/media/notes/` 保留上限为 **最近 20 份文件** 或 **总计 1 MiB（`1,048,576 B`）**，**先到者触发**，按 `(mtime, filename)` 升序删最旧。
-   - 写入新纪要或网页 `POST /api/media` 上传挂画前，先用容量与 ORBM 格式头（低空间时在 PSRAM 全量预校验头/元数据/帧索引/CRC32）排除不可写或畸形请求，**仅在确认可提交后**才按最旧优先回收所需会议纪要；超大、畸形或中断上传删 **0** 份纪要。
+   - 写入新纪要或网页 `POST /api/media` 上传挂画、字库 OTA 暂存前，先做容量与格式校验；**新文件提交前绝不删除任何已有纪要**，不删纪要即放不下时直接返回 `507` / `ORB_OTA_ERR_SPACE`，仅在新文件原子提交成功后按保留规则清理旧纪要维持余量。
 
 ---
 
@@ -191,20 +202,20 @@
 
 对比第三轮复验基线 `p2pre`（`32278f8`）、合入 R9 后的 `p2pre`（`cd2194a`）与当前 R8 最终构建（ESP-IDF v5.5.5，目标 `esp32s3`）：
 
-| 指标 | 第三轮基线 `p2pre` (`32278f8`) | 合入 R9 后 `p2pre` (`cd2194a`) | R8 最终构建（rebase `cd2194a`） | 纯 R8 变化（较 `cd2194a`） | 说明 |
-|---|---:|---:|---:|---:|---|
-| `orb_badge.bin` | `2,759,392 B` (`0x2a1ae0`) | `2,766,272 B` | **`2,772,512 B`** | **`+6,240 B` (+6.1 KiB)** | 3.5 MiB 分区剩余 `897,504 B` (**24.45% 空闲**；较 `32278f8` 合计 `+13,120 B`) |
-| Total image size | `2,759,267 B` | — | `2,772,391 B` | — | 含 R9 + R8 全部修复 |
-| **DIRAM Used** | **`170,103 B` (49.77%)** | **`170,415 B` (49.86%)** | **`170,599 B` (49.92%)** | **`+184 B` (+0.06%)** | 剩余 **`171,161 B`** / `341,760 B`（仍低于 50%） |
-| ├ DIRAM `.text` | `117,971 B` (34.52%) | — | `118,155 B` (34.57%) | — | |
-| ├ DIRAM `.data` | `33,264 B` (9.73%) | — | `33,264 B` (9.73%) | — | |
-| ├ DIRAM `.bss` | `17,840 B` (5.22%) | — | `18,152 B` (5.31%) | — | 新增 `s_pending_txn`（168 B）与状态位 |
-| └ DIRAM `.vectors` | `1,028 B` (0.30%) | — | `1,028 B` (0.30%) | — | |
-| Flash Code (`.text`) | `2,119,948 B` | — | `2,129,944 B` | — | |
-| Flash Data | `567,108 B` | — | `570,068 B` | — | |
-| `assets.bin` | `1,466,032 B` | `1,466,032 B` | **`1,466,032 B`** | **`0 B`** | 含 `orb_assets_meta.json`（2 MiB 分区剩余 **30.1%**） |
+| 指标 | 第三轮基线 `p2pre` (`32278f8`) | 合入 R9 后 `p2pre` (`cd2194a`) | R8 基线 `p2pre` (`499331d`) | R10 最终构建 | 纯 R10 变化（较 `499331d`） | 说明 |
+|---|---:|---:|---:|---:|---:|---|
+| `orb_badge.bin` | `2,759,392 B` (`0x2a1ae0`) | `2,766,272 B` | `2,772,512 B` (`0x2a4e20`) | **`2,772,192 B` (`0x2a4ce0`)** | **`-320 B`** | 3.5 MiB 分区剩余 `897,824 B` (**24.46% 空闲**；移除快照回收逻辑净减代码) |
+| Total image size | `2,759,267 B` | — | `2,772,391 B` | **`2,772,075 B`** | **`-316 B`** | 含 R10 全部 3 项修复 |
+| **DIRAM Used** | **`170,103 B` (49.77%)** | **`170,415 B` (49.86%)** | **`170,599 B` (49.92%)** | **`170,599 B` (49.92%)** | **`0 B` (0.00%)** | 剩余 **`171,161 B`** / `341,760 B`（低于 50%） |
+| ├ DIRAM `.text` | `117,971 B` (34.52%) | — | `118,155 B` (34.57%) | `118,155 B` (34.57%) | `0 B` | |
+| ├ DIRAM `.data` | `33,264 B` (9.73%) | — | `33,264 B` (9.73%) | `33,264 B` (9.73%) | `0 B` | |
+| ├ DIRAM `.bss` | `17,840 B` (5.22%) | — | `18,152 B` (5.31%) | `18,152 B` (5.31%) | `0 B` | |
+| └ DIRAM `.vectors` | `1,028 B` (0.30%) | — | `1,028 B` (0.30%) | `1,028 B` (0.30%) | `0 B` | |
+| Flash Code (`.text`) | `2,119,948 B` | — | `2,129,944 B` | `2,129,532 B` | `-412 B` | |
+| Flash Data | `567,108 B` | — | `570,068 B` | `570,164 B` | `+96 B` | |
+| `assets.bin` | `1,466,032 B` | `1,466,032 B` | `1,466,032 B` | **`1,466,032 B`** | **`0 B`** | 含 `orb_assets_meta.json`（2 MiB 分区剩余 **30.1%**） |
 
-- **栈与控件核查**：`orb_ota_worker`（8 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；`orb_notes_reclaim_txn_*` 的路径暂存（`note_path_scratch_t`）与纪要内容快照全部分配在 PSRAM（`orb_net_malloc`/`orb_net_calloc`），函数本地栈帧极小；`python3 tools/stack/check_stack_frames.py` 8/8 调用链与 14/14 自测全部通过；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
+- **栈与控件核查**：`orb_ota_worker`（8 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；R10 移除快照回收代码后仅保留小栈帧清理路径（`orb_ota_apply_pending_assets_on_boot` 768 B）；`python3 tools/stack/check_stack_frames.py` 8/8 调用链与 14/14 自测全部通过；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
 
 ---
 
@@ -259,4 +270,4 @@
 - [ ] **恢复出厂并发屏障实测**：在会议摘要生成中退出并触发长按 2s 恢复出厂，确认 800 ms 重启前旧纪要绝不复活，且 `ota_manifest`、`hg_min`、`snake_best`、Key/Wi-Fi/挂画/纪要均已清空。
 - [ ] **在线升级失败后二维码刷新实测**：在手机 `/setup` 触发在线升级并人为制造下载失败，验证设备端二维码已随主令牌轮换自动刷新且重扫立即生效。
 - [ ] **R8 取消 OTA 后连续断电实测**：在双槽均含镜像的实板上发起 app/组合 OTA 至 `READY_REBOOT`，取消后再断电复位两次，读取 `otadata` 验证原运行槽维持 `VALID`、已取消候选槽不可被 Bootloader 选中。
-- [ ] **R8 无 Key 恢复出厂与紧空间写盘还原实测**：先单独擦除 API Key 再长按 2 秒恢复出厂，验证不误报失败且正常重启；在 `/media` 接近满载含多份会议纪要时验证挂画/字库上传与异常断电后纪要完整性，以及 NVS 满页擦除后保守启动不误格式化 `/media`。
+- [ ] **R8/R10 无 Key 恢复出厂与紧空间写盘实测**：先单独擦除 API Key 再长按 2 秒恢复出厂，验证不误报失败且正常重启；在 `/media` 接近满载含多份会议纪要时验证挂画/字库上传直接返回 `507` 且已有纪要零删除，以及 NVS 满页擦除后跨次重启仍自动恢复 `/media/.ota_assets_bak.bin` 且不误格式化 `/media`。
