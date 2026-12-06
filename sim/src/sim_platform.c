@@ -1,7 +1,9 @@
 #include "sim_platform.h"
 #include "sim_audio.h"
+#include "sys/orb_ota_ext.h"
 #include <SDL.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -37,8 +39,13 @@ static float    s_shake_phase = 0.0f;
 static int32_t  s_pickup_remain_ms = 0;
 static float    s_pickup_phase = 0.0f;
 
-/* In-memory KV store */
-static kv_entry_t s_kv[KV_MAX_ENTRIES];
+/* In-memory KV store + simulator fault injection */
+static pthread_mutex_t s_kv_mu = PTHREAD_MUTEX_INITIALIZER;
+static kv_entry_t      s_kv[KV_MAX_ENTRIES];
+static sim_kv_fault_t  s_kv_fault = SIM_KV_FAULT_NONE;
+static char            s_kv_fault_key[KV_MAX_KEY] = "";
+static int             s_kv_fault_skip = 0;
+static int             s_kv_fault_rem  = 0;
 
 /* Simulated display & power state */
 static uint8_t  s_brightness = 100;
@@ -84,7 +91,13 @@ void sim_platform_init(bool headless)
     s_wall_hour = 14;
     s_wall_min = 0;
 
+    pthread_mutex_lock(&s_kv_mu);
     memset(s_kv, 0, sizeof(s_kv));
+    s_kv_fault = SIM_KV_FAULT_NONE;
+    s_kv_fault_key[0] = '\0';
+    s_kv_fault_skip = 0;
+    s_kv_fault_rem = 0;
+    pthread_mutex_unlock(&s_kv_mu);
     sim_audio_init(headless);
 }
 
@@ -294,6 +307,55 @@ bool orb_platform_wall_time(orb_wall_time_t *out)
     return true;
 }
 
+static bool kv_fault_hit_locked(const char *key, bool is_write)
+{
+    if (s_kv_fault == SIM_KV_FAULT_NONE) return false;
+    if (!is_write && s_kv_fault != SIM_KV_FAULT_READ_IO) return false;
+    if (is_write && s_kv_fault != SIM_KV_FAULT_WRITE_IO && s_kv_fault != SIM_KV_FAULT_COMMIT_IO) {
+        return false;
+    }
+    if (s_kv_fault_key[0] != '\0' && (!key || strncmp(key, s_kv_fault_key, KV_MAX_KEY) != 0)) {
+        return false;
+    }
+    if (s_kv_fault_skip > 0) {
+        s_kv_fault_skip--;
+        return false;
+    }
+    if (s_kv_fault_rem == 0) {
+        return false;
+    }
+    if (s_kv_fault_rem > 0) {
+        s_kv_fault_rem--;
+        if (s_kv_fault_rem == 0) {
+            s_kv_fault = SIM_KV_FAULT_NONE;
+            s_kv_fault_key[0] = '\0';
+        }
+    }
+    return true;
+}
+
+void sim_kv_test_set_fault(sim_kv_fault_t fault, const char *key_filter,
+                           int skip_ops, int fail_ops)
+{
+    pthread_mutex_lock(&s_kv_mu);
+    if (fault == SIM_KV_FAULT_NONE || fail_ops == 0) {
+        s_kv_fault = SIM_KV_FAULT_NONE;
+        s_kv_fault_key[0] = '\0';
+        s_kv_fault_skip = 0;
+        s_kv_fault_rem = 0;
+    } else {
+        s_kv_fault = fault;
+        if (key_filter && key_filter[0] != '\0') {
+            snprintf(s_kv_fault_key, sizeof(s_kv_fault_key), "%s", key_filter);
+        } else {
+            s_kv_fault_key[0] = '\0';
+        }
+        s_kv_fault_skip = skip_ops > 0 ? skip_ops : 0;
+        s_kv_fault_rem  = fail_ops;
+    }
+    pthread_mutex_unlock(&s_kv_mu);
+}
+
 static kv_entry_t *kv_find(const char *key, bool create)
 {
     kv_entry_t *free_slot = NULL;
@@ -314,58 +376,135 @@ static kv_entry_t *kv_find(const char *key, bool create)
     return NULL;
 }
 
+orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_size)
+{
+    if (!key || !buf || !io_size) return ORB_KV_ERR_ARG;
+    pthread_mutex_lock(&s_kv_mu);
+    if (kv_fault_hit_locked(key, false)) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_ERR_IO;
+    }
+    kv_entry_t *e = kv_find(key, false);
+    if (!e) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_NOT_FOUND;
+    }
+    if (e->len > *io_size) {
+        *io_size = e->len;
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_ERR_SPACE;
+    }
+    if (e->len > 0) memcpy(buf, e->data, e->len);
+    *io_size = e->len;
+    pthread_mutex_unlock(&s_kv_mu);
+    return ORB_KV_OK;
+}
+
+orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size_t size)
+{
+    if (!key || !data) return ORB_KV_ERR_ARG;
+    if (size > KV_MAX_VAL) return ORB_KV_ERR_SPACE;
+    pthread_mutex_lock(&s_kv_mu);
+    if (kv_fault_hit_locked(key, true)) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_ERR_IO;
+    }
+    kv_entry_t *e = kv_find(key, true);
+    if (!e) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_ERR_SPACE;
+    }
+    if (size > 0) memcpy(e->data, data, size);
+    e->len = size;
+    pthread_mutex_unlock(&s_kv_mu);
+    return ORB_KV_OK;
+}
+
+orb_kv_err_t orb_platform_kv_get_i32_ex(const char *key, int32_t *out_val)
+{
+    if (!key || !out_val) return ORB_KV_ERR_ARG;
+    size_t sz = sizeof(int32_t);
+    orb_kv_err_t rc = orb_platform_kv_get_blob_ex(key, out_val, &sz);
+    if (rc == ORB_KV_OK && sz != sizeof(int32_t)) return ORB_KV_ERR_IO;
+    return rc;
+}
+
+orb_kv_err_t orb_platform_kv_set_i32_ex(const char *key, int32_t val)
+{
+    if (!key) return ORB_KV_ERR_ARG;
+    return orb_platform_kv_set_blob_ex(key, &val, sizeof(val));
+}
+
+orb_kv_err_t orb_platform_kv_get_str_ex(const char *key, char *buf, size_t buf_size)
+{
+    if (!key || !buf || buf_size == 0) return ORB_KV_ERR_ARG;
+    size_t sz = buf_size - 1;
+    orb_kv_err_t rc = orb_platform_kv_get_blob_ex(key, buf, &sz);
+    if (rc == ORB_KV_OK) {
+        buf[sz] = '\0';
+    }
+    return rc;
+}
+
+orb_kv_err_t orb_platform_kv_set_str_ex(const char *key, const char *val)
+{
+    if (!key || !val) return ORB_KV_ERR_ARG;
+    return orb_platform_kv_set_blob_ex(key, val, strlen(val));
+}
+
+orb_kv_err_t orb_platform_kv_erase_ex(const char *key)
+{
+    if (!key) return ORB_KV_ERR_ARG;
+    pthread_mutex_lock(&s_kv_mu);
+    if (kv_fault_hit_locked(key, true)) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_ERR_IO;
+    }
+    kv_entry_t *e = kv_find(key, false);
+    if (!e) {
+        pthread_mutex_unlock(&s_kv_mu);
+        return ORB_KV_NOT_FOUND;
+    }
+    memset(e->data, 0, sizeof(e->data));
+    e->len = 0;
+    e->used = false;
+    pthread_mutex_unlock(&s_kv_mu);
+    return ORB_KV_OK;
+}
+
 bool orb_platform_kv_get_i32(const char *key, int32_t *out_val)
 {
-    size_t sz = sizeof(int32_t);
-    return out_val && orb_platform_kv_get_blob(key, out_val, &sz) && sz == sizeof(int32_t);
+    return orb_platform_kv_get_i32_ex(key, out_val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_i32(const char *key, int32_t val)
 {
-    return orb_platform_kv_set_blob(key, &val, sizeof(val));
+    return orb_platform_kv_set_i32_ex(key, val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_get_str(const char *key, char *buf, size_t buf_size)
 {
-    if (!buf || buf_size == 0) return false;
-    size_t sz = buf_size - 1;
-    if (!orb_platform_kv_get_blob(key, buf, &sz)) return false;
-    buf[sz] = '\0';
-    return true;
+    return orb_platform_kv_get_str_ex(key, buf, buf_size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_str(const char *key, const char *val)
 {
-    if (!val) return false;
-    return orb_platform_kv_set_blob(key, val, strlen(val));
+    return orb_platform_kv_set_str_ex(key, val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_get_blob(const char *key, void *buf, size_t *io_size)
 {
-    if (!key || !buf || !io_size) return false;
-    kv_entry_t *e = kv_find(key, false);
-    if (!e || e->len > *io_size) return false;
-    memcpy(buf, e->data, e->len);
-    *io_size = e->len;
-    return true;
+    return orb_platform_kv_get_blob_ex(key, buf, io_size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size)
 {
-    if (!key || !data || size > KV_MAX_VAL) return false;
-    kv_entry_t *e = kv_find(key, true);
-    if (!e) return false;
-    memcpy(e->data, data, size);
-    e->len = size;
-    return true;
+    return orb_platform_kv_set_blob_ex(key, data, size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_erase(const char *key)
 {
-    kv_entry_t *e = kv_find(key, false);
-    if (!e) return false;
-    e->used = false;
-    return true;
+    return orb_platform_kv_erase_ex(key) == ORB_KV_OK;
 }
 
 bool orb_platform_power_read(orb_power_status_t *out)

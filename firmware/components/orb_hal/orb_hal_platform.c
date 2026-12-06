@@ -128,79 +128,140 @@ bool orb_platform_wall_time(orb_wall_time_t *out)
     return true;
 }
 
+static orb_kv_err_t map_nvs_err(esp_err_t err)
+{
+    switch (err) {
+        case ESP_OK:
+            return ORB_KV_OK;
+        case ESP_ERR_NVS_NOT_FOUND:
+            return ORB_KV_NOT_FOUND;
+        case ESP_ERR_NVS_INVALID_LENGTH:
+        case ESP_ERR_NVS_NOT_ENOUGH_SPACE:
+        case ESP_ERR_NVS_VALUE_TOO_LONG:
+            return ORB_KV_ERR_SPACE;
+        case ESP_ERR_NVS_INVALID_NAME:
+        case ESP_ERR_INVALID_ARG:
+            return ORB_KV_ERR_ARG;
+        default:
+            return ORB_KV_ERR_IO;
+    }
+}
+
+orb_kv_err_t orb_platform_kv_get_i32_ex(const char *key, int32_t *out_val)
+{
+    if (!key || !out_val) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READONLY, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_get_i32(h, key, out_val);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_set_i32_ex(const char *key, int32_t val)
+{
+    if (!key) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_set_i32(h, key, val);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_get_str_ex(const char *key, char *buf, size_t buf_size)
+{
+    if (!key || !buf || buf_size == 0) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READONLY, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    size_t len = buf_size;
+    err = nvs_get_str(h, key, buf, &len);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_set_str_ex(const char *key, const char *val)
+{
+    if (!key || !val) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_set_str(h, key, val);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_size)
+{
+    if (!key || !buf || !io_size) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READONLY, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_get_blob(h, key, buf, io_size);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size_t size)
+{
+    if (!key || !data) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_set_blob(h, key, data, size);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
+orb_kv_err_t orb_platform_kv_erase_ex(const char *key)
+{
+    if (!key) return ORB_KV_ERR_ARG;
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(ORB_NVS_NS, NVS_READWRITE, &h);
+    if (err != ESP_OK) return map_nvs_err(err);
+    err = nvs_erase_key(h, key);
+    if (err == ESP_OK) err = nvs_commit(h);
+    nvs_close(h);
+    return map_nvs_err(err);
+}
+
 bool orb_platform_kv_get_i32(const char *key, int32_t *out_val)
 {
-    if (!key || !out_val) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_get_i32(h, key, out_val);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_get_i32_ex(key, out_val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_i32(const char *key, int32_t val)
 {
-    if (!key) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_set_i32(h, key, val);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_set_i32_ex(key, val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_get_str(const char *key, char *buf, size_t buf_size)
 {
-    if (!key || !buf || buf_size == 0) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
-    size_t len = buf_size;
-    esp_err_t err = nvs_get_str(h, key, buf, &len);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_get_str_ex(key, buf, buf_size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_str(const char *key, const char *val)
 {
-    if (!key || !val) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_set_str(h, key, val);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_set_str_ex(key, val) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_get_blob(const char *key, void *buf, size_t *io_size)
 {
-    if (!key || !buf || !io_size) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READONLY, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_get_blob(h, key, buf, io_size);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_get_blob_ex(key, buf, io_size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size)
 {
-    if (!key || !data) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_set_blob(h, key, data, size);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_set_blob_ex(key, data, size) == ORB_KV_OK;
 }
 
 bool orb_platform_kv_erase(const char *key)
 {
-    if (!key) return false;
-    nvs_handle_t h;
-    if (nvs_open(ORB_NVS_NS, NVS_READWRITE, &h) != ESP_OK) return false;
-    esp_err_t err = nvs_erase_key(h, key);
-    if (err == ESP_OK) err = nvs_commit(h);
-    nvs_close(h);
-    return err == ESP_OK;
+    return orb_platform_kv_erase_ex(key) == ORB_KV_OK;
 }
 
 bool orb_platform_power_read(orb_power_status_t *out)

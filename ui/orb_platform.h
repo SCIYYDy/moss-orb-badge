@@ -112,6 +112,26 @@ bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size);
 
 bool orb_platform_kv_erase(const char *key);
 
+/** Extended KV status codes distinguishing NOT_FOUND from real I/O errors. */
+typedef enum {
+    ORB_KV_OK        = 0,
+    ORB_KV_NOT_FOUND = 1,
+    ORB_KV_ERR_IO    = -1,
+    ORB_KV_ERR_ARG   = -2,
+    ORB_KV_ERR_SPACE = -3,
+} orb_kv_err_t;
+
+orb_kv_err_t orb_platform_kv_get_i32_ex(const char *key, int32_t *out_val);
+orb_kv_err_t orb_platform_kv_set_i32_ex(const char *key, int32_t val);
+
+orb_kv_err_t orb_platform_kv_get_str_ex(const char *key, char *buf, size_t buf_size);
+orb_kv_err_t orb_platform_kv_set_str_ex(const char *key, const char *val);
+
+orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_size);
+orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size_t size);
+
+orb_kv_err_t orb_platform_kv_erase_ex(const char *key);
+
 /* ---- Power & Display ---- */
 
 bool orb_platform_power_read(orb_power_status_t *out);

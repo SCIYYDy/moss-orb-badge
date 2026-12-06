@@ -1,4 +1,5 @@
 #include "orb_platform_fs.h"
+#include "sys/orb_ota_ext.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -13,10 +14,12 @@ struct orb_fs_file {
     bool  writable;
 };
 
-static bool     s_ready       = false;
-static bool     s_available   = true;
-static uint64_t s_quota_bytes = 0; /* 0 = default 6.5 MiB simulated media partition */
-static char     s_root[512]   = "";
+static bool     s_ready             = false;
+static bool     s_available         = true;
+static bool     s_last_allow_format = false;
+static bool     s_write_fail        = false;
+static uint64_t s_quota_bytes       = 0; /* 0 = default 6.5 MiB simulated media partition */
+static char     s_root[512]         = "";
 
 #define SIM_FS_DEFAULT_QUOTA (6500ULL * 1024ULL)
 
@@ -83,6 +86,16 @@ void sim_fs_set_available(bool available)
 void sim_fs_set_quota(uint64_t total_bytes)
 {
     s_quota_bytes = total_bytes;
+}
+
+bool sim_fs_get_last_allow_format(void)
+{
+    return s_last_allow_format;
+}
+
+void sim_fs_set_write_fail(bool fail)
+{
+    s_write_fail = fail;
 }
 
 static uint64_t sum_dir_bytes(const char *dir_path, int depth)
@@ -153,8 +166,9 @@ bool orb_platform_fs_sim_resolve_path(const char *vpath, char *out, size_t out_c
     return map_path(vpath, out, out_cap);
 }
 
-bool orb_platform_fs_init(void)
+bool orb_platform_fs_init_with_policy(bool allow_format)
 {
+    s_last_allow_format = allow_format;
     if (!s_available) {
         s_ready = false;
         return false;
@@ -164,6 +178,11 @@ bool orb_platform_fs_init(void)
     mkdir_p(s_root);
     s_ready = dir_exists(s_root);
     return s_ready;
+}
+
+bool orb_platform_fs_init(void)
+{
+    return orb_platform_fs_init_with_policy(false);
 }
 
 static bool ensure_ready(void)
@@ -217,6 +236,10 @@ size_t orb_platform_fs_read(orb_fs_file_t *f, void *buf, size_t len)
 size_t orb_platform_fs_write(orb_fs_file_t *f, const void *buf, size_t len)
 {
     if (!f || !f->fp || !buf || len == 0 || !s_available) return 0;
+    if (s_write_fail) {
+        errno = EIO;
+        return 0;
+    }
     if (s_quota_bytes > 0) {
         fflush(f->fp);
         uint64_t used = sum_dir_bytes(s_root, 0);

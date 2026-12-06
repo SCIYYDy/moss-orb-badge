@@ -27,29 +27,162 @@ extern "C" {
 /** Maximum HTTP redirects followed by OTA manifest/package downloads. */
 #define ORB_OTA_MAX_REDIRECTS          5u
 
+/** Max length for user-configured manifest URLs stored in NVS/UI. */
+#define ORB_OTA_CONFIG_URL_MAX         240u
+
+/** Max length for server-issued HTTP 3xx redirect Location URLs (e.g. GitHub/S3 signed URLs). */
+#define ORB_OTA_REDIRECT_URL_MAX       2048u
+
+/**
+ * OTA transaction protocol version supported by this running firmware:
+ *   - v1 (legacy / pre-rollback-backup): app-only OTA allowed; combined app+assets forbidden.
+ *   - v2 (current): atomic slot-bound combined OTA with backup & readback-verified APPLYING.
+ */
+#define ORB_OTA_TXN_PROTOCOL_VERSION       2u
+#define ORB_OTA_COMBO_MIN_PROTOCOL_VERSION 2u
+
+/** Opaque exclusive OTA transaction handle (0 = invalid). */
+typedef uint32_t orb_ota_txn_handle_t;
+#define ORB_OTA_TXN_HANDLE_INVALID     0u
+
+/** Unified OTA exclusive ownership state. */
+typedef enum {
+    ORB_OTA_OWNER_NONE         = 0,
+    ORB_OTA_OWNER_MANUAL       = 1,
+    ORB_OTA_OWNER_ONLINE       = 2,
+    ORB_OTA_OWNER_READY_REBOOT = 3,
+    ORB_OTA_OWNER_REBOOTING    = 4,
+    ORB_OTA_OWNER_RESETTING    = 5,
+} orb_ota_owner_t;
+
+/** Return the OTA transaction protocol version supported by the running firmware (2). */
+uint32_t orb_ota_get_txn_protocol_version(void);
+
+/** Return current OTA transaction owner kind. */
+orb_ota_owner_t orb_ota_get_owner(void);
+
+/**
+ * Handle-scoped manual streaming OTA APIs (acquire unified exclusive ownership
+ * on begin, validate handle on write/end/abort, transition to READY_REBOOT on commit).
+ */
+int orb_ota_stream_begin_ex(orb_ota_target_t target,
+                            size_t total_size,
+                            const char *expected_sha256,
+                            const char *expected_version,
+                            orb_ota_txn_handle_t *out_handle,
+                            char *err_buf,
+                            size_t err_sz);
+
+int orb_ota_stream_write_ex(orb_ota_txn_handle_t handle,
+                            const uint8_t *data,
+                            size_t len,
+                            char *err_buf,
+                            size_t err_sz);
+
+int orb_ota_stream_end_ex(orb_ota_txn_handle_t handle,
+                          char *out_new_version,
+                          size_t ver_sz,
+                          char *out_sha256,
+                          size_t sha_sz,
+                          char *err_buf,
+                          size_t err_sz);
+
+void orb_ota_stream_abort_ex(orb_ota_txn_handle_t handle);
+
 /**
  * Return true iff an OTA transaction is fully committed and ready for reboot
- * (state == ORB_OTA_STATE_READY_REBOOT, reboot_required == true, no active
- * stream or online download worker).
+ * (owner == READY_REBOOT, state == ORB_OTA_STATE_READY_REBOOT, reboot_required == true,
+ * no active stream or online worker, not already rebooting).
  */
 bool orb_ota_can_reboot(void);
 
 /**
- * Validate a custom OTA manifest/download URL against protocol & syntax policy:
- *   - Firmware: strictly https://, non-empty host, no control/whitespace chars, < 240 chars.
+ * Atomically check READY_REBOOT ownership, transition owner to REBOOTING, and
+ * schedule device reboot after `delay_ms`. Returns false if not ready to reboot.
+ */
+bool orb_ota_commit_reboot(uint32_t delay_ms);
+
+/**
+ * Explicitly and safely cancel a committed READY_REBOOT OTA transaction (reverts
+ * boot partition back to running slot, clears NVS transaction blob & staged files,
+ * and releases ownership back to NONE). Returns false if reboot already started or
+ * active online/manual transaction cannot be cancelled cleanly.
+ */
+bool orb_ota_cancel_pending(void);
+
+/**
+ * Stop/cancel any active OTA worker or manual stream and wait up to `timeout_ms`
+ * for the worker thread to exit before factory reset wipes persistent storage.
+ * Returns true once no OTA worker/stream is active.
+ */
+bool orb_ota_quiesce_for_reset(uint32_t timeout_ms);
+
+/**
+ * Validate a user-configured OTA manifest/download URL (< ORB_OTA_CONFIG_URL_MAX):
+ *   - Firmware: strictly https://, non-empty host, no control/whitespace chars.
  *   - Simulator: https:// or loopback http:// (127.0.0.1 / localhost / [::1]) for offline tests.
  */
 bool orb_ota_is_url_allowed(const char *url);
 
 /**
- * Factory-reset all OTA-owned persistent state:
- *   - Aborts any active stream
+ * Validate a server-issued HTTP 3xx redirect target URL (< ORB_OTA_REDIRECT_URL_MAX):
+ * enforces the same per-hop HTTPS / syntax policy with a signed-URL-safe length cap (2 KiB).
+ */
+bool orb_ota_is_redirect_url_allowed(const char *url);
+
+/**
+ * Factory-reset all OTA-owned persistent state under unified ownership coordination:
+ *   - Cancels & waits for any active online worker; aborts active manual stream;
+ *     reverts any READY_REBOOT boot partition switch back to running slot
  *   - Removes staged & backup assets files under /media/
- *   - Erases all OTA KV keys (custom manifest URL, pending transaction metadata)
+ *   - Erases all OTA KV keys (custom manifest URL, atomic txn blob & legacy keys)
+ *     verifying ORB_KV_NOT_FOUND (treating KV I/O errors as failure)
  *   - Clears cached manifest and resets runtime OTA status to IDLE
  * Returns true iff all OTA keys and staging files are verified absent.
  */
 bool orb_ota_factory_reset(void);
+
+/* ---- Non-destructive /media mount policy (implemented in orb_hal_fs.c & sim_fs.c) ---- */
+
+/**
+ * Mount `/media` with explicit format policy:
+ *   - Always attempts non-destructive mount (`format_if_mount_failed = false`) first.
+ *   - Only formats if `allow_format == true` (permitted solely when NVS confirms
+ *     no active OTA transaction and no NVS I/O error, protecting recovery backups).
+ */
+bool orb_platform_fs_init_with_policy(bool allow_format);
+
+/* ---- Factory-Reset Web/System Write-Freeze & Generation Epoch Coordinator ---- */
+
+/**
+ * Engage factory-reset mutation freeze and monotonically bump the reset epoch.
+ * All Web/OTA mutating entrypoints reject new requests while frozen, and any
+ * already-validated in-flight request (e.g. /api/setup/key awaiting /v1/models)
+ * fails its commit epoch check before mutating NVS or /media.
+ */
+uint32_t orb_reset_barrier_begin(void);
+
+/**
+ * Release the freeze flag (e.g. if factory reset fails so user may retry, or
+ * between simulator tests). The bumped epoch is never decremented.
+ */
+void orb_reset_barrier_end(void);
+
+/** Return true if factory-reset mutation freeze is currently engaged. */
+bool orb_reset_barrier_active(void);
+
+/** Return current monotonic factory-reset generation epoch. */
+uint32_t orb_reset_barrier_epoch(void);
+
+/**
+ * Enter a tracked mutating commit critical section iff freeze is NOT active and
+ * current epoch == `expected_epoch`. Must be paired with `orb_reset_writer_leave()`.
+ */
+bool orb_reset_writer_try_enter(uint32_t expected_epoch);
+void orb_reset_writer_leave(void);
+
+/** Wait up to `timeout_ms` for all active tracked writers to exit commit sections. */
+bool orb_reset_barrier_wait_quiesce(uint32_t timeout_ms);
 
 #ifndef ESP_PLATFORM
 /**
@@ -66,6 +199,21 @@ typedef enum {
     /** Cut power MID-WRITE while restoring old assets backup on rolled-back boot (one-shot). */
     SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_RESTORE,
 } sim_ota_fault_t;
+
+/** Simulator KV fault-injection modes (implemented in sim/src/sim_platform.c). */
+typedef enum {
+    SIM_KV_FAULT_NONE      = 0,
+    SIM_KV_FAULT_READ_IO   = 1,
+    SIM_KV_FAULT_WRITE_IO  = 2,
+    SIM_KV_FAULT_COMMIT_IO = 3,
+} sim_kv_fault_t;
+
+/** Inject KV read/write/commit I/O errors in simulator (`fail_ops < 0` = persistent). */
+void sim_kv_test_set_fault(sim_kv_fault_t fault, const char *key_filter,
+                           int skip_ops, int fail_ops);
+
+/** Override simulated running firmware OTA transaction protocol version (0 = default 2). */
+void sim_ota_test_set_txn_protocol_version(uint32_t proto_ver);
 
 /** Reset simulated OTA slots, installed assets partition, KV transaction, and counters. */
 void sim_ota_test_reset(const char *initial_version,
@@ -94,10 +242,13 @@ bool sim_ota_test_inspect_assets_partition(uint32_t *out_format_ver,
  */
 void sim_ota_test_simulate_boot(void);
 
-/** Direct access to simulated FS quota/availability for Blocker 4 & pre-reclaim tests. */
+/** Direct access to simulated FS quota/availability & mount-policy inspection for tests. */
 void sim_fs_set_available(bool available);
 void sim_fs_set_quota(uint64_t total_bytes); /* 0 = default 6.5 MiB */
 bool sim_fs_get_space(uint64_t *out_total, uint64_t *out_free);
+bool sim_fs_get_last_allow_format(void);
+void sim_fs_set_write_fail(bool fail);
+void sim_web_test_set_preverify_cap(size_t max_bytes); /* 0 = default 3 MiB */
 #endif
 
 #ifdef __cplusplus
