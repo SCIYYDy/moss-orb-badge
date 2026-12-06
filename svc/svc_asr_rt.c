@@ -17,6 +17,7 @@
 
 #define ASR_RT_MAX_TRACKED_SEGS 32
 #define ASR_RT_CTRL_FIFO_CAP    8U
+#define ASR_RT_AUDIO_FIFO_CAP   64U
 
 typedef enum {
     ASR_CTRL_KIND_NONE = 0,
@@ -28,6 +29,12 @@ typedef struct {
     asr_ctrl_kind_t kind;
     size_t          len;
 } asr_ctrl_tx_t;
+
+typedef struct {
+    uint32_t seq;
+    size_t   pcm_bytes;
+    size_t   wire_len;
+} asr_audio_tx_t;
 
 typedef struct {
     bool     used;
@@ -62,6 +69,11 @@ struct svc_asr_rt {
     asr_ctrl_tx_t        ctrl_fifo[ASR_RT_CTRL_FIFO_CAP];
     size_t               ctrl_head;
     size_t               ctrl_count;
+    uint32_t             audio_next_seq;
+    asr_audio_tx_t       audio_fifo[ASR_RT_AUDIO_FIFO_CAP];
+    size_t               audio_head;
+    size_t               audio_count;
+    size_t               audio_dropped_bytes;
     uint32_t             event_seq;
 
     char   session_id[96];
@@ -116,6 +128,26 @@ static void asr_ctrl_remove_seq_locked(svc_asr_rt_t *asr, uint32_t seq)
         asr->ctrl_fifo[dst] = asr->ctrl_fifo[src];
     }
     asr->ctrl_count--;
+}
+
+static void asr_audio_remove_seq_locked(svc_asr_rt_t *asr, uint32_t seq)
+{
+    if (!asr || asr->audio_count == 0) return;
+    size_t found = asr->audio_count;
+    for (size_t i = 0; i < asr->audio_count; i++) {
+        size_t idx = (asr->audio_head + i) % ASR_RT_AUDIO_FIFO_CAP;
+        if (asr->audio_fifo[idx].seq == seq) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= asr->audio_count) return;
+    for (size_t i = found; i + 1U < asr->audio_count; i++) {
+        size_t dst = (asr->audio_head + i) % ASR_RT_AUDIO_FIFO_CAP;
+        size_t src = (asr->audio_head + i + 1U) % ASR_RT_AUDIO_FIFO_CAP;
+        asr->audio_fifo[dst] = asr->audio_fifo[src];
+    }
+    asr->audio_count--;
 }
 
 static asr_seg_track_t *asr_find_or_alloc_seg(svc_asr_rt_t *asr, const char *segment_id)
@@ -188,12 +220,44 @@ static int send_audio_chunk(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
                      (unsigned)next_seq, b64);
     int rc = ORB_NET_ERR_IO;
     if (n > 0 && (size_t)n < json_cap) {
+        size_t wire_len = (size_t)n;
+
+        /* Register audio receipt slot BEFORE orb_ws_send_text_ex so synchronous or
+         * preemptive TX callbacks always find the exact raw PCM byte count. */
+        asr_lock(asr);
+        if (asr->closed || !asr->ws) {
+            asr_unlock(asr);
+            orb_net_free(b64);
+            orb_net_free(json);
+            return ORB_NET_ERR_CLOSED;
+        }
+        if (asr->audio_count >= ASR_RT_AUDIO_FIFO_CAP) {
+            asr_unlock(asr);
+            orb_net_free(b64);
+            orb_net_free(json);
+            return ORB_NET_ERR_QUEUE_FULL;
+        }
+        uint32_t aseq = ++asr->audio_next_seq;
+        size_t slot = (asr->audio_head + asr->audio_count) % ASR_RT_AUDIO_FIFO_CAP;
+        asr->audio_fifo[slot].seq = aseq;
+        asr->audio_fifo[slot].pcm_bytes = len;
+        asr->audio_fifo[slot].wire_len = wire_len;
+        asr->audio_count++;
+        asr_unlock(asr);
+
         /* Base64 ASR audio is a TEXT wire frame, but MUST use ORB_WS_TX_AUDIO so it
          * cannot consume the FIFO quota reserved for ORB_WS_TX_CONTROL (session.stop). */
-        rc = orb_ws_send_text_ex(asr->ws, json, (size_t)n, ORB_WS_TX_AUDIO);
-    }
-    if (rc == ORB_NET_OK) {
-        asr->event_seq = next_seq;
+        rc = orb_ws_send_text_ex(asr->ws, json, wire_len, ORB_WS_TX_AUDIO);
+
+        asr_lock(asr);
+        if (rc == ORB_NET_OK) {
+            asr->event_seq = next_seq;
+        } else {
+            /* Enqueue rejected (e.g. QUEUE_FULL/CLOSED): roll back pending receipt slot
+             * so caller retains the frame without false drop accounting. */
+            asr_audio_remove_seq_locked(asr, aseq);
+        }
+        asr_unlock(asr);
     }
 
     orb_net_free(b64);
@@ -338,6 +402,34 @@ static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_
 void svc_asr_rt_handle_tx_result(svc_asr_rt_t *asr, const orb_ws_tx_result_t *res)
 {
     if (!asr || !res) return;
+
+    if (res->tx_class == ORB_WS_TX_AUDIO) {
+        size_t drop_pcm_bytes = 0;
+        void (*drop_cb)(size_t, void *) = NULL;
+        void *drop_ud = NULL;
+
+        asr_lock(asr);
+        if (asr->audio_count > 0) {
+            asr_audio_tx_t head = asr->audio_fifo[asr->audio_head];
+            if (!res->binary && res->len == head.wire_len) {
+                asr->audio_head = (asr->audio_head + 1U) % ASR_RT_AUDIO_FIFO_CAP;
+                asr->audio_count--;
+                if (res->outcome != ORB_WS_TX_OUTCOME_SENT) {
+                    drop_pcm_bytes = head.pcm_bytes;
+                    asr->audio_dropped_bytes += drop_pcm_bytes;
+                    drop_cb = asr->cbs.on_audio_drop;
+                    drop_ud = asr->user_data;
+                }
+            }
+        }
+        asr_unlock(asr);
+
+        if (drop_pcm_bytes > 0 && drop_cb) {
+            drop_cb(drop_pcm_bytes, drop_ud);
+        }
+        return;
+    }
+
     if (res->tx_class != ORB_WS_TX_CONTROL) return;
 
     bool notify_err = false;
@@ -612,6 +704,34 @@ void svc_asr_rt_destroy(svc_asr_rt_t *asr)
         orb_ws_destroy(asr->ws);
         asr->ws = NULL;
     }
+
+    /* After orb_ws_destroy() joins all WS TX/RX tasks, no further TX receipts can arrive.
+     * Settle any remaining unconfirmed audio frames in audio_fifo plus any unflushed tail
+     * PCM still staged in pcm_buf so close/reconnect teardown never drops audio silently. */
+    size_t unsent_pcm = 0;
+    void (*drop_cb)(size_t, void *) = NULL;
+    void *drop_ud = NULL;
+    asr_lock(asr);
+    while (asr->audio_count > 0) {
+        unsent_pcm += asr->audio_fifo[asr->audio_head].pcm_bytes;
+        asr->audio_head = (asr->audio_head + 1U) % ASR_RT_AUDIO_FIFO_CAP;
+        asr->audio_count--;
+    }
+    if (asr->pcm_len > 0) {
+        unsent_pcm += asr->pcm_len;
+        asr->pcm_len = 0;
+    }
+    if (unsent_pcm > 0) {
+        asr->audio_dropped_bytes += unsent_pcm;
+        drop_cb = asr->cbs.on_audio_drop;
+        drop_ud = asr->user_data;
+    }
+    asr_unlock(asr);
+
+    if (unsent_pcm > 0 && drop_cb) {
+        drop_cb(unsent_pcm, drop_ud);
+    }
+
 #ifdef ESP_PLATFORM
     if (asr->mu) {
         vSemaphoreDelete(asr->mu);
@@ -665,4 +785,14 @@ bool svc_asr_rt_is_closed(const svc_asr_rt_t *asr)
     bool cl = m->closed;
     asr_unlock(m);
     return cl;
+}
+
+size_t svc_asr_rt_dropped_audio_bytes(const svc_asr_rt_t *asr)
+{
+    if (!asr) return 0;
+    svc_asr_rt_t *m = (svc_asr_rt_t *)asr;
+    asr_lock(m);
+    size_t dropped = m->audio_dropped_bytes;
+    asr_unlock(m);
+    return dropped;
 }

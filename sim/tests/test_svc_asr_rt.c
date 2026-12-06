@@ -40,6 +40,8 @@ typedef struct {
     int    completed_seg_count;
     double completed_dur_s;
     int    error_count;
+    int    audio_drop_events;
+    size_t audio_drop_bytes;
 } asr_obs_t;
 
 static seg_obs_t *obs_find_seg(asr_obs_t *o, const char *seg_id, bool create)
@@ -109,6 +111,13 @@ static void obs_on_error(const char *code, const char *msg, void *ud)
     (void)msg;
     asr_obs_t *o = (asr_obs_t *)ud;
     o->error_count++;
+}
+
+static void obs_on_audio_drop(size_t dropped_pcm_bytes, void *ud)
+{
+    asr_obs_t *o = (asr_obs_t *)ud;
+    o->audio_drop_events++;
+    o->audio_drop_bytes += dropped_pcm_bytes;
 }
 
 static void assert_session_stop_json_no_event_id(const char *json_str)
@@ -499,6 +508,7 @@ static void test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close(v
     svc_asr_rt_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
     cfg.cbs.on_error = obs_on_error;
+    cfg.cbs.on_audio_drop = obs_on_audio_drop;
     cfg.user_data = &obs;
 
     svc_asr_rt_t *asr = svc_asr_rt_start(&cfg);
@@ -512,10 +522,13 @@ static void test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close(v
     ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
     ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
 
-    /* Failing the queued AUDIO frame MUST NOT affect session.stop ENQUEUED state */
+    /* Failing the queued AUDIO frame MUST account dropped PCM bytes without corrupting session.stop state */
     ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, true), 1);
     ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
     ORB_TEST_EQ_INT(obs.error_count, 0);
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 1);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, SVC_ASR_RT_CHUNK_BYTES);
+    ORB_TEST_EQ_INT(svc_asr_rt_dropped_audio_bytes(asr), SVC_ASR_RT_CHUNK_BYTES);
 
     /* Mismatched-length control receipt MUST NOT match or corrupt session.stop state */
     orb_ws_tx_result_t bogus = {
@@ -560,6 +573,75 @@ static void test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close(v
     ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_ERR_CLOSED);
 
     svc_asr_rt_destroy(asr);
+    mock_net_reset();
+}
+
+static void test_asr_audio_tx_receipt_failed_dropped_and_destroy_settlement(void)
+{
+    uint8_t chunk[SVC_ASR_RT_CHUNK_BYTES];
+    memset(chunk, 0x5A, sizeof(chunk));
+
+    /* A. SENT = 0 drop, FAILED = exact PCM bytes, QUEUE_FULL rollback = 0 drop,
+     *    close DROPPED = exact remaining queued PCM bytes (no double count on destroy) */
+    mock_net_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    asr_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    svc_asr_rt_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cbs.on_error = obs_on_error;
+    cfg.cbs.on_audio_drop = obs_on_audio_drop;
+    cfg.user_data = &obs;
+
+    svc_asr_rt_t *asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+
+    /* Transient QUEUE_FULL rejection must NOT count as a dropped audio frame */
+    mock_ws_set_fail_next_audio(1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 0);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 0);
+    ORB_TEST_EQ_INT(svc_asr_rt_dropped_audio_bytes(asr), 0);
+
+    /* Enqueue 3 full chunks (3 * 1600 B): #1 SENT, #2 FAILED, #3 DROPPED on WS close */
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 3);
+
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, false), 1); /* #1 SENT */
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 0);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 0);
+
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, true), 1); /* #2 FAILED -> +1600 B */
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 1);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 1600);
+    ORB_TEST_EQ_INT(svc_asr_rt_dropped_audio_bytes(asr), 1600);
+
+    /* #3 still queued when socket closes -> DROPPED receipt accounts +1600 B */
+    mock_ws_emit_closed(1006, "reset");
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 2);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 3200);
+    ORB_TEST_EQ_INT(svc_asr_rt_dropped_audio_bytes(asr), 3200);
+
+    /* Destroy must NOT double-count frames already accounted via TX receipts */
+    svc_asr_rt_destroy(asr);
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 2);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 3200);
+
+    /* B. Destroy settles unconfirmed queued FIFO audio + unflushed partial tail PCM */
+    mock_net_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    memset(&obs, 0, sizeof(obs));
+    asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, 500), ORB_NET_OK);
+    /* Still unconfirmed in FIFO (1600 B) + staged tail (500 B), no close event yet */
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 0);
+    svc_asr_rt_destroy(asr);
+    ORB_TEST_EQ_INT(obs.audio_drop_events, 1);
+    ORB_TEST_EQ_INT(obs.audio_drop_bytes, 2100);
     mock_net_reset();
 }
 
@@ -766,6 +848,7 @@ int main(void)
     ORB_TEST_RUN(test_asr_backpressure_tail_and_stop_retry_and_control_quota);
     ORB_TEST_RUN(test_asr_stop_preemptive_tx_failure_not_overwritten);
     ORB_TEST_RUN(test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close);
+    ORB_TEST_RUN(test_asr_audio_tx_receipt_failed_dropped_and_destroy_settlement);
     ORB_TEST_RUN(test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipts);
     ORB_TEST_SUMMARY("test_svc_asr_rt");
 }

@@ -49,6 +49,12 @@ typedef struct {
     void (*on_completed)(int segment_count, double duration_s, void *user_data);
     void (*on_error)(const char *code, const char *message, void *user_data);
     void (*on_closed)(uint16_t close_code, const char *reason, void *user_data);
+    /**
+     * Optional: invoked when already-accepted PCM bytes fail wire write, are
+     * dropped from the WS TX FIFO on close, or remain unsent (queued or staged
+     * in the 50 ms tail buffer) when the ASR handle is destroyed.
+     */
+    void (*on_audio_drop)(size_t dropped_pcm_bytes, void *user_data);
 } svc_asr_rt_callbacks_t;
 
 typedef struct {
@@ -95,6 +101,9 @@ svc_asr_stop_state_t svc_asr_rt_stop_state(const svc_asr_rt_t *asr);
 
 /** Returns true once the underlying WebSocket connection has closed. */
 bool svc_asr_rt_is_closed(const svc_asr_rt_t *asr);
+
+/** Returns cumulative raw PCM bytes lost on WS TX failure/drop/teardown (thread-safe). */
+size_t svc_asr_rt_dropped_audio_bytes(const svc_asr_rt_t *asr);
 
 #ifdef __cplusplus
 }

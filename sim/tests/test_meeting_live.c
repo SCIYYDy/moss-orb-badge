@@ -385,6 +385,7 @@ void   orb_meeting_live_test_stop_and_summarize(const char *api_key,
 bool   orb_meeting_live_test_asr_dropped(void);
 size_t orb_meeting_live_test_uplink_count(void);
 void   orb_meeting_live_test_get_stats(orb_meeting_live_stats_t *out);
+void   orb_meeting_live_test_reconnect_drop(const char *api_key);
 
 /* ---- Platform, UI & LLM Spies ---- */
 
@@ -879,11 +880,154 @@ static void test_meeting_stop_wire_failure_retries_and_disconnect_exits_promptly
     mock_net_reset();
 }
 
+/* ---- Test 4: R10 Blocker 3 — WS audio DROPPED / FAILED / teardown / reconnect marks meeting gap ---- */
+static void test_meeting_ws_dropped_and_failed_audio_marks_gap_and_summary(void)
+{
+    int16_t frame[800];
+    memset(frame, 0x33, sizeof(frame));
+    orb_meeting_live_stats_t st;
+
+    /* Subcase A (Reviewer exact probe): 1 queued 1600 B frame dropped on WS close ->
+     * dropped_audio_bytes == 1600, UI drop hint pushed, transcript & Markdown contain gap marker */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 2.0, "断线前正常转写的会议内容。");
+
+    orb_meeting_live_test_push_mic_pcm(frame, 800);
+    orb_meeting_live_test_drain_once();
+    ORB_TEST_EQ_INT(orb_meeting_live_test_uplink_count(), 0);
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 1);
+
+    mock_ws_emit_closed(1006, "peer reset");
+    ORB_TEST_CHECK(orb_meeting_live_test_asr_dropped());
+
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 1600);
+    ORB_TEST_EQ_INT(st.dropped_audio_frames, 1);
+    ORB_TEST_EQ_INT(st.drop_gap_count, 1);
+    ORB_TEST_CHECK(s_ui_drop_pushes >= 1);
+
+    s_llm_canned_md = "# 断线复验纪要\n\n## 会议要点\n\n- 已核实 WS 丢帧计入缺口\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-06 22:00", "20261206-220000");
+
+    /* Destroy after DROPPED receipt MUST NOT double-count */
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 1600);
+    ORB_TEST_CHECK(strstr(s_llm_seen_transcript, "录音遗漏") != NULL);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏标记") != NULL);
+    ORB_TEST_CHECK(strstr(s_written_md, "遗漏时段") != NULL);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+
+    /* Subcase B: WS wire write FAILED for 1 queued 1600 B frame (while another is SENT) ->
+     * dropped_audio_bytes == 1600, gap marker written into Markdown */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 2.0, "写失败测试会议内容。");
+
+    orb_meeting_live_test_push_mic_pcm(frame, 800);
+    orb_meeting_live_test_push_mic_pcm(frame, 800);
+    orb_meeting_live_test_drain_once();
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 2);
+
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, false), 1); /* frame #1 SENT -> 0 drop */
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 0);
+
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, true), 1); /* frame #2 FAILED -> 1600 B drop */
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 1600);
+    ORB_TEST_EQ_INT(st.drop_gap_count, 1);
+    ORB_TEST_CHECK(s_ui_drop_pushes >= 1);
+
+    mock_ws_enable_fifo_quota(false, 48, 32);
+    emit_asr_completed(1, 3.0);
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-06 22:05", "20261206-220500");
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 1600);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏标记") != NULL);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+
+    /* Subcase C: teardown settles unsent queued FIFO audio (1600 B) + unflushed tail PCM (600 B) */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 2.0, "停录清算残留音频测试。");
+
+    orb_meeting_live_test_push_mic_pcm(frame, 800); /* 1600 B queued in WS FIFO */
+    orb_meeting_live_test_push_mic_pcm(frame, 300); /* 600 B staged in asr->pcm_buf */
+    orb_meeting_live_test_drain_once();
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 1);
+
+    /* Stop without draining the queued FIFO frame: close/destroy must settle all 2200 B */
+    mock_ws_enable_fifo_quota(false, 48, 32);
+    emit_asr_completed(1, 3.0);
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-06 22:10", "20261206-221000");
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 2200);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏标记") != NULL);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+
+    /* Subcase D: reconnect destroys old ASR handle carrying unconfirmed 1600 B + 400 B tail ->
+     * accounts 2000 B before opening new session, and subsequent frames send cleanly with no extra drop */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 1.5, "重连前段。");
+
+    orb_meeting_live_test_push_mic_pcm(frame, 800); /* 1600 B queued in FIFO */
+    orb_meeting_live_test_push_mic_pcm(frame, 200); /* 400 B staged in asr->pcm_buf */
+    orb_meeting_live_test_drain_once();
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 1);
+
+    /* Simulate reconnect destroying old ASR handle and opening a fresh session */
+    orb_meeting_live_test_reconnect_drop("test-key");
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 2000);
+    ORB_TEST_CHECK(s_ui_drop_pushes >= 1);
+
+    /* New session sends & completes cleanly without adding extra drop bytes */
+    emit_asr_session_created();
+    mock_ws_enable_fifo_quota(false, 48, 32);
+    orb_meeting_live_test_push_mic_pcm(frame, 800);
+    orb_meeting_live_test_drain_once();
+    emit_asr_segment_done("seg_0002", "S01", 0.0, 1.5, "重连后恢复正常。");
+    emit_asr_completed(1, 1.5);
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-06 22:15", "20261206-221500");
+
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 2000);
+    ORB_TEST_CHECK(strstr(s_llm_seen_transcript, "录音遗漏") != NULL);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏标记") != NULL);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+
+    orb_meeting_live_test_reset();
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_meeting_transient_queue_full_preserves_both_frames_in_order);
     ORB_TEST_RUN(test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_summary_gap);
     ORB_TEST_RUN(test_meeting_stop_wire_failure_retries_and_disconnect_exits_promptly);
+    ORB_TEST_RUN(test_meeting_ws_dropped_and_failed_audio_marks_gap_and_summary);
     ORB_TEST_SUMMARY("test_meeting_live");
 }
 #endif /* ORB_TEST_SIM_NET_WS */

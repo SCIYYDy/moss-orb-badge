@@ -97,6 +97,7 @@ typedef struct {
     /* Active session state (worker thread + ASR callbacks) */
     atomic_uint   active_gen;
     atomic_bool   recording;
+    atomic_bool   aborting;
     bool          mic_started;
     svc_asr_rt_t *asr;
     atomic_uint   asr_epoch;
@@ -877,13 +878,8 @@ static void transcript_append_raw_locked(const char *line)
     s_mtg.transcript[s_mtg.transcript_len] = '\0';
 }
 
-static void mtg_account_pending_drops(bool force_ui)
+static void mtg_record_dropped_audio_bytes(uint64_t delta_b, bool force_ui, bool is_ws_tx_drop)
 {
-    lock_uplink();
-    uint64_t delta_b = s_mtg.uplink_pending_drop_b;
-    s_mtg.uplink_pending_drop_b = 0;
-    unlock_uplink();
-
     if (delta_b == 0) return;
 
     uint64_t now = orb_net_now_ms();
@@ -908,19 +904,23 @@ static void mtg_account_pending_drops(bool force_ui)
 
     if (s_mtg.drop_gap_stored > 0 && now >= s_mtg.last_drop_record_ms &&
         (now - s_mtg.last_drop_record_ms) <= 2000ULL) {
-        s_mtg.drop_gaps[s_mtg.drop_gap_stored - 1U].dropped_bytes += (uint32_t)delta_b;
+        uint64_t gsum = (uint64_t)s_mtg.drop_gaps[s_mtg.drop_gap_stored - 1U].dropped_bytes + delta_b;
+        s_mtg.drop_gaps[s_mtg.drop_gap_stored - 1U].dropped_bytes =
+            (gsum > UINT32_MAX) ? UINT32_MAX : (uint32_t)gsum;
     } else {
         s_mtg.drop_gap_count++;
         if (s_mtg.drop_gap_stored < MTG_MAX_DROP_GAPS) {
             s_mtg.drop_gaps[s_mtg.drop_gap_stored].start_rel_ms = cur_rel_ms;
-            s_mtg.drop_gaps[s_mtg.drop_gap_stored].dropped_bytes = (uint32_t)delta_b;
+            s_mtg.drop_gaps[s_mtg.drop_gap_stored].dropped_bytes =
+                (delta_b > UINT32_MAX) ? UINT32_MAX : (uint32_t)delta_b;
             s_mtg.drop_gap_stored++;
         }
         uint32_t s_total = cur_rel_ms / 1000U;
         char gap_line[128];
         snprintf(gap_line, sizeof(gap_line),
-                 "[录音遗漏 %02u:%02u 缓冲超限，部分语音未录入]\n",
-                 (unsigned)(s_total / 60U), (unsigned)(s_total % 60U));
+                 "[录音遗漏 %02u:%02u %s，部分语音未录入]\n",
+                 (unsigned)(s_total / 60U), (unsigned)(s_total % 60U),
+                 is_ws_tx_drop ? "网络中断" : "缓冲超限");
         transcript_append_raw_locked(gap_line);
     }
     s_mtg.last_drop_record_ms = now;
@@ -935,19 +935,34 @@ static void mtg_account_pending_drops(bool force_ui)
     unlock_data();
 
     lock_cmd();
-    s_mtg.stats.dropped_audio_bytes  = total_bytes;
-    s_mtg.stats.dropped_audio_frames = total_frames;
-    s_mtg.stats.dropped_audio_ms     = total_ms;
-    s_mtg.stats.drop_gap_count       = gap_count;
+    if (total_bytes >= s_mtg.stats.dropped_audio_bytes) {
+        s_mtg.stats.dropped_audio_bytes  = total_bytes;
+        s_mtg.stats.dropped_audio_frames = total_frames;
+        s_mtg.stats.dropped_audio_ms     = total_ms;
+    }
+    if (gap_count > s_mtg.stats.drop_gap_count) {
+        s_mtg.stats.drop_gap_count = gap_count;
+    }
     unlock_cmd();
 
-    MTG_LOGW("t=+%ums uplink ring overflow: +%u B (total=%u B / %u frames / %u ms, gaps=%u)",
-             cur_rel_ms, (unsigned)delta_b, (unsigned)total_bytes,
+    MTG_LOGW("t=+%ums %s audio loss: +%u B (total=%u B / %u frames / %u ms, gaps=%u)",
+             cur_rel_ms, is_ws_tx_drop ? "ws tx" : "uplink ring",
+             (unsigned)delta_b, (unsigned)total_bytes,
              (unsigned)total_frames, (unsigned)total_ms, (unsigned)gap_count);
 
     if (should_push_ui && atomic_load(&s_mtg.recording)) {
         post_audio_drop(atomic_load(&s_mtg.active_gen), total_frames, total_ms);
     }
+}
+
+static void mtg_account_pending_drops(bool force_ui)
+{
+    lock_uplink();
+    uint64_t delta_b = s_mtg.uplink_pending_drop_b;
+    s_mtg.uplink_pending_drop_b = 0;
+    unlock_uplink();
+
+    mtg_record_dropped_audio_bytes(delta_b, force_ui, false);
 }
 
 static void mtg_account_remaining_ring_as_dropped(void)
@@ -1274,6 +1289,13 @@ static void on_asr_closed(uint16_t code, const char *reason, void *ud)
     }
 }
 
+static void on_asr_audio_drop(size_t dropped_pcm_bytes, void *ud)
+{
+    (void)ud;
+    if (dropped_pcm_bytes == 0 || atomic_load(&s_mtg.aborting)) return;
+    mtg_record_dropped_audio_bytes((uint64_t)dropped_pcm_bytes, false, true);
+}
+
 /* ---- LLM Streaming Collector ---- */
 
 typedef struct {
@@ -1334,7 +1356,7 @@ static void append_summary_gap_notice(md_buf_t *md)
     char note[512];
     int pos = snprintf(note, sizeof(note),
                        "\n\n## 录音遗漏标记\n\n"
-                       "- 录音缓冲超限，累计遗漏 %.1f 秒语音（%u 次，%u 段），对应时段内容可能不完整。\n",
+                       "- 录音缓冲超限或网络中断，累计遗漏 %.1f 秒语音（%u 次，%u 段），对应时段内容可能不完整。\n",
                        drop_sec, (unsigned)gap_count, (unsigned)drop_frames);
     if (pos < 0) return;
     if ((size_t)pos < sizeof(note) && gap_stored > 0) {
@@ -1385,6 +1407,7 @@ static svc_asr_rt_t *open_asr_session(const char *api_key)
     cfg.cbs.on_completed   = on_asr_completed;
     cfg.cbs.on_error       = on_asr_error;
     cfg.cbs.on_closed      = on_asr_closed;
+    cfg.cbs.on_audio_drop  = on_asr_audio_drop;
     cfg.user_data          = &s_mtg;
     return svc_asr_rt_start(&cfg);
 }
@@ -1414,6 +1437,7 @@ static void build_note_url(const char *note_id, char *out, size_t out_cap)
 
 static void worker_abort_recording(void)
 {
+    atomic_store(&s_mtg.aborting, true);
     atomic_store(&s_mtg.recording, false);
     s_mtg.reconnecting = false;
     if (s_mtg.mic_started) {
@@ -1425,6 +1449,7 @@ static void worker_abort_recording(void)
         svc_asr_rt_destroy(s_mtg.asr);
         s_mtg.asr = NULL;
     }
+    atomic_store(&s_mtg.aborting, false);
 }
 
 static void worker_start_recording(uint32_t gen, const char *api_key)
@@ -2154,5 +2179,19 @@ void orb_meeting_live_test_get_stats(orb_meeting_live_stats_t *out)
     lock_cmd();
     *out = s_mtg.stats;
     unlock_cmd();
+}
+
+void orb_meeting_live_test_reconnect_drop(const char *api_key)
+{
+    if (s_mtg.asr) {
+        svc_asr_rt_destroy(s_mtg.asr);
+        s_mtg.asr = NULL;
+    }
+    atomic_store(&s_mtg.asr_dropped, false);
+    atomic_fetch_add(&s_mtg.asr_epoch, 1u);
+    s_mtg.reconnecting = false;
+    if (api_key && api_key[0] != '\0') {
+        s_mtg.asr = open_asr_session(api_key);
+    }
 }
 #endif /* ORB_MEETING_LIVE_TESTING */
