@@ -307,10 +307,11 @@ void app_main(void)
         return;
     }
 
-    if (orb_platform_fs_init()) {
+    /* Inspect OTA transaction BEFORE mounting /media so an active recovery backup
+     * is never formatted away, and propagate mount / persistence failures to self-test. */
+    (void)orb_ota_apply_pending_assets_on_boot();
+    if (orb_platform_fs_is_ready()) {
         (void)mkdir("/media/notes", 0755);
-        /* Apply any verified staged assets.bin BEFORE mmap'ing 'assets' partition */
-        (void)orb_ota_apply_pending_assets_on_boot();
     } else {
         ESP_LOGW(TAG, "orb_platform_fs_init failed; /media unavailable");
     }

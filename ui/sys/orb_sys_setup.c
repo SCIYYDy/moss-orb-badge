@@ -1,5 +1,6 @@
 #include "orb_sys_setup.h"
 #include "orb_sys_prov.h"
+#include "orb_ota_ext.h"
 #include "apps/settings/orb_settings.h"
 #include "orb_feedback.h"
 #include "orb_platform.h"
@@ -10,7 +11,18 @@
 
 #include "lvgl.h"
 
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#else
+#include <errno.h>
+#include <pthread.h>
+#include <time.h>
+#endif
+
 #include <ctype.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -42,6 +54,135 @@ typedef struct {
 } sys_setup_ctx_t;
 
 static sys_setup_ctx_t s_sys;
+
+/* ============================================================================
+ * Factory-Reset Mutation Freeze & Generation Epoch Coordinator
+ * ============================================================================ */
+
+#ifdef ESP_PLATFORM
+static StaticSemaphore_t s_reset_mu_buf;
+static SemaphoreHandle_t s_reset_mu = NULL;
+#else
+static pthread_mutex_t   s_reset_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t    s_reset_cv = PTHREAD_COND_INITIALIZER;
+#endif
+static bool              s_reset_freeze         = false;
+static uint32_t          s_reset_epoch          = 1u;
+static int               s_reset_active_writers = 0;
+
+static void reset_lock(void)
+{
+#ifdef ESP_PLATFORM
+    if (!s_reset_mu) {
+        s_reset_mu = xSemaphoreCreateMutexStatic(&s_reset_mu_buf);
+    }
+    if (s_reset_mu) xSemaphoreTake(s_reset_mu, portMAX_DELAY);
+#else
+    pthread_mutex_lock(&s_reset_mu);
+#endif
+}
+
+static void reset_unlock(void)
+{
+#ifdef ESP_PLATFORM
+    if (s_reset_mu) xSemaphoreGive(s_reset_mu);
+#else
+    pthread_mutex_unlock(&s_reset_mu);
+#endif
+}
+
+uint32_t orb_reset_barrier_begin(void)
+{
+    reset_lock();
+    s_reset_freeze = true;
+    s_reset_epoch++;
+    if (s_reset_epoch == 0u) s_reset_epoch = 1u;
+    uint32_t ep = s_reset_epoch;
+    reset_unlock();
+    return ep;
+}
+
+void orb_reset_barrier_end(void)
+{
+    reset_lock();
+    s_reset_freeze = false;
+    reset_unlock();
+}
+
+bool orb_reset_barrier_active(void)
+{
+    reset_lock();
+    bool active = s_reset_freeze;
+    reset_unlock();
+    return active;
+}
+
+uint32_t orb_reset_barrier_epoch(void)
+{
+    reset_lock();
+    uint32_t ep = s_reset_epoch;
+    reset_unlock();
+    return ep;
+}
+
+bool orb_reset_writer_try_enter(uint32_t expected_epoch)
+{
+    reset_lock();
+    bool ok = (!s_reset_freeze && s_reset_epoch == expected_epoch);
+    if (ok) {
+        s_reset_active_writers++;
+    }
+    reset_unlock();
+    return ok;
+}
+
+void orb_reset_writer_leave(void)
+{
+    reset_lock();
+    if (s_reset_active_writers > 0) {
+        s_reset_active_writers--;
+    }
+#ifndef ESP_PLATFORM
+    if (s_reset_active_writers == 0) {
+        pthread_cond_broadcast(&s_reset_cv);
+    }
+#endif
+    reset_unlock();
+}
+
+bool orb_reset_barrier_wait_quiesce(uint32_t timeout_ms)
+{
+#ifdef ESP_PLATFORM
+    uint32_t waited = 0;
+    while (true) {
+        reset_lock();
+        bool done = (s_reset_active_writers == 0);
+        reset_unlock();
+        if (done) return true;
+        if (waited >= timeout_ms) return false;
+        uint32_t step = (timeout_ms - waited > 10u) ? 10u : (timeout_ms - waited);
+        vTaskDelay(pdMS_TO_TICKS(step));
+        waited += step;
+    }
+#else
+    struct timespec dl;
+    clock_gettime(CLOCK_REALTIME, &dl);
+    dl.tv_sec  += (time_t)(timeout_ms / 1000u);
+    dl.tv_nsec += (long)((timeout_ms % 1000u) * 1000000L);
+    if (dl.tv_nsec >= 1000000000L) {
+        dl.tv_sec += 1;
+        dl.tv_nsec -= 1000000000L;
+    }
+    reset_lock();
+    while (s_reset_active_writers > 0) {
+        int rc = pthread_cond_timedwait(&s_reset_cv, &s_reset_mu, &dl);
+        if (rc == ETIMEDOUT) break;
+    }
+    bool done = (s_reset_active_writers == 0);
+    reset_unlock();
+    return done;
+#endif
+}
 
 /* ============================================================================
  * Shared MOSS API Key Masking & Non-Billing Validation (GET /v1/models)

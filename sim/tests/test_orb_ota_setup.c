@@ -692,7 +692,7 @@ static void test_setup_and_ota_http_e2e(void)
                           bad_man_body, strlen(bad_man_body), resp, sizeof(resp));
     CHECK(st == 502 && strstr(resp, "manifest_check_failed") != NULL);
 
-    /* 12. Online manifest check & apply end-to-end */
+    /* 12. READY_REBOOT lock blocks new online OTA until reboot or explicit cancel */
     char good_man_body[256];
     snprintf(good_man_body, sizeof(good_man_body),
              "{\"manifest_url\":\"http://127.0.0.1:%u/manifest.json\"}",
@@ -701,6 +701,13 @@ static void test_setup_and_ota_http_e2e(void)
                           good_man_body, strlen(good_man_body), resp, sizeof(resp));
     CHECK(st == 200 && strstr(resp, "\"version\":\"v0.9.0-test\"") != NULL);
 
+    st = http_raw_request(port, "POST", "/api/ota/apply", hdrs,
+                          good_man_body, strlen(good_man_body), resp, sizeof(resp));
+    CHECK(st == 409 && orb_ota_get_owner() == ORB_OTA_OWNER_READY_REBOOT);
+    CHECK(orb_ota_cancel_pending());
+    CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_NONE);
+
+    /* Online manifest apply end-to-end after explicit safe cancel */
     st = http_raw_request(port, "POST", "/api/ota/apply", hdrs,
                           good_man_body, strlen(good_man_body), resp, sizeof(resp));
     CHECK(st == 202 && strstr(resp, "\"status\":\"started\"") != NULL);

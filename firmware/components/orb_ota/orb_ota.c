@@ -24,6 +24,9 @@
 #include "mbedtls/sha256.h"
 
 #include <ctype.h>
+#include <errno.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,6 +36,9 @@ static const char *TAG = "orb_ota";
 
 /* NVS keys (all <= 15 chars per ESP-IDF NVS key length limit) */
 #define OTA_KV_MANIFEST_URL   "ota_manifest"
+/* Unified atomic transaction record blob (single nvs_set_blob + nvs_commit) */
+#define OTA_KV_TXN_BLOB       "ota_txn"
+/* Legacy individual transaction keys cleaned up on commit / factory reset */
 #define OTA_KV_TXN_STATE      "ota_txn_st"
 #define OTA_KV_TXN_SLOT       "ota_txn_slot"
 #define OTA_KV_TXN_PREV       "ota_txn_prev"
@@ -45,7 +51,6 @@ static const char *TAG = "orb_ota";
 #define OTA_KV_TXN_BAK_SHA    "ota_txn_bsha"
 #define OTA_KV_TXN_BAK_SIZE   "ota_txn_bsz"
 #define OTA_KV_TXN_BAK_VER    "ota_txn_bver"
-/* Legacy keys cleaned up on commit / factory reset */
 #define OTA_KV_LEGACY_PEND    "ota_as_pend"
 #define OTA_KV_LEGACY_SHA     "ota_as_sha"
 #define OTA_KV_LEGACY_VER     "ota_as_ver"
@@ -56,6 +61,31 @@ typedef enum {
     OTA_TXN_APPLYING        = 2,
     OTA_TXN_APPLIED_PEND_OK = 3,
 } ota_txn_state_t;
+
+#define OTA_TXN_REC_MAGIC     0x4F54584Eu /* "OTXN" */
+#define OTA_TXN_REC_VER       ORB_OTA_TXN_PROTOCOL_VERSION
+#define OTA_TXN_FLAG_HAS_APP  (1u << 0)
+#define OTA_TXN_FLAG_HAS_AS   (1u << 1)
+#define OTA_TXN_FLAG_HAS_BAK  (1u << 2)
+
+/* 168-byte self-checksumming OTA transaction record stored in one atomic NVS blob. */
+typedef struct {
+    uint32_t magic;
+    uint32_t proto_ver;
+    uint32_t state;
+    uint32_t flags;
+    char     target_slot[16];
+    char     prev_slot[16];
+    uint8_t  app_sha[32];
+    uint32_t app_size;
+    uint8_t  assets_sha[32];
+    uint32_t assets_res_ver;
+    uint32_t assets_crc32;
+    uint8_t  bak_sha[32];
+    uint32_t bak_size;
+    uint32_t bak_ver;
+    uint32_t crc32;
+} ota_txn_record_t;
 
 #define OTA_EXPECTED_PROJECT   "orb_badge"
 #define OTA_ESP32S3_CHIP_ID    0x0009u
@@ -72,15 +102,25 @@ typedef enum {
 #define OTA_COMBO_MARGIN_BYTES (96u * 1024u)
 
 static SemaphoreHandle_t     s_mu = NULL;
+static StaticSemaphore_t     s_online_done_sem_buf;
+static SemaphoreHandle_t     s_online_done_sem = NULL;
 static bool                  s_inited = false;
 static orb_ota_status_t      s_status;
 static orb_ota_manifest_t    s_last_manifest;
 static bool                  s_has_last_manifest = false;
 static orb_ota_progress_cb_t s_prog_cb = NULL;
 static void                 *s_prog_ud = NULL;
+static orb_ota_owner_t       s_owner = ORB_OTA_OWNER_NONE;
+static orb_ota_txn_handle_t  s_txn_handle = ORB_OTA_TXN_HANDLE_INVALID;
+static orb_ota_txn_handle_t  s_manual_handle = ORB_OTA_TXN_HANDLE_INVALID;
+static uint32_t              s_next_handle_seq = 1u;
+static bool                  s_ready_boot_switched = false;
+static bool                  s_ready_has_assets = false;
 static bool                  s_online_running = false;
 static bool                  s_reboot_scheduled = false;
+static atomic_bool           s_cancel_requested = false;
 static bool                  s_boot_assets_apply_failed = false;
+static bool                  s_boot_media_mount_failed = false;
 
 /* Combined online OTA transaction staging context */
 typedef struct {
@@ -98,9 +138,10 @@ typedef struct {
 
 static ota_combo_ctx_t s_combo;
 
-/* Active streaming OTA session state (single writer guarded by s_mu) */
+/* Active streaming OTA session state (single writer guarded by s_mu + owner_handle) */
 typedef struct {
     bool                   active;
+    orb_ota_txn_handle_t   owner_handle;
     bool                   defer_commit; /* True during combined OTA assets phase */
     orb_ota_target_t       target;
     size_t                 expected_size;
@@ -237,32 +278,60 @@ static void set_status_locked(orb_ota_state_t st, uint8_t pct,
     emit_progress_locked();
 }
 
+static orb_ota_txn_handle_t alloc_handle_locked(void)
+{
+    uint32_t h = s_next_handle_seq++;
+    if (h == ORB_OTA_TXN_HANDLE_INVALID) {
+        h = s_next_handle_seq++;
+    }
+    return h;
+}
+
+static bool hex64_to_bytes(const char *hex, uint8_t out[32])
+{
+    if (!hex || strlen(hex) != 64 || !out) return false;
+    for (int i = 0; i < 32; i++) {
+        int hi = hex[i * 2];
+        int lo = hex[i * 2 + 1];
+        if (!isxdigit((unsigned char)hi) || !isxdigit((unsigned char)lo)) return false;
+        hi = isdigit((unsigned char)hi) ? (hi - '0') : (tolower((unsigned char)hi) - 'a' + 10);
+        lo = isdigit((unsigned char)lo) ? (lo - '0') : (tolower((unsigned char)lo) - 'a' + 10);
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return true;
+}
+
 static bool kv_erase_i32_checked(const char *key)
 {
+    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
+    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) return false;
     int32_t v = 0;
-    if (!orb_platform_kv_get_i32(key, &v)) {
-        (void)orb_platform_kv_erase(key);
-        return !orb_platform_kv_get_i32(key, &v);
-    }
-    bool ok = orb_platform_kv_erase(key);
-    return ok && !orb_platform_kv_get_i32(key, &v);
+    return orb_platform_kv_get_i32_ex(key, &v) == ORB_KV_NOT_FOUND;
 }
 
 static bool kv_erase_str_checked(const char *key)
 {
-    char tmp[256];
-    if (!orb_platform_kv_get_str(key, tmp, sizeof(tmp))) {
-        (void)orb_platform_kv_erase(key);
-        return !orb_platform_kv_get_str(key, tmp, sizeof(tmp));
-    }
-    bool ok = orb_platform_kv_erase(key);
+    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
+    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) return false;
+    char tmp[8];
+    orb_kv_err_t gr = orb_platform_kv_get_str_ex(key, tmp, sizeof(tmp));
     memset(tmp, 0, sizeof(tmp));
-    return ok && !orb_platform_kv_get_str(key, tmp, sizeof(tmp));
+    return gr == ORB_KV_NOT_FOUND;
+}
+
+static bool kv_erase_blob_checked(const char *key)
+{
+    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
+    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) return false;
+    uint8_t probe[1];
+    size_t sz = sizeof(probe);
+    return orb_platform_kv_get_blob_ex(key, probe, &sz) == ORB_KV_NOT_FOUND;
 }
 
 static bool clear_txn_kv_checked(void)
 {
     bool ok = true;
+    ok &= kv_erase_blob_checked(OTA_KV_TXN_BLOB);
     ok &= kv_erase_i32_checked(OTA_KV_TXN_STATE);
     ok &= kv_erase_str_checked(OTA_KV_TXN_SLOT);
     ok &= kv_erase_str_checked(OTA_KV_TXN_PREV);
@@ -281,14 +350,65 @@ static bool clear_txn_kv_checked(void)
     return ok;
 }
 
+static bool txn_save_and_verify(const ota_txn_record_t *rec)
+{
+    if (!rec) return false;
+    ota_txn_record_t copy = *rec;
+    copy.magic     = OTA_TXN_REC_MAGIC;
+    copy.proto_ver = OTA_TXN_REC_VER;
+    copy.crc32     = orb_media_crc32(&copy, offsetof(ota_txn_record_t, crc32));
+
+    if (orb_platform_kv_set_blob_ex(OTA_KV_TXN_BLOB, &copy, sizeof(copy)) != ORB_KV_OK) {
+        return false;
+    }
+
+    /* Mandatory readback check to prove persistence before destructive Flash erase */
+    ota_txn_record_t rb;
+    size_t rb_sz = sizeof(rb);
+    if (orb_platform_kv_get_blob_ex(OTA_KV_TXN_BLOB, &rb, &rb_sz) != ORB_KV_OK ||
+        rb_sz != sizeof(rb) ||
+        memcmp(&rb, &copy, sizeof(copy)) != 0) {
+        return false;
+    }
+    return true;
+}
+
+static bool txn_load(ota_txn_record_t *out, bool *out_io_err)
+{
+    if (out_io_err) *out_io_err = false;
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+
+    size_t sz = sizeof(*out);
+    orb_kv_err_t rc = orb_platform_kv_get_blob_ex(OTA_KV_TXN_BLOB, out, &sz);
+    if (rc == ORB_KV_NOT_FOUND) {
+        return false;
+    }
+    if (rc != ORB_KV_OK) {
+        if (out_io_err) *out_io_err = true;
+        return false;
+    }
+    uint32_t calc_crc = orb_media_crc32(out, offsetof(ota_txn_record_t, crc32));
+    if (sz != sizeof(*out) ||
+        out->magic != OTA_TXN_REC_MAGIC ||
+        out->proto_ver != OTA_TXN_REC_VER ||
+        out->crc32 != calc_crc) {
+        ESP_LOGE(TAG, "Corrupted OTA transaction blob in NVS");
+        memset(out, 0, sizeof(*out));
+        if (out_io_err) *out_io_err = true;
+        return false;
+    }
+    return true;
+}
+
 /* ---- URL & Redirect Validation Policy ---- */
 
-bool orb_ota_is_url_allowed(const char *url)
+static bool is_url_allowed_with_limit(const char *url, size_t max_len)
 {
     if (!url || url[0] == '\0') return false;
     size_t len = strlen(url);
-    if (len < 10 || len >= 240) return false;
-    /* Firmware strictly requires HTTPS for OTA manifests and downloads */
+    if (len < 10 || len >= max_len) return false;
+    /* Firmware strictly requires HTTPS for OTA manifests, packages, and redirects */
     if (strncmp(url, "https://", 8) != 0) return false;
     const char *host = url + 8;
     if (host[0] == '\0' || host[0] == '/' || host[0] == ':' || host[0] == '.') {
@@ -299,6 +419,16 @@ bool orb_ota_is_url_allowed(const char *url)
         if (c <= 0x20u || c >= 0x7Fu) return false;
     }
     return true;
+}
+
+bool orb_ota_is_url_allowed(const char *url)
+{
+    return is_url_allowed_with_limit(url, ORB_OTA_CONFIG_URL_MAX);
+}
+
+bool orb_ota_is_redirect_url_allowed(const char *url)
+{
+    return is_url_allowed_with_limit(url, ORB_OTA_REDIRECT_URL_MAX);
 }
 
 static bool resolve_and_validate_redirect(const char *cur_url, const char *location,
@@ -336,8 +466,8 @@ static bool resolve_and_validate_redirect(const char *cur_url, const char *locat
         out_url[llen] = '\0';
     }
 
-    /* Block any non-HTTPS redirect (prevents HTTPS -> HTTP downgrade or file://) */
-    return orb_ota_is_url_allowed(out_url);
+    /* Per-hop HTTPS validation with signed-URL-safe length cap (2 KiB) */
+    return orb_ota_is_redirect_url_allowed(out_url);
 }
 
 /* ---- ORBA Pack Inspection & Format/Resource Version Separation ---- */
@@ -984,14 +1114,51 @@ void orb_ota_get_status(orb_ota_status_t *out)
     unlock_ota();
 }
 
+static bool revert_boot_partition_to_running(void)
+{
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    if (!running) return false;
+    esp_err_t err = esp_ota_set_boot_partition(running);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "Failed reverting boot partition to %s: %s",
+                 running->label, esp_err_to_name(err));
+        return false;
+    }
+    return true;
+}
+
+static bool can_reboot_locked(void)
+{
+    return (s_owner == ORB_OTA_OWNER_READY_REBOOT) &&
+           (s_status.state == ORB_OTA_STATE_READY_REBOOT) &&
+           s_status.reboot_required &&
+           !s_online_running &&
+           !s_stream.active &&
+           !s_reboot_scheduled;
+}
+
+/* Forward declaration */
+static void stream_cleanup_locked(void);
+
+uint32_t orb_ota_get_txn_protocol_version(void)
+{
+    return ORB_OTA_TXN_PROTOCOL_VERSION;
+}
+
+orb_ota_owner_t orb_ota_get_owner(void)
+{
+    if (!s_inited) orb_ota_init();
+    lock_ota();
+    orb_ota_owner_t o = s_owner;
+    unlock_ota();
+    return o;
+}
+
 bool orb_ota_can_reboot(void)
 {
     if (!s_inited) orb_ota_init();
     lock_ota();
-    bool ok = (s_status.state == ORB_OTA_STATE_READY_REBOOT) &&
-              s_status.reboot_required &&
-              !s_online_running &&
-              !s_stream.active;
+    bool ok = can_reboot_locked();
     unlock_ota();
     return ok;
 }
@@ -1015,31 +1182,131 @@ void orb_ota_get_manifest_url(char *out, size_t out_sz)
 
 bool orb_ota_set_manifest_url(const char *url)
 {
+    if (orb_reset_barrier_active()) {
+        return false;
+    }
     if (!url || url[0] == '\0') {
         return kv_erase_str_checked(OTA_KV_MANIFEST_URL);
     }
     if (!orb_ota_is_url_allowed(url)) {
         return false;
     }
-    return orb_platform_kv_set_str(OTA_KV_MANIFEST_URL, url);
+    return orb_platform_kv_set_str_ex(OTA_KV_MANIFEST_URL, url) == ORB_KV_OK;
+}
+
+bool orb_ota_cancel_pending(void)
+{
+    if (!s_inited) orb_ota_init();
+    lock_ota();
+    if (s_owner == ORB_OTA_OWNER_NONE) {
+        unlock_ota();
+        return true;
+    }
+    if (s_owner != ORB_OTA_OWNER_READY_REBOOT || s_reboot_scheduled) {
+        unlock_ota();
+        return false;
+    }
+
+    bool ok = true;
+    if (s_ready_boot_switched) {
+        ok &= revert_boot_partition_to_running();
+    }
+    ok &= clear_txn_kv_checked();
+    if (orb_platform_fs_is_ready()) {
+        ok &= orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
+        ok &= orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+        if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
+            ok = false;
+        }
+    } else if (s_ready_has_assets) {
+        ok = false;
+    }
+
+    if (ok) {
+        s_owner               = ORB_OTA_OWNER_NONE;
+        s_txn_handle          = ORB_OTA_TXN_HANDLE_INVALID;
+        s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
+        s_ready_boot_switched = false;
+        s_ready_has_assets    = false;
+        s_status.reboot_required = false;
+        set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
+    }
+    unlock_ota();
+    return ok;
+}
+
+bool orb_ota_quiesce_for_reset(uint32_t timeout_ms)
+{
+    if (!s_inited) orb_ota_init();
+    lock_ota();
+    if (s_owner == ORB_OTA_OWNER_REBOOTING || s_reboot_scheduled) {
+        unlock_ota();
+        return false;
+    }
+
+    atomic_store(&s_cancel_requested, true);
+    if (s_owner == ORB_OTA_OWNER_MANUAL) {
+        stream_cleanup_locked();
+        s_owner         = ORB_OTA_OWNER_NONE;
+        s_txn_handle    = ORB_OTA_TXN_HANDLE_INVALID;
+        s_manual_handle = ORB_OTA_TXN_HANDLE_INVALID;
+    }
+
+    uint32_t waited = 0;
+    while (s_online_running && waited < timeout_ms) {
+        SemaphoreHandle_t sem = s_online_done_sem;
+        unlock_ota();
+        uint32_t step = (timeout_ms - waited > 100u) ? 100u : (timeout_ms - waited);
+        if (sem) {
+            (void)xSemaphoreTake(sem, pdMS_TO_TICKS(step));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(step));
+        }
+        waited += step;
+        lock_ota();
+    }
+
+    bool ok = (!s_online_running && !s_stream.active);
+    unlock_ota();
+    return ok;
 }
 
 bool orb_ota_factory_reset(void)
 {
-    orb_ota_stream_abort();
+    if (!s_inited) orb_ota_init();
+    if (!orb_ota_quiesce_for_reset(5000)) {
+        ESP_LOGE(TAG, "OTA worker failed to quiesce before factory reset");
+        return false;
+    }
 
     lock_ota();
-    s_has_last_manifest = false;
+    if (s_owner == ORB_OTA_OWNER_REBOOTING || s_reboot_scheduled ||
+        s_online_running || s_stream.active) {
+        unlock_ota();
+        return false;
+    }
+
+    bool revert_ok = true;
+    if (s_owner == ORB_OTA_OWNER_READY_REBOOT && s_ready_boot_switched) {
+        revert_ok = revert_boot_partition_to_running();
+    }
+
+    s_owner               = ORB_OTA_OWNER_RESETTING;
+    s_txn_handle          = ORB_OTA_TXN_HANDLE_INVALID;
+    s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
+    s_ready_boot_switched = false;
+    s_ready_has_assets    = false;
+    s_has_last_manifest   = false;
     memset(&s_last_manifest, 0, sizeof(s_last_manifest));
     memset(&s_combo, 0, sizeof(s_combo));
-    s_status.state = ORB_OTA_STATE_IDLE;
-    s_status.progress_pct = 0;
+    s_status.state           = ORB_OTA_STATE_IDLE;
+    s_status.progress_pct    = 0;
     s_status.reboot_required = false;
-    s_status.stage[0] = '\0';
-    s_status.error[0] = '\0';
+    s_status.stage[0]        = '\0';
+    s_status.error[0]        = '\0';
     unlock_ota();
 
-    bool ok = true;
+    bool ok = revert_ok;
     ok &= kv_erase_str_checked(OTA_KV_MANIFEST_URL);
     ok &= clear_txn_kv_checked();
 
@@ -1055,12 +1322,19 @@ bool orb_ota_factory_reset(void)
     } else {
         ok = false;
     }
+
+    lock_ota();
+    if (s_owner == ORB_OTA_OWNER_RESETTING) {
+        s_owner = ORB_OTA_OWNER_NONE;
+    }
+    atomic_store(&s_cancel_requested, false);
+    unlock_ota();
     return ok;
 }
 
 /* ---- Boot-Time Slot-Bound Transaction Apply & Old-Version Recovery ---- */
 
-static bool restore_assets_from_backup_on_boot(void)
+static bool restore_assets_from_backup_on_boot(const ota_txn_record_t *txn)
 {
     if (!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
         ESP_LOGW(TAG, "Rollback assets backup %s missing", ORB_OTA_ASSETS_BACKUP_PATH);
@@ -1071,10 +1345,15 @@ static bool restore_assets_from_backup_on_boot(void)
         return false;
     }
 
+    bool has_bsha = txn && ((txn->flags & OTA_TXN_FLAG_HAS_BAK) != 0);
     char expect_bsha[65] = "";
-    bool has_bsha = orb_platform_kv_get_str(OTA_KV_TXN_BAK_SHA, expect_bsha, sizeof(expect_bsha)) &&
-                    strlen(expect_bsha) == 64;
     if (has_bsha) {
+        if (txn->bak_size > 0 && bak_sz != (size_t)txn->bak_size) {
+            ESP_LOGE(TAG, "Backup assets size mismatch (%u != %u); cannot restore",
+                     (unsigned)bak_sz, (unsigned)txn->bak_size);
+            return false;
+        }
+        sha256_to_hex(txn->bak_sha, expect_bsha);
         char got_sha[65] = "";
         if (!compute_file_sha256(ORB_OTA_ASSETS_BACKUP_PATH, bak_sz, got_sha) ||
             strcmp(got_sha, expect_bsha) != 0) {
@@ -1104,7 +1383,31 @@ static bool restore_assets_from_backup_on_boot(void)
 bool orb_ota_apply_pending_assets_on_boot(void)
 {
     s_boot_assets_apply_failed = false;
-    if (!orb_platform_fs_init()) return false;
+    s_boot_media_mount_failed  = false;
+
+    /* 1. Read OTA transaction from NVS FIRST before touching /media so we NEVER
+     *    auto-format away a rollback backup when recovery or NVS error is present. */
+    bool kv_io_err = false;
+    ota_txn_record_t txn;
+    bool has_txn = txn_load(&txn, &kv_io_err);
+    ota_txn_state_t txn_st = has_txn ? (ota_txn_state_t)txn.state : OTA_TXN_NONE;
+
+    bool allow_format = (!kv_io_err && (!has_txn || txn_st == OTA_TXN_NONE));
+    if (!orb_platform_fs_init_with_policy(allow_format)) {
+        ESP_LOGE(TAG, "/media mount failed on boot (allow_format=%d, txn_st=%d, kv_io_err=%d)",
+                 (int)allow_format, (int)txn_st, (int)kv_io_err);
+        s_boot_media_mount_failed = true;
+        if (kv_io_err || txn_st != OTA_TXN_NONE) {
+            s_boot_assets_apply_failed = true;
+        }
+        return false;
+    }
+
+    if (kv_io_err) {
+        ESP_LOGE(TAG, "NVS OTA transaction read/CRC error on boot; failing self-test and preserving /media");
+        s_boot_assets_apply_failed = true;
+        return false;
+    }
 
     /* Clean any half-written temporary files */
     (void)orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
@@ -1121,10 +1424,6 @@ bool orb_ota_apply_pending_assets_on_boot(void)
         }
     }
 
-    int32_t txn_st_i = OTA_TXN_NONE;
-    (void)orb_platform_kv_get_i32(OTA_KV_TXN_STATE, &txn_st_i);
-    ota_txn_state_t txn_st = (ota_txn_state_t)txn_st_i;
-
     if (txn_st == OTA_TXN_NONE) {
         /* Discard any uncommitted/orphaned staged files left by an interrupted download */
         if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
@@ -1137,20 +1436,15 @@ bool orb_ota_apply_pending_assets_on_boot(void)
         return false;
     }
 
-    char txn_slot[16] = "";
-    char txn_prev[16] = "";
-    (void)orb_platform_kv_get_str(OTA_KV_TXN_SLOT, txn_slot, sizeof(txn_slot));
-    (void)orb_platform_kv_get_str(OTA_KV_TXN_PREV, txn_prev, sizeof(txn_prev));
+    bool on_target_slot = (run_slot[0] != '\0' && strcmp(run_slot, txn.target_slot) == 0);
+    bool slot_changed   = (txn.prev_slot[0] != '\0' && strcmp(txn.target_slot, txn.prev_slot) != 0);
 
-    bool on_target_slot = (run_slot[0] != '\0' && strcmp(run_slot, txn_slot) == 0);
-    bool slot_changed   = (txn_prev[0] != '\0' && strcmp(txn_slot, txn_prev) != 0);
-
-    /* Case 1: Booted into a DIFFERENT slot than txn_slot (never switched OR rolled back!) */
+    /* Case 1: Booted into a DIFFERENT slot than txn.target_slot (never switched OR rolled back!) */
     if (!on_target_slot) {
         if (txn_st == OTA_TXN_COMMITTED) {
-            /* New slot never reached APPLYING -> assets partition was never modified */
+            /* New slot never persisted APPLYING -> assets partition was never modified */
             ESP_LOGW(TAG, "Booted in %s (txn target=%s, state=COMMITTED); discarding unapplied staged assets",
-                     run_slot, txn_slot);
+                     run_slot, txn.target_slot);
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
@@ -1159,8 +1453,8 @@ bool orb_ota_apply_pending_assets_on_boot(void)
 
         /* txn_st == APPLYING or APPLIED_PEND_OK while running old slot -> RESTORE backup! */
         ESP_LOGW(TAG, "Detected rollback to %s (txn target=%s, state=%d); restoring previous assets",
-                 run_slot, txn_slot, (int)txn_st);
-        if (restore_assets_from_backup_on_boot()) {
+                 run_slot, txn.target_slot, (int)txn_st);
+        if (restore_assets_from_backup_on_boot(&txn)) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
@@ -1190,27 +1484,22 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     }
 
     /* Case 3: Running on target_slot with txn_st == COMMITTED or APPLYING */
-    char txn_asha[65] = "";
-    int32_t txn_asz = 0;
-    bool has_asha = orb_platform_kv_get_str(OTA_KV_TXN_APP_SHA, txn_asha, sizeof(txn_asha)) &&
-                    strlen(txn_asha) == 64;
-    (void)orb_platform_kv_get_i32(OTA_KV_TXN_APP_SIZE, &txn_asz);
-    if (has_asha) {
+    if ((txn.flags & OTA_TXN_FLAG_HAS_APP) != 0) {
+        char expect_asha[65] = "";
+        sha256_to_hex(txn.app_sha, expect_asha);
         char run_sha[65] = "";
-        if (!running || txn_asz <= 0 ||
-            !compute_partition_sha256(running, (size_t)txn_asz, run_sha) ||
-            strcmp(run_sha, txn_asha) != 0) {
+        if (!running || txn.app_size == 0 ||
+            !compute_partition_sha256(running, (size_t)txn.app_size, run_sha) ||
+            strcmp(run_sha, expect_asha) != 0) {
             ESP_LOGE(TAG, "Running app digest mismatch vs OTA transaction; aborting assets apply");
             s_boot_assets_apply_failed = true;
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            (void)clear_txn_kv_checked();
+            if (!is_pending_verify) (void)clear_txn_kv_checked();
             return false;
         }
     }
 
-    int32_t has_as = 0;
-    (void)orb_platform_kv_get_i32(OTA_KV_TXN_HAS_AS, &has_as);
-    if (!has_as) {
+    if ((txn.flags & OTA_TXN_FLAG_HAS_AS) == 0) {
         (void)clear_txn_kv_checked();
         return false;
     }
@@ -1225,15 +1514,7 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     }
 
     char expect_fsha[65] = "";
-    if (!orb_platform_kv_get_str(OTA_KV_TXN_AS_SHA, expect_fsha, sizeof(expect_fsha)) ||
-        strlen(expect_fsha) != 64) {
-        ESP_LOGE(TAG, "Transaction missing expected assets SHA256");
-        s_boot_assets_apply_failed = true;
-        orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-        if (!is_pending_verify) (void)clear_txn_kv_checked();
-        return false;
-    }
-
+    sha256_to_hex(txn.assets_sha, expect_fsha);
     char got_fsha[65] = "";
     if (!compute_file_sha256(ORB_OTA_ASSETS_STAGE_PATH, stage_sz, got_fsha) ||
         strcmp(got_fsha, expect_fsha) != 0) {
@@ -1244,16 +1525,10 @@ bool orb_ota_apply_pending_assets_on_boot(void)
         return false;
     }
 
-    int32_t expect_fver = 0, expect_fcrc = 0;
-    (void)orb_platform_kv_get_i32(OTA_KV_TXN_AS_VER, &expect_fver);
-    (void)orb_platform_kv_get_i32(OTA_KV_TXN_AS_CRC, &expect_fcrc);
-
     uint32_t new_fmt = 0, new_res = 0, new_crc = 0;
     char err[96] = "";
     if (!validate_orba_source(false, NULL, ORB_OTA_ASSETS_STAGE_PATH, stage_sz,
-                              expect_fver > 0 ? (uint32_t)expect_fver : 0u,
-                              0u,
-                              (uint32_t)expect_fcrc,
+                              txn.assets_res_ver, 0u, txn.assets_crc32,
                               &new_fmt, &new_res, &new_crc, err, sizeof(err))) {
         ESP_LOGE(TAG, "Staged assets ORBA invalid: %s", err);
         s_boot_assets_apply_failed = true;
@@ -1262,26 +1537,31 @@ bool orb_ota_apply_pending_assets_on_boot(void)
         return false;
     }
 
-    /* Before first erase of assets partition, back up existing valid assets for rollback */
-    if (txn_st == OTA_TXN_COMMITTED && slot_changed) {
-        uint32_t cur_fmt = 0, cur_res = 0, cur_crc = 0;
-        size_t cur_sz = 0;
-        if (inspect_installed_assets_partition(&cur_fmt, &cur_res, &cur_crc, &cur_sz)) {
-            char bak_sha[65] = "";
-            if (!backup_installed_assets_to_media(cur_sz, bak_sha)) {
-                ESP_LOGE(TAG, "Could not create rollback backup of old assets; aborting apply");
-                s_boot_assets_apply_failed = true;
-                return false;
+    /* Blocker 2: Back up old assets AND persist BOTH backup digest + APPLYING state in
+     * ONE atomic NVS blob commit with immediate readback BEFORE erasing Flash! */
+    if (txn_st == OTA_TXN_COMMITTED) {
+        if (slot_changed) {
+            uint32_t cur_fmt = 0, cur_res = 0, cur_crc = 0;
+            size_t cur_sz = 0;
+            if (inspect_installed_assets_partition(&cur_fmt, &cur_res, &cur_crc, &cur_sz)) {
+                char bak_sha_hex[65] = "";
+                if (!backup_installed_assets_to_media(cur_sz, bak_sha_hex) ||
+                    !hex64_to_bytes(bak_sha_hex, txn.bak_sha)) {
+                    ESP_LOGE(TAG, "Could not create rollback backup of old assets; aborting before erase");
+                    s_boot_assets_apply_failed = true;
+                    return false;
+                }
+                txn.bak_size = (uint32_t)cur_sz;
+                txn.bak_ver  = cur_res;
+                txn.flags   |= OTA_TXN_FLAG_HAS_BAK;
             }
-            orb_platform_kv_set_str(OTA_KV_TXN_BAK_SHA, bak_sha);
-            orb_platform_kv_set_i32(OTA_KV_TXN_BAK_SIZE, (int32_t)cur_sz);
-            orb_platform_kv_set_i32(OTA_KV_TXN_BAK_VER, (int32_t)cur_res);
         }
-    }
-
-    /* Mark APPLYING in NVS before erasing Flash so power-cut recovery always triggers */
-    if (txn_st != OTA_TXN_APPLYING) {
-        orb_platform_kv_set_i32(OTA_KV_TXN_STATE, OTA_TXN_APPLYING);
+        txn.state = OTA_TXN_APPLYING;
+        if (!txn_save_and_verify(&txn)) {
+            ESP_LOGE(TAG, "Failed persisting APPLYING + backup metadata to NVS; aborting BEFORE erasing Flash");
+            s_boot_assets_apply_failed = true;
+            return false;
+        }
     }
 
     ESP_LOGI(TAG, "Applying slot-bound assets for %s (%u B, res=v%u, crc=0x%08x)...",
@@ -1295,7 +1575,12 @@ bool orb_ota_apply_pending_assets_on_boot(void)
 
     if (is_pending_verify && slot_changed) {
         /* Keep backup until boot self-test confirms new app valid */
-        orb_platform_kv_set_i32(OTA_KV_TXN_STATE, OTA_TXN_APPLIED_PEND_OK);
+        txn.state = OTA_TXN_APPLIED_PEND_OK;
+        if (!txn_save_and_verify(&txn)) {
+            ESP_LOGE(TAG, "Failed persisting APPLIED_PEND_OK to NVS; failing self-test to keep rollback safe");
+            s_boot_assets_apply_failed = true;
+            return false;
+        }
         orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
     } else {
         /* Standalone assets update (same slot) or already confirmed app */
@@ -1329,7 +1614,17 @@ static void stream_cleanup_locked(void)
     if (orb_platform_fs_exists(OTA_ASSETS_STAGE_TMP)) {
         orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
     }
-    s_stream.active = false;
+    s_stream.active       = false;
+    s_stream.owner_handle = ORB_OTA_TXN_HANDLE_INVALID;
+}
+
+static void release_manual_owner_locked(orb_ota_txn_handle_t handle)
+{
+    if (s_owner == ORB_OTA_OWNER_MANUAL && s_txn_handle == handle) {
+        s_owner         = ORB_OTA_OWNER_NONE;
+        s_txn_handle    = ORB_OTA_TXN_HANDLE_INVALID;
+        s_manual_handle = ORB_OTA_TXN_HANDLE_INVALID;
+    }
 }
 
 static bool validate_app_header_locked(char *err_buf, size_t err_sz)
@@ -1402,34 +1697,37 @@ static bool validate_assets_header_prefix_locked(char *err_buf, size_t err_sz)
     return true;
 }
 
-static int stream_begin_internal(orb_ota_target_t target,
-                                 size_t total_size,
-                                 const char *expected_sha256,
-                                 const char *expected_version,
-                                 uint32_t expected_assets_res_ver,
-                                 uint32_t min_assets_res_ver,
-                                 uint32_t expected_assets_crc32,
-                                 bool defer_commit,
-                                 char *err_buf,
-                                 size_t err_sz)
+static int stream_begin_locked(orb_ota_txn_handle_t owner_handle,
+                               orb_ota_target_t target,
+                               size_t total_size,
+                               const char *expected_sha256,
+                               const char *expected_version,
+                               uint32_t expected_assets_res_ver,
+                               uint32_t min_assets_res_ver,
+                               uint32_t expected_assets_crc32,
+                               bool defer_commit,
+                               char *err_buf,
+                               size_t err_sz)
 {
-    if (!s_inited) orb_ota_init();
-    lock_ota();
-
-    if (s_stream.active) {
-        unlock_ota();
+    if (owner_handle == ORB_OTA_TXN_HANDLE_INVALID ||
+        s_txn_handle != owner_handle ||
+        s_stream.active) {
         set_err(err_buf, err_sz, "已有 OTA 任务在进行中");
+        return ORB_OTA_ERR_BUSY;
+    }
+    if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
+        set_err(err_buf, err_sz, "设备正在恢复出厂设置或已取消");
         return ORB_OTA_ERR_BUSY;
     }
 
     char norm_sha[65] = "";
     if (!normalize_hex64_required(expected_sha256, norm_sha)) {
-        unlock_ota();
         set_err(err_buf, err_sz, "缺少或无效的 SHA256 校验值");
         return ORB_OTA_ERR_INVALID;
     }
 
     memset(&s_stream, 0, sizeof(s_stream));
+    s_stream.owner_handle            = owner_handle;
     s_stream.target                  = target;
     s_stream.defer_commit            = defer_commit;
     s_stream.expected_size           = total_size;
@@ -1443,18 +1741,15 @@ static int stream_begin_internal(orb_ota_target_t target,
 
     if (target == ORB_OTA_TARGET_APP) {
         if (s_status.pending_verify) {
-            unlock_ota();
             set_err(err_buf, err_sz, "当前新固件尚未完成自检确认");
             return ORB_OTA_ERR_ROLLBACK_STATE;
         }
         const esp_partition_t *part = esp_ota_get_next_update_partition(NULL);
         if (!part) {
-            unlock_ota();
             set_err(err_buf, err_sz, "未找到可用的 OTA 分区");
             return ORB_OTA_ERR_IO;
         }
         if (total_size > 0 && total_size > part->size) {
-            unlock_ota();
             set_err(err_buf, err_sz, "固件超出 OTA 分区大小 (3.5 MB)");
             return ORB_OTA_ERR_SPACE;
         }
@@ -1463,7 +1758,6 @@ static int stream_begin_internal(orb_ota_target_t target,
         esp_err_t err = esp_ota_begin(part, erase_arg, &s_stream.ota_handle);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_begin(%s) failed: %s", part->label, esp_err_to_name(err));
-            unlock_ota();
             set_err(err_buf, err_sz, "初始化 OTA 分区失败");
             return ORB_OTA_ERR_IO;
         }
@@ -1474,7 +1768,6 @@ static int stream_begin_internal(orb_ota_target_t target,
             ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "assets");
         size_t max_sz = apart ? apart->size : (2u * 1024u * 1024u);
         if (total_size < 20u || total_size > max_sz) {
-            unlock_ota();
             set_err(err_buf, err_sz, "assets.bin 大小无效或超出 2 MB 分区");
             return ORB_OTA_ERR_SPACE;
         }
@@ -1485,7 +1778,6 @@ static int stream_begin_internal(orb_ota_target_t target,
         if (!orb_platform_fs_init() ||
             esp_vfs_fat_info(ORB_MEDIA_MOUNT_POINT, &total_b, &free_b) != ESP_OK ||
             total_b == 0) {
-            unlock_ota();
             set_err(err_buf, err_sz, "/media 持久暂存不可用，已保留原字库");
             return ORB_OTA_ERR_SPACE;
         }
@@ -1509,7 +1801,6 @@ static int stream_begin_internal(orb_ota_target_t target,
             /* Plenty of persistent space -> stream directly to /media/.ota_assets.tmp */
             s_stream.stage_fp = orb_platform_fs_open(OTA_ASSETS_STAGE_TMP, "wb");
             if (!s_stream.stage_fp) {
-                unlock_ota();
                 set_err(err_buf, err_sz, "无法创建 /media 暂存字库文件，已保留原字库");
                 return ORB_OTA_ERR_SPACE;
             }
@@ -1518,15 +1809,13 @@ static int stream_begin_internal(orb_ota_target_t target,
             size_t notes_bytes = 0;
             (void)orb_meeting_notes_total_bytes(NULL, &notes_bytes);
             if (free_b + (uint64_t)notes_bytes < need_b) {
-                unlock_ota();
                 set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库");
                 return ORB_OTA_ERR_SPACE;
             }
             /* Buffer in PSRAM purely for full SHA-256 + ORBA verification BEFORE trimming notes;
-             * once verified, we trim notes and persist to /media/.ota_assets.bin (NEVER direct flash). */
+             * once verified, we re-check reclaimable total and persist to /media (NEVER direct flash). */
             s_stream.verify_buf = (uint8_t *)orb_net_malloc(total_size);
             if (!s_stream.verify_buf) {
-                unlock_ota();
                 set_err(err_buf, err_sz, "/media 空间不足且校验缓冲不足，已保留原字库");
                 return ORB_OTA_ERR_SPACE;
             }
@@ -1536,7 +1825,6 @@ static int stream_begin_internal(orb_ota_target_t target,
                      (unsigned long long)free_b, (unsigned long long)need_b);
         }
     } else {
-        unlock_ota();
         set_err(err_buf, err_sz, "未知的 OTA 目标");
         return ORB_OTA_ERR_INVALID;
     }
@@ -1557,37 +1845,34 @@ static int stream_begin_internal(orb_ota_target_t target,
     set_status_locked(ORB_OTA_STATE_FLASHING, init_pct,
                       target == ORB_OTA_TARGET_APP ? "正在写入固件" : "正在接收字库",
                       NULL);
-    unlock_ota();
     return ORB_OTA_OK;
 }
 
-int orb_ota_stream_begin(orb_ota_target_t target,
-                         size_t total_size,
-                         const char *expected_sha256,
-                         const char *expected_version,
-                         char *err_buf,
-                         size_t err_sz)
-{
-    return stream_begin_internal(target, total_size, expected_sha256, expected_version,
-                                 0u, 0u, 0u, false, err_buf, err_sz);
-}
-
-int orb_ota_stream_write(const uint8_t *data, size_t len, char *err_buf, size_t err_sz)
+static int stream_write_locked(orb_ota_txn_handle_t handle,
+                               const uint8_t *data, size_t len,
+                               char *err_buf, size_t err_sz)
 {
     if (!data || len == 0) return ORB_OTA_OK;
 
-    lock_ota();
-    if (!s_stream.active) {
-        unlock_ota();
-        set_err(err_buf, err_sz, "OTA 会话未初始化");
-        return ORB_OTA_ERR_INVALID;
+    if (handle == ORB_OTA_TXN_HANDLE_INVALID ||
+        handle != s_txn_handle ||
+        !s_stream.active ||
+        s_stream.owner_handle != handle) {
+        set_err(err_buf, err_sz, (s_owner != ORB_OTA_OWNER_NONE) ? "OTA 句柄冲突或被占用" : "OTA 会话未初始化");
+        return (s_owner != ORB_OTA_OWNER_NONE) ? ORB_OTA_ERR_BUSY : ORB_OTA_ERR_INVALID;
+    }
+    if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
+        stream_cleanup_locked();
+        release_manual_owner_locked(handle);
+        set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
+        return ORB_OTA_ERR_BUSY;
     }
 
     if (s_stream.expected_size > 0 && s_stream.received + len > s_stream.expected_size) {
         stream_cleanup_locked();
+        release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "接收数据超出声明长度");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-        unlock_ota();
         return ORB_OTA_ERR_INVALID;
     }
 
@@ -1601,42 +1886,43 @@ int orb_ota_stream_write(const uint8_t *data, size_t len, char *err_buf, size_t 
     if (s_stream.target == ORB_OTA_TARGET_APP) {
         if (!validate_app_header_locked(err_buf, err_sz)) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "校验失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_HEADER;
         }
         esp_err_t err = esp_ota_write(s_stream.ota_handle, data, len);
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_write failed: %s", esp_err_to_name(err));
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "写入 OTA 分区失败");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_IO;
         }
     } else {
         if (!validate_assets_header_prefix_locked(err_buf, err_sz)) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "字库校验失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_ASSETS_CRC;
         }
         if (s_stream.verify_buf_mode) {
             if (s_stream.received + len > s_stream.verify_cap) {
                 stream_cleanup_locked();
+                release_manual_owner_locked(handle);
                 set_err(err_buf, err_sz, "assets 缓冲溢出");
                 set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-                unlock_ota();
                 return ORB_OTA_ERR_SPACE;
             }
             memcpy(s_stream.verify_buf + s_stream.received, data, len);
         } else {
             if (orb_platform_fs_write(s_stream.stage_fp, data, len) != len) {
+                int werr = errno;
                 stream_cleanup_locked();
+                release_manual_owner_locked(handle);
                 set_err(err_buf, err_sz, "写入暂存字库失败");
                 set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-                unlock_ota();
-                return ORB_OTA_ERR_IO;
+                return (werr == ENOSPC) ? ORB_OTA_ERR_SPACE : ORB_OTA_ERR_IO;
             }
         }
     }
@@ -1662,19 +1948,26 @@ int orb_ota_stream_write(const uint8_t *data, size_t len, char *err_buf, size_t 
         }
     }
 
-    unlock_ota();
     return ORB_OTA_OK;
 }
 
-int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
-                       char *out_sha256, size_t sha_sz,
-                       char *err_buf, size_t err_sz)
+static int stream_end_locked(orb_ota_txn_handle_t handle,
+                             char *out_new_version, size_t ver_sz,
+                             char *out_sha256, size_t sha_sz,
+                             char *err_buf, size_t err_sz)
 {
-    lock_ota();
-    if (!s_stream.active) {
-        unlock_ota();
-        set_err(err_buf, err_sz, "OTA 会话未初始化");
-        return ORB_OTA_ERR_INVALID;
+    if (handle == ORB_OTA_TXN_HANDLE_INVALID ||
+        handle != s_txn_handle ||
+        !s_stream.active ||
+        s_stream.owner_handle != handle) {
+        set_err(err_buf, err_sz, (s_owner != ORB_OTA_OWNER_NONE) ? "OTA 句柄冲突或被占用" : "OTA 会话未初始化");
+        return (s_owner != ORB_OTA_OWNER_NONE) ? ORB_OTA_ERR_BUSY : ORB_OTA_ERR_INVALID;
+    }
+    if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
+        stream_cleanup_locked();
+        release_manual_owner_locked(handle);
+        set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
+        return ORB_OTA_ERR_BUSY;
     }
 
     uint8_t verify_pct = s_combo.active
@@ -1685,9 +1978,9 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
 
     if (s_stream.expected_size > 0 && s_stream.received != s_stream.expected_size) {
         stream_cleanup_locked();
+        release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "传输不完整");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "校验失败", err_buf);
-        unlock_ota();
         return ORB_OTA_ERR_IO;
     }
 
@@ -1702,18 +1995,18 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
     if (s_stream.expected_sha256[0] == '\0' || strcmp(got_sha, s_stream.expected_sha256) != 0) {
         ESP_LOGE(TAG, "SHA256 mismatch: expected=%s got=%s", s_stream.expected_sha256, got_sha);
         stream_cleanup_locked();
+        release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "SHA256 校验失败");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "校验失败", err_buf);
-        unlock_ota();
         return ORB_OTA_ERR_SHA256;
     }
 
     if (s_stream.target == ORB_OTA_TARGET_APP) {
         if (!s_stream.hdr_checked) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "固件镜像过小或头无效");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "校验失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_HEADER;
         }
 
@@ -1722,37 +2015,51 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_end failed: %s", esp_err_to_name(err));
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "固件镜像完整性校验失败");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "校验失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_HEADER;
         }
 
-        /* Bind transaction metadata (target slot + both digests) BEFORE boot slot switch */
+        if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
+            stream_cleanup_locked();
+            release_manual_owner_locked(handle);
+            set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
+            return ORB_OTA_ERR_BUSY;
+        }
+
+        /* Bind transaction metadata (single atomic blob + readback check) BEFORE boot slot switch */
+        bool was_combo_assets = (s_owner == ORB_OTA_OWNER_ONLINE && s_combo.active && s_combo.has_assets);
         bool txn_kv_ok = true;
-        if (s_combo.active && s_combo.has_assets) {
+        if (was_combo_assets) {
             const esp_partition_t *running = esp_ota_get_running_partition();
             const char *prev_slot = running ? running->label : s_status.running_slot;
-            txn_kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_SLOT, s_stream.update_part->label);
-            txn_kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_PREV, prev_slot);
-            txn_kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_APP_SHA, got_sha);
-            txn_kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_APP_SIZE, (int32_t)s_stream.received);
-            txn_kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_AS_SHA, s_combo.assets_sha256);
-            txn_kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_AS_VER, (int32_t)s_combo.assets_res_ver);
-            txn_kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_AS_CRC, (int32_t)s_combo.assets_crc32);
-            txn_kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_HAS_AS, 1);
-            txn_kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_STATE, OTA_TXN_COMMITTED);
+            ota_txn_record_t rec;
+            memset(&rec, 0, sizeof(rec));
+            rec.state = OTA_TXN_COMMITTED;
+            rec.flags = OTA_TXN_FLAG_HAS_APP | OTA_TXN_FLAG_HAS_AS;
+            snprintf(rec.target_slot, sizeof(rec.target_slot), "%.15s", s_stream.update_part->label);
+            snprintf(rec.prev_slot, sizeof(rec.prev_slot), "%.15s", prev_slot);
+            memcpy(rec.app_sha, digest, 32);
+            rec.app_size = (uint32_t)s_stream.received;
+            if (!hex64_to_bytes(s_combo.assets_sha256, rec.assets_sha)) {
+                txn_kv_ok = false;
+            } else {
+                rec.assets_res_ver = s_combo.assets_res_ver;
+                rec.assets_crc32   = s_combo.assets_crc32;
+                txn_kv_ok = txn_save_and_verify(&rec);
+            }
         } else {
             /* App-only update: clear any old uncommitted assets txn */
-            (void)clear_txn_kv_checked();
+            txn_kv_ok = clear_txn_kv_checked();
         }
         if (!txn_kv_ok) {
             (void)clear_txn_kv_checked();
-            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+            if (was_combo_assets) orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "写入 OTA 事务状态失败");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "提交失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_IO;
         }
 
@@ -1760,13 +2067,13 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         if (err != ESP_OK) {
             ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
             (void)clear_txn_kv_checked();
-            if (s_combo.active && s_combo.has_assets) {
+            if (was_combo_assets) {
                 orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             }
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "切换启动分区失败");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "切换失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_IO;
         }
 
@@ -1777,18 +2084,21 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
             snprintf(out_sha256, sha_sz, "%s", got_sha);
         }
 
-        s_stream.active = false;
+        /* Lock unified ownership in READY_REBOOT until reboot or explicit safe cancel */
+        s_stream.active       = false;
+        s_stream.owner_handle = ORB_OTA_TXN_HANDLE_INVALID;
+        s_owner               = ORB_OTA_OWNER_READY_REBOOT;
+        s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
+        s_ready_boot_switched = true;
+        s_ready_has_assets    = was_combo_assets;
         s_status.reboot_required = true;
-        bool was_combo_assets = (s_combo.active && s_combo.has_assets);
         if (s_combo.active) {
             memset(&s_combo, 0, sizeof(s_combo));
-            s_online_running = false;
         }
         set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "完成 · 请重启", NULL);
         ESP_LOGI(TAG, "App OTA committed -> slot=%s version=%s sha256=%.16s... (combo_assets=%d)",
                  s_stream.update_part->label, s_stream.parsed_version, got_sha,
                  (int)was_combo_assets);
-        unlock_ota();
         return ORB_OTA_OK;
     }
 
@@ -1798,9 +2108,9 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         s_stream.stage_fp = NULL;
         if (!closed) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "落盘暂存字库失败");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_IO;
         }
     }
@@ -1814,18 +2124,33 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
                               &new_fmt, &new_res, &new_crc, err_buf, err_sz)) {
         bool ver_mismatch = (strstr(err_buf ? err_buf : "", "版本") != NULL);
         stream_cleanup_locked();
+        release_manual_owner_locked(handle);
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "字库校验失败", err_buf);
-        unlock_ota();
         return ver_mismatch ? ORB_OTA_ERR_VERSION_MATCH : ORB_OTA_ERR_ASSETS_CRC;
     }
 
-    /* If we pre-verified in PSRAM because /media was tight, ONLY NOW reclaim notes and persist to /media */
+    /* Tight /media space: re-check reclaimable total BEFORE deleting ANY notes! */
     if (s_stream.verify_buf_mode) {
         uint64_t total_b = 0, free_b = 0;
-        if (esp_vfs_fat_info(ORB_MEDIA_MOUNT_POINT, &total_b, &free_b) == ESP_OK &&
-            free_b < s_stream.required_media_bytes) {
-            size_t reclaimed = orb_meeting_notes_reclaim_bytes(
-                (size_t)(s_stream.required_media_bytes - free_b), NULL);
+        if (esp_vfs_fat_info(ORB_MEDIA_MOUNT_POINT, &total_b, &free_b) != ESP_OK || total_b == 0) {
+            stream_cleanup_locked();
+            release_manual_owner_locked(handle);
+            set_err(err_buf, err_sz, "/media 持久暂存不可用，已保留原字库与纪要");
+            set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
+            return ORB_OTA_ERR_SPACE;
+        }
+        if (free_b < s_stream.required_media_bytes) {
+            size_t notes_bytes = 0;
+            if (!orb_meeting_notes_total_bytes(NULL, &notes_bytes) ||
+                free_b + (uint64_t)notes_bytes < s_stream.required_media_bytes) {
+                stream_cleanup_locked();
+                release_manual_owner_locked(handle);
+                set_err(err_buf, err_sz, "/media 可回收空间不足，已保留原字库与纪要");
+                set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
+                return ORB_OTA_ERR_SPACE;
+            }
+            size_t need_reclaim = (size_t)(s_stream.required_media_bytes - free_b);
+            size_t reclaimed = orb_meeting_notes_reclaim_bytes(need_reclaim, NULL);
             ESP_LOGI(TAG, "Reclaimed %zu B old notes for verified assets staging", reclaimed);
             (void)esp_vfs_fat_info(ORB_MEDIA_MOUNT_POINT, &total_b, &free_b);
         }
@@ -1834,25 +2159,27 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
                                     : ((uint64_t)s_stream.received + 32768ULL);
         if (free_b < min_post_reclaim) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_SPACE;
         }
         orb_fs_file_t *fp = orb_platform_fs_open(OTA_ASSETS_STAGE_TMP, "wb");
         if (!fp) {
             stream_cleanup_locked();
-            set_err(err_buf, err_sz, "创建暂存字库文件失败");
+            release_manual_owner_locked(handle);
+            set_err(err_buf, err_sz, "创建暂存字库文件失败，已保留原字库");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-            unlock_ota();
             return ORB_OTA_ERR_IO;
         }
         size_t pos = 0;
         bool wok = true;
+        int werr = 0;
         while (pos < s_stream.received) {
             size_t chunk = s_stream.received - pos;
             if (chunk > OTA_IO_CHUNK_SIZE) chunk = OTA_IO_CHUNK_SIZE;
             if (orb_platform_fs_write(fp, s_stream.verify_buf + pos, chunk) != chunk) {
+                werr = errno;
                 wok = false;
                 break;
             }
@@ -1861,10 +2188,10 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         bool closed = orb_platform_fs_close(fp);
         if (!wok || !closed) {
             stream_cleanup_locked();
+            release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "写入 /media 暂存字库失败，已保留原字库");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-            unlock_ota();
-            return ORB_OTA_ERR_SPACE;
+            return (werr == ENOSPC) ? ORB_OTA_ERR_SPACE : ORB_OTA_ERR_IO;
         }
     }
 
@@ -1873,12 +2200,19 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         s_stream.verify_buf = NULL;
     }
 
+    if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
+        stream_cleanup_locked();
+        release_manual_owner_locked(handle);
+        set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
+        return ORB_OTA_ERR_BUSY;
+    }
+
     /* Promote temp -> persistent stage file (fsync'd before rename) */
     if (!orb_platform_fs_rename(OTA_ASSETS_STAGE_TMP, ORB_OTA_ASSETS_STAGE_PATH)) {
         stream_cleanup_locked();
-        set_err(err_buf, err_sz, "提交暂存字库文件失败");
+        release_manual_owner_locked(handle);
+        set_err(err_buf, err_sz, "提交暂存字库文件失败，已保留原字库");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-        unlock_ota();
         return ORB_OTA_ERR_IO;
     }
 
@@ -1889,61 +2223,195 @@ int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
         snprintf(out_sha256, sha_sz, "%s", got_sha);
     }
 
-    s_stream.active = false;
+    s_stream.active       = false;
+    s_stream.owner_handle = ORB_OTA_TXN_HANDLE_INVALID;
 
     if (s_stream.defer_commit) {
-        /* Blocker 3: In combined app+assets OTA, DO NOT commit NVS pending state and
-         * DO NOT enter READY_REBOOT until app download + flash + verify also succeed! */
+        /* Blocker 1 & 3: Keep ONLINE exclusive ownership across the gap until app completes!
+         * DO NOT commit NVS or publish READY_REBOOT here. */
         snprintf(s_combo.assets_sha256, sizeof(s_combo.assets_sha256), "%s", got_sha);
         s_combo.assets_res_ver = new_res;
         s_combo.assets_crc32   = new_crc;
         s_combo.has_assets     = true;
         s_status.reboot_required = false;
         set_status_locked(ORB_OTA_STATE_DOWNLOADING, 45, "字库已暂存 · 正在下载固件", NULL);
-        ESP_LOGI(TAG, "Combined OTA phase 1 staged assets OK (fmt=v%u res=v%u crc=0x%08x); awaiting app",
-                 (unsigned)new_fmt, (unsigned)new_res, (unsigned)new_crc);
-        unlock_ota();
+        ESP_LOGI(TAG, "Combined OTA phase 1 staged assets OK (fmt=v%u res=v%u crc=0x%08x); retaining exclusive handle %u",
+                 (unsigned)new_fmt, (unsigned)new_res, (unsigned)new_crc, (unsigned)handle);
         return ORB_OTA_OK;
     }
 
-    /* Standalone assets OTA: commit slot-bound transaction for current running slot */
+    /* Standalone assets OTA: commit single atomic transaction blob bound to running slot */
     const esp_partition_t *running = esp_ota_get_running_partition();
     const char *run_slot = running ? running->label : s_status.running_slot;
-    bool kv_ok = true;
-    kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_SLOT, run_slot);
-    kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_PREV, run_slot);
-    kv_ok &= kv_erase_str_checked(OTA_KV_TXN_APP_SHA);
-    kv_ok &= kv_erase_i32_checked(OTA_KV_TXN_APP_SIZE);
-    kv_ok &= orb_platform_kv_set_str(OTA_KV_TXN_AS_SHA, got_sha);
-    kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_AS_VER, (int32_t)new_res);
-    kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_AS_CRC, (int32_t)new_crc);
-    kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_HAS_AS, 1);
-    kv_ok &= orb_platform_kv_set_i32(OTA_KV_TXN_STATE, OTA_TXN_COMMITTED);
-    if (!kv_ok) {
+    ota_txn_record_t rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.state = OTA_TXN_COMMITTED;
+    rec.flags = OTA_TXN_FLAG_HAS_AS;
+    snprintf(rec.target_slot, sizeof(rec.target_slot), "%.15s", run_slot);
+    snprintf(rec.prev_slot, sizeof(rec.prev_slot), "%.15s", run_slot);
+    memcpy(rec.assets_sha, digest, 32);
+    rec.assets_res_ver = new_res;
+    rec.assets_crc32   = new_crc;
+
+    if (!txn_save_and_verify(&rec)) {
         (void)clear_txn_kv_checked();
         orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+        release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "写入字库事务标记失败");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-        unlock_ota();
         return ORB_OTA_ERR_IO;
     }
 
+    /* Lock unified ownership in READY_REBOOT until reboot or explicit safe cancel */
+    s_owner               = ORB_OTA_OWNER_READY_REBOOT;
+    s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
+    s_ready_boot_switched = false;
+    s_ready_has_assets    = true;
     s_status.reboot_required = true;
     set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "字库就绪 · 请重启", NULL);
     ESP_LOGI(TAG, "Standalone assets OTA committed (fmt=v%u res=v%u crc=0x%08x sha256=%.16s...)",
              (unsigned)new_fmt, (unsigned)new_res, (unsigned)new_crc, got_sha);
+    return ORB_OTA_OK;
+}
+
+static void stream_abort_locked(orb_ota_txn_handle_t handle)
+{
+    if (handle == ORB_OTA_TXN_HANDLE_INVALID || handle != s_txn_handle) {
+        return;
+    }
+    if (s_stream.active && s_stream.owner_handle == handle) {
+        stream_cleanup_locked();
+        if (s_owner == ORB_OTA_OWNER_MANUAL) {
+            release_manual_owner_locked(handle);
+            if (s_status.state != ORB_OTA_STATE_ERROR) {
+                set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
+            }
+        }
+    } else if (s_owner == ORB_OTA_OWNER_MANUAL) {
+        release_manual_owner_locked(handle);
+    }
+}
+
+int orb_ota_stream_begin_ex(orb_ota_target_t target,
+                            size_t total_size,
+                            const char *expected_sha256,
+                            const char *expected_version,
+                            orb_ota_txn_handle_t *out_handle,
+                            char *err_buf,
+                            size_t err_sz)
+{
+    if (out_handle) *out_handle = ORB_OTA_TXN_HANDLE_INVALID;
+    if (!s_inited) orb_ota_init();
+    lock_ota();
+
+    if (orb_reset_barrier_active()) {
+        unlock_ota();
+        set_err(err_buf, err_sz, "设备正在恢复出厂设置");
+        return ORB_OTA_ERR_BUSY;
+    }
+    if (s_owner != ORB_OTA_OWNER_NONE || s_online_running || s_stream.active) {
+        const char *msg = (s_owner == ORB_OTA_OWNER_READY_REBOOT)
+                          ? "已有升级待重启，请先重启或取消"
+                          : "已有 OTA 任务在进行中";
+        unlock_ota();
+        set_err(err_buf, err_sz, msg);
+        return ORB_OTA_ERR_BUSY;
+    }
+
+    orb_ota_txn_handle_t h = alloc_handle_locked();
+    s_owner         = ORB_OTA_OWNER_MANUAL;
+    s_txn_handle    = h;
+    s_manual_handle = h;
+    atomic_store(&s_cancel_requested, false);
+
+    int rc = stream_begin_locked(h, target, total_size, expected_sha256, expected_version,
+                                 0u, 0u, 0u, false, err_buf, err_sz);
+    if (rc != ORB_OTA_OK) {
+        release_manual_owner_locked(h);
+        unlock_ota();
+        return rc;
+    }
+    if (out_handle) *out_handle = h;
     unlock_ota();
     return ORB_OTA_OK;
+}
+
+int orb_ota_stream_write_ex(orb_ota_txn_handle_t handle,
+                            const uint8_t *data, size_t len,
+                            char *err_buf, size_t err_sz)
+{
+    if (!data || len == 0) return ORB_OTA_OK;
+    lock_ota();
+    int rc = stream_write_locked(handle, data, len, err_buf, err_sz);
+    unlock_ota();
+    return rc;
+}
+
+int orb_ota_stream_end_ex(orb_ota_txn_handle_t handle,
+                          char *out_new_version, size_t ver_sz,
+                          char *out_sha256, size_t sha_sz,
+                          char *err_buf, size_t err_sz)
+{
+    lock_ota();
+    int rc = stream_end_locked(handle, out_new_version, ver_sz, out_sha256, sha_sz, err_buf, err_sz);
+    unlock_ota();
+    return rc;
+}
+
+void orb_ota_stream_abort_ex(orb_ota_txn_handle_t handle)
+{
+    lock_ota();
+    stream_abort_locked(handle);
+    unlock_ota();
+}
+
+int orb_ota_stream_begin(orb_ota_target_t target,
+                         size_t total_size,
+                         const char *expected_sha256,
+                         const char *expected_version,
+                         char *err_buf,
+                         size_t err_sz)
+{
+    return orb_ota_stream_begin_ex(target, total_size, expected_sha256, expected_version,
+                                   NULL, err_buf, err_sz);
+}
+
+int orb_ota_stream_write(const uint8_t *data, size_t len, char *err_buf, size_t err_sz)
+{
+    if (!data || len == 0) return ORB_OTA_OK;
+    lock_ota();
+    if (s_owner != ORB_OTA_OWNER_MANUAL || s_manual_handle == ORB_OTA_TXN_HANDLE_INVALID) {
+        bool busy = (s_owner != ORB_OTA_OWNER_NONE);
+        unlock_ota();
+        set_err(err_buf, err_sz, busy ? "已有 OTA 任务在进行中" : "OTA 会话未初始化");
+        return busy ? ORB_OTA_ERR_BUSY : ORB_OTA_ERR_INVALID;
+    }
+    int rc = stream_write_locked(s_manual_handle, data, len, err_buf, err_sz);
+    unlock_ota();
+    return rc;
+}
+
+int orb_ota_stream_end(char *out_new_version, size_t ver_sz,
+                       char *out_sha256, size_t sha_sz,
+                       char *err_buf, size_t err_sz)
+{
+    lock_ota();
+    if (s_owner != ORB_OTA_OWNER_MANUAL || s_manual_handle == ORB_OTA_TXN_HANDLE_INVALID) {
+        bool busy = (s_owner != ORB_OTA_OWNER_NONE);
+        unlock_ota();
+        set_err(err_buf, err_sz, busy ? "已有 OTA 任务在进行中" : "OTA 会话未初始化");
+        return busy ? ORB_OTA_ERR_BUSY : ORB_OTA_ERR_INVALID;
+    }
+    int rc = stream_end_locked(s_manual_handle, out_new_version, ver_sz, out_sha256, sha_sz, err_buf, err_sz);
+    unlock_ota();
+    return rc;
 }
 
 void orb_ota_stream_abort(void)
 {
     lock_ota();
-    if (s_stream.active) {
-        stream_cleanup_locked();
-        if (s_status.state != ORB_OTA_STATE_ERROR) {
-            set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
-        }
+    if (s_owner == ORB_OTA_OWNER_MANUAL && s_manual_handle != ORB_OTA_TXN_HANDLE_INVALID) {
+        stream_abort_locked(s_manual_handle);
     }
     unlock_ota();
 }
@@ -1956,7 +2424,9 @@ typedef struct {
     size_t   cap;
     size_t   max_bytes;
     bool     oom;
-    char     redirect_loc[256];
+    bool     cancelled;
+    bool     redirect_truncated;
+    char    *redirect_loc; /* PSRAM buffer of ORB_OTA_REDIRECT_URL_MAX bytes */
 } mem_dl_ctx_t;
 
 static esp_err_t mem_dl_event_cb(esp_http_client_event_t *evt)
@@ -1964,9 +2434,21 @@ static esp_err_t mem_dl_event_cb(esp_http_client_event_t *evt)
     mem_dl_ctx_t *ctx = (mem_dl_ctx_t *)evt->user_data;
     if (!ctx) return ESP_OK;
 
+    if (atomic_load(&s_cancel_requested)) {
+        ctx->cancelled = true;
+        return ESP_FAIL;
+    }
+
     if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
         if (strcasecmp(evt->header_key, "Location") == 0) {
-            snprintf(ctx->redirect_loc, sizeof(ctx->redirect_loc), "%s", evt->header_value);
+            size_t vlen = strlen(evt->header_value);
+            if (!ctx->redirect_loc || vlen == 0 || vlen >= ORB_OTA_REDIRECT_URL_MAX) {
+                ctx->redirect_truncated = true;
+                if (ctx->redirect_loc) ctx->redirect_loc[0] = '\0';
+            } else {
+                memcpy(ctx->redirect_loc, evt->header_value, vlen + 1);
+                ctx->redirect_truncated = false;
+            }
         }
         return ESP_OK;
     }
@@ -2013,17 +2495,27 @@ static int parse_manifest_json(const char *json_str, const orb_ota_status_t *cur
         return ORB_OTA_ERR_MANIFEST;
     }
 
-    const cJSON *jver   = cJSON_GetObjectItemCaseSensitive(root, "version");
-    const cJSON *jpub   = cJSON_GetObjectItemCaseSensitive(root, "published_at");
-    const cJSON *jnotes = cJSON_GetObjectItemCaseSensitive(root, "notes");
-    const cJSON *jmin_a = cJSON_GetObjectItemCaseSensitive(root, "min_assets_version");
-    const cJSON *japp   = cJSON_GetObjectItemCaseSensitive(root, "app");
-    const cJSON *jas    = cJSON_GetObjectItemCaseSensitive(root, "assets");
+    const cJSON *jver      = cJSON_GetObjectItemCaseSensitive(root, "version");
+    const cJSON *jpub      = cJSON_GetObjectItemCaseSensitive(root, "published_at");
+    const cJSON *jnotes    = cJSON_GetObjectItemCaseSensitive(root, "notes");
+    const cJSON *jmin_a    = cJSON_GetObjectItemCaseSensitive(root, "min_assets_version");
+    const cJSON *jmin_p    = cJSON_GetObjectItemCaseSensitive(root, "min_ota_protocol_version");
+    const cJSON *japp      = cJSON_GetObjectItemCaseSensitive(root, "app");
+    const cJSON *jas       = cJSON_GetObjectItemCaseSensitive(root, "assets");
 
     if (!cJSON_IsString(jver) || !jver->valuestring[0] || !cJSON_IsObject(japp)) {
         cJSON_Delete(root);
         set_err(err_buf, err_sz, "manifest.json 缺少 version 或 app 字段");
         return ORB_OTA_ERR_MANIFEST;
+    }
+
+    uint32_t min_proto = (cJSON_IsNumber(jmin_p) && jmin_p->valuedouble >= 1.0)
+                         ? (uint32_t)jmin_p->valuedouble : 1u;
+    uint32_t run_proto = orb_ota_get_txn_protocol_version();
+    if (min_proto > run_proto) {
+        cJSON_Delete(root);
+        set_err(err_buf, err_sz, "当前固件 OTA 事务协议版本过低，请先升级固件或通过 USB 烧录");
+        return ORB_OTA_ERR_VERSION_MATCH;
     }
 
     const cJSON *japp_url = cJSON_GetObjectItemCaseSensitive(japp, "url");
@@ -2089,8 +2581,15 @@ static int parse_manifest_json(const char *json_str, const orb_ota_status_t *cur
 
     cJSON_Delete(root);
 
+    /* Blocker 3 protocol gate: combined OTA requires running firmware protocol >= v2 */
+    bool combo_allowed = (run_proto >= ORB_OTA_COMBO_MIN_PROTOCOL_VERSION);
+
     /* Validate firmware <-> assets resource version compatibility */
     if (out->min_assets_version > cur->assets_version) {
+        if (!combo_allowed) {
+            set_err(err_buf, err_sz, "当前固件 OTA 协议版本低于 v2，仅允许 app-only 升级，禁止组合升级");
+            return ORB_OTA_ERR_VERSION_MATCH;
+        }
         if (!out->has_assets || out->assets_version < out->min_assets_version) {
             set_err(err_buf, err_sz, "新固件需要配套字库资源，但 manifest 未提供匹配版本");
             return ORB_OTA_ERR_VERSION_MATCH;
@@ -2099,11 +2598,12 @@ static int parse_manifest_json(const char *json_str, const orb_ota_status_t *cur
 
     out->valid = true;
     out->update_available = (strcmp(out->version, cur->running_version) != 0);
-    out->assets_update_needed = out->has_assets &&
-                                (!cur->assets_valid ||
-                                 out->min_assets_version > cur->assets_version ||
-                                 out->assets_version != cur->assets_version ||
-                                 (out->assets_crc32 != 0 && out->assets_crc32 != cur->assets_crc32));
+    bool raw_assets_needed = out->has_assets &&
+                             (!cur->assets_valid ||
+                              out->min_assets_version > cur->assets_version ||
+                              out->assets_version != cur->assets_version ||
+                              (out->assets_crc32 != 0 && out->assets_crc32 != cur->assets_crc32));
+    out->assets_update_needed = combo_allowed ? raw_assets_needed : false;
     return ORB_OTA_OK;
 }
 
@@ -2115,28 +2615,49 @@ int orb_ota_check_manifest(const char *url_override,
     if (!out) return ORB_OTA_ERR_INVALID;
     if (!s_inited) orb_ota_init();
 
-    char cur_url[256];
+    char *cur_url      = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    char *next_url     = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    char *redirect_loc = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    if (!cur_url || !next_url || !redirect_loc) {
+        orb_net_free(cur_url);
+        orb_net_free(next_url);
+        orb_net_free(redirect_loc);
+        set_err(err_buf, err_sz, "内存不足");
+        return ORB_OTA_ERR_NOMEM;
+    }
+
     if (url_override && url_override[0]) {
-        snprintf(cur_url, sizeof(cur_url), "%s", url_override);
+        snprintf(cur_url, ORB_OTA_REDIRECT_URL_MAX, "%s", url_override);
     } else {
-        orb_ota_get_manifest_url(cur_url, sizeof(cur_url));
+        orb_ota_get_manifest_url(cur_url, ORB_OTA_CONFIG_URL_MAX);
     }
 
     if (!orb_ota_is_url_allowed(cur_url)) {
+        orb_net_free(cur_url);
+        orb_net_free(next_url);
+        orb_net_free(redirect_loc);
         set_err(err_buf, err_sz, "更新地址协议无效（仅支持 HTTPS）");
         return ORB_OTA_ERR_INVALID;
     }
 
     (void)orb_net_sntp_sync(10000);
 
-    mem_dl_ctx_t dl = { .max_bytes = OTA_MANIFEST_MAX_SIZE };
+    mem_dl_ctx_t dl = {
+        .max_bytes    = OTA_MANIFEST_MAX_SIZE,
+        .redirect_loc = redirect_loc,
+    };
     int status = 0;
     esp_err_t err = ESP_FAIL;
 
     for (uint32_t hop = 0; hop <= ORB_OTA_MAX_REDIRECTS; hop++) {
+        if (atomic_load(&s_cancel_requested)) {
+            dl.cancelled = true;
+            break;
+        }
         dl.len = 0;
         dl.oom = false;
-        dl.redirect_loc[0] = '\0';
+        dl.redirect_truncated = false;
+        redirect_loc[0] = '\0';
 
         esp_http_client_config_t cfg = {
             .url                   = cur_url,
@@ -2144,7 +2665,7 @@ int orb_ota_check_manifest(const char *url_override,
             .timeout_ms            = 20000,
             .crt_bundle_attach     = esp_crt_bundle_attach,
             .buffer_size           = 4096,
-            .buffer_size_tx        = 2048,
+            .buffer_size_tx        = 3072,
             .disable_auto_redirect = true,
             .event_handler         = mem_dl_event_cb,
             .user_data             = &dl,
@@ -2152,6 +2673,9 @@ int orb_ota_check_manifest(const char *url_override,
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (!client) {
             orb_net_free(dl.buf);
+            orb_net_free(cur_url);
+            orb_net_free(next_url);
+            orb_net_free(redirect_loc);
             set_err(err_buf, err_sz, "创建 HTTP 客户端失败");
             return ORB_OTA_ERR_NOMEM;
         }
@@ -2162,27 +2686,50 @@ int orb_ota_check_manifest(const char *url_override,
         status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
 
-        if (err != ESP_OK || dl.oom) {
+        if (err != ESP_OK || dl.oom || dl.cancelled) {
             break;
         }
         if (is_redirect_status(status)) {
-            if (hop >= ORB_OTA_MAX_REDIRECTS || dl.redirect_loc[0] == '\0') {
+            if (dl.redirect_truncated) {
                 orb_net_free(dl.buf);
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
+                set_err(err_buf, err_sz, "manifest 重定向地址过长被截断");
+                return ORB_OTA_ERR_NET;
+            }
+            if (hop >= ORB_OTA_MAX_REDIRECTS || redirect_loc[0] == '\0') {
+                orb_net_free(dl.buf);
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
                 set_err(err_buf, err_sz, "manifest 重定向次数过多或缺少目标地址");
                 return ORB_OTA_ERR_NET;
             }
-            char next_url[256] = "";
-            if (!resolve_and_validate_redirect(cur_url, dl.redirect_loc, next_url, sizeof(next_url))) {
+            next_url[0] = '\0';
+            if (!resolve_and_validate_redirect(cur_url, redirect_loc, next_url, ORB_OTA_REDIRECT_URL_MAX)) {
                 orb_net_free(dl.buf);
-                set_err(err_buf, err_sz, "manifest 重定向目标协议不受支持");
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
+                set_err(err_buf, err_sz, "manifest 重定向目标协议不受支持或超长");
                 return ORB_OTA_ERR_NET;
             }
-            snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+            memcpy(cur_url, next_url, ORB_OTA_REDIRECT_URL_MAX);
             continue;
         }
         break;
     }
 
+    orb_net_free(cur_url);
+    orb_net_free(next_url);
+    orb_net_free(redirect_loc);
+
+    if (dl.cancelled) {
+        orb_net_free(dl.buf);
+        set_err(err_buf, err_sz, "检查更新已取消");
+        return ORB_OTA_ERR_BUSY;
+    }
     if (err != ESP_OK || dl.oom || !dl.buf) {
         orb_net_free(dl.buf);
         set_err(err_buf, err_sz, "拉取 manifest.json 失败，请检查网络");
@@ -2223,18 +2770,21 @@ bool orb_ota_get_last_manifest(orb_ota_manifest_t *out)
 /* ---- Background Online OTA Worker (Internal SRAM Stack!) ---- */
 
 typedef struct {
-    orb_ota_target_t target;
-    size_t           expected_size;
-    char             expected_sha256[65];
-    char             expected_version[32];
-    uint32_t         expected_assets_res_ver;
-    uint32_t         min_assets_res_ver;
-    uint32_t         expected_assets_crc32;
-    bool             defer_commit;
-    bool             started;
-    int              rc;
-    char             err[96];
-    char             redirect_loc[256];
+    orb_ota_txn_handle_t owner_handle;
+    orb_ota_target_t     target;
+    size_t               expected_size;
+    char                 expected_sha256[65];
+    char                 expected_version[32];
+    uint32_t             expected_assets_res_ver;
+    uint32_t             min_assets_res_ver;
+    uint32_t             expected_assets_crc32;
+    bool                 defer_commit;
+    bool                 started;
+    bool                 cancelled;
+    bool                 redirect_truncated;
+    int                  rc;
+    char                 err[96];
+    char                *redirect_loc; /* PSRAM buffer of ORB_OTA_REDIRECT_URL_MAX bytes */
 } stream_dl_ctx_t;
 
 static esp_err_t stream_dl_event_cb(esp_http_client_event_t *evt)
@@ -2242,9 +2792,23 @@ static esp_err_t stream_dl_event_cb(esp_http_client_event_t *evt)
     stream_dl_ctx_t *ctx = (stream_dl_ctx_t *)evt->user_data;
     if (!ctx) return ESP_OK;
 
+    if (atomic_load(&s_cancel_requested)) {
+        ctx->cancelled = true;
+        ctx->rc = ORB_OTA_ERR_BUSY;
+        set_err(ctx->err, sizeof(ctx->err), "在线升级已取消");
+        return ESP_FAIL;
+    }
+
     if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
         if (strcasecmp(evt->header_key, "Location") == 0) {
-            snprintf(ctx->redirect_loc, sizeof(ctx->redirect_loc), "%s", evt->header_value);
+            size_t vlen = strlen(evt->header_value);
+            if (!ctx->redirect_loc || vlen == 0 || vlen >= ORB_OTA_REDIRECT_URL_MAX) {
+                ctx->redirect_truncated = true;
+                if (ctx->redirect_loc) ctx->redirect_loc[0] = '\0';
+            } else {
+                memcpy(ctx->redirect_loc, evt->header_value, vlen + 1);
+                ctx->redirect_truncated = false;
+            }
         }
         return ESP_OK;
     }
@@ -2256,20 +2820,23 @@ static esp_err_t stream_dl_event_cb(esp_http_client_event_t *evt)
         if (!ctx->started) {
             int64_t cl = esp_http_client_get_content_length(evt->client);
             size_t total = ctx->expected_size > 0 ? ctx->expected_size : (cl > 0 ? (size_t)cl : 0);
-            ctx->rc = stream_begin_internal(ctx->target, total,
-                                            ctx->expected_sha256, ctx->expected_version,
-                                            ctx->expected_assets_res_ver,
-                                            ctx->min_assets_res_ver,
-                                            ctx->expected_assets_crc32,
-                                            ctx->defer_commit,
-                                            ctx->err, sizeof(ctx->err));
+            lock_ota();
+            ctx->rc = stream_begin_locked(ctx->owner_handle, ctx->target, total,
+                                          ctx->expected_sha256, ctx->expected_version,
+                                          ctx->expected_assets_res_ver,
+                                          ctx->min_assets_res_ver,
+                                          ctx->expected_assets_crc32,
+                                          ctx->defer_commit,
+                                          ctx->err, sizeof(ctx->err));
+            unlock_ota();
             if (ctx->rc != ORB_OTA_OK) {
                 return ESP_FAIL;
             }
             ctx->started = true;
         }
-        ctx->rc = orb_ota_stream_write((const uint8_t *)evt->data, (size_t)evt->data_len,
-                                       ctx->err, sizeof(ctx->err));
+        ctx->rc = orb_ota_stream_write_ex(ctx->owner_handle,
+                                          (const uint8_t *)evt->data, (size_t)evt->data_len,
+                                          ctx->err, sizeof(ctx->err));
         if (ctx->rc != ORB_OTA_OK) {
             return ESP_FAIL;
         }
@@ -2277,7 +2844,8 @@ static esp_err_t stream_dl_event_cb(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
-static int download_and_stream_target(const char *url, orb_ota_target_t target,
+static int download_and_stream_target(orb_ota_txn_handle_t owner_handle,
+                                      const char *url, orb_ota_target_t target,
                                       size_t expected_size, const char *expected_sha256,
                                       const char *expected_version,
                                       uint32_t expected_assets_res_ver,
@@ -2292,34 +2860,48 @@ static int download_and_stream_target(const char *url, orb_ota_target_t target,
     }
 
     stream_dl_ctx_t *ctx = (stream_dl_ctx_t *)orb_net_calloc(1, sizeof(stream_dl_ctx_t));
-    if (!ctx) {
+    char *cur_url        = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    char *next_url       = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    char *redirect_loc   = (char *)orb_net_calloc(1, ORB_OTA_REDIRECT_URL_MAX);
+    if (!ctx || !cur_url || !next_url || !redirect_loc) {
+        orb_net_free(ctx);
+        orb_net_free(cur_url);
+        orb_net_free(next_url);
+        orb_net_free(redirect_loc);
         set_err(err_buf, err_sz, "内存不足");
         return ORB_OTA_ERR_NOMEM;
     }
+
+    ctx->owner_handle            = owner_handle;
     ctx->target                  = target;
     ctx->expected_size           = expected_size;
     ctx->expected_assets_res_ver = expected_assets_res_ver;
     ctx->min_assets_res_ver      = min_assets_res_ver;
     ctx->expected_assets_crc32   = expected_assets_crc32;
     ctx->defer_commit            = defer_commit;
+    ctx->redirect_loc            = redirect_loc;
     if (expected_sha256) snprintf(ctx->expected_sha256, sizeof(ctx->expected_sha256), "%s", expected_sha256);
     if (expected_version) snprintf(ctx->expected_version, sizeof(ctx->expected_version), "%s", expected_version);
 
-    char cur_url[256];
-    snprintf(cur_url, sizeof(cur_url), "%s", url);
+    snprintf(cur_url, ORB_OTA_REDIRECT_URL_MAX, "%s", url);
 
     esp_err_t err = ESP_FAIL;
     int status = 0;
 
     for (uint32_t hop = 0; hop <= ORB_OTA_MAX_REDIRECTS; hop++) {
-        ctx->redirect_loc[0] = '\0';
+        if (atomic_load(&s_cancel_requested)) {
+            ctx->cancelled = true;
+            break;
+        }
+        redirect_loc[0] = '\0';
+        ctx->redirect_truncated = false;
         esp_http_client_config_t cfg = {
             .url                   = cur_url,
             .method                = HTTP_METHOD_GET,
             .timeout_ms            = 60000,
             .crt_bundle_attach     = esp_crt_bundle_attach,
             .buffer_size           = 4096,
-            .buffer_size_tx        = 2048,
+            .buffer_size_tx        = 3072,
             .disable_auto_redirect = true,
             .event_handler         = stream_dl_event_cb,
             .user_data             = ctx,
@@ -2327,6 +2909,9 @@ static int download_and_stream_target(const char *url, orb_ota_target_t target,
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (!client) {
             orb_net_free(ctx);
+            orb_net_free(cur_url);
+            orb_net_free(next_url);
+            orb_net_free(redirect_loc);
             set_err(err_buf, err_sz, "创建下载客户端失败");
             return ORB_OTA_ERR_NOMEM;
         }
@@ -2336,44 +2921,102 @@ static int download_and_stream_target(const char *url, orb_ota_target_t target,
         status = esp_http_client_get_status_code(client);
         esp_http_client_cleanup(client);
 
-        if (err != ESP_OK || ctx->started) {
+        if (err != ESP_OK || ctx->started || ctx->cancelled) {
             break;
         }
         if (is_redirect_status(status)) {
-            if (hop >= ORB_OTA_MAX_REDIRECTS || ctx->redirect_loc[0] == '\0') {
+            if (ctx->redirect_truncated) {
                 orb_net_free(ctx);
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
+                set_err(err_buf, err_sz, "下载重定向地址过长被截断");
+                return ORB_OTA_ERR_NET;
+            }
+            if (hop >= ORB_OTA_MAX_REDIRECTS || redirect_loc[0] == '\0') {
+                orb_net_free(ctx);
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
                 set_err(err_buf, err_sz, "下载重定向次数过多");
                 return ORB_OTA_ERR_NET;
             }
-            char next_url[256] = "";
-            if (!resolve_and_validate_redirect(cur_url, ctx->redirect_loc, next_url, sizeof(next_url))) {
+            next_url[0] = '\0';
+            if (!resolve_and_validate_redirect(cur_url, redirect_loc, next_url, ORB_OTA_REDIRECT_URL_MAX)) {
                 orb_net_free(ctx);
-                set_err(err_buf, err_sz, "下载重定向目标协议不受支持");
+                orb_net_free(cur_url);
+                orb_net_free(next_url);
+                orb_net_free(redirect_loc);
+                set_err(err_buf, err_sz, "下载重定向目标协议不受支持或超长");
                 return ORB_OTA_ERR_NET;
             }
-            snprintf(cur_url, sizeof(cur_url), "%s", next_url);
+            memcpy(cur_url, next_url, ORB_OTA_REDIRECT_URL_MAX);
             continue;
         }
         break;
     }
 
     int rc = ORB_OTA_OK;
-    if (err != ESP_OK || status != 200 || !ctx->started) {
-        if (ctx->started) orb_ota_stream_abort();
+    if (ctx->cancelled) {
+        if (ctx->started) orb_ota_stream_abort_ex(owner_handle);
+        rc = ORB_OTA_ERR_BUSY;
+        set_err(err_buf, err_sz, "在线升级已取消");
+    } else if (err != ESP_OK || status != 200 || !ctx->started) {
+        if (ctx->started) orb_ota_stream_abort_ex(owner_handle);
         rc = (ctx->rc != 0) ? ctx->rc : ORB_OTA_ERR_NET;
         set_err(err_buf, err_sz, ctx->err[0] ? ctx->err : "下载升级包失败");
     } else {
         char ver[32] = "", sha[65] = "";
-        rc = orb_ota_stream_end(ver, sizeof(ver), sha, sizeof(sha), err_buf, err_sz);
+        rc = orb_ota_stream_end_ex(owner_handle, ver, sizeof(ver), sha, sizeof(sha), err_buf, err_sz);
     }
 
     orb_net_free(ctx);
+    orb_net_free(cur_url);
+    orb_net_free(next_url);
+    orb_net_free(redirect_loc);
     return rc;
+}
+
+typedef struct {
+    orb_ota_txn_handle_t handle;
+    char                 url[ORB_OTA_CONFIG_URL_MAX];
+} online_task_arg_t;
+
+static void online_worker_finish_locked(orb_ota_txn_handle_t handle, bool committed,
+                                        bool do_assets, bool cancelled,
+                                        const char *stage_on_err, const char *err)
+{
+    if (!committed) {
+        if (do_assets) {
+            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+            orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
+        }
+        s_status.reboot_required = false;
+        if (s_owner == ORB_OTA_OWNER_ONLINE && s_txn_handle == handle) {
+            s_owner      = ORB_OTA_OWNER_NONE;
+            s_txn_handle = ORB_OTA_TXN_HANDLE_INVALID;
+        }
+        if (cancelled) {
+            set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
+        } else {
+            set_status_locked(ORB_OTA_STATE_ERROR, 0, stage_on_err ? stage_on_err : "升级失败", err);
+        }
+    }
+    memset(&s_combo, 0, sizeof(s_combo));
+    s_online_running = false;
+    if (s_online_done_sem) {
+        xSemaphoreGive(s_online_done_sem);
+    }
 }
 
 static void online_ota_task(void *arg)
 {
-    char *url_copy = (char *)arg;
+    online_task_arg_t *targ = (online_task_arg_t *)arg;
+    orb_ota_txn_handle_t handle = targ->handle;
+    char url_copy[ORB_OTA_CONFIG_URL_MAX];
+    snprintf(url_copy, sizeof(url_copy), "%s", targ->url);
+    free(targ);
+
     char err[96] = "";
 
     lock_ota();
@@ -2384,29 +3027,26 @@ static void online_ota_task(void *arg)
 
     orb_ota_manifest_t *man = (orb_ota_manifest_t *)orb_net_calloc(1, sizeof(orb_ota_manifest_t));
     if (!man) {
-        free(url_copy);
         lock_ota();
-        set_status_locked(ORB_OTA_STATE_ERROR, 0, "检查失败", "内存不足");
-        s_online_running = false;
+        online_worker_finish_locked(handle, false, false, false, "检查失败", "内存不足");
         unlock_ota();
         vTaskDelete(NULL);
         return;
     }
 
     int rc = orb_ota_check_manifest(url_copy, man, err, sizeof(err));
-    free(url_copy);
-
-    if (rc != ORB_OTA_OK) {
+    if (rc != ORB_OTA_OK || atomic_load(&s_cancel_requested)) {
+        bool cancelled = atomic_load(&s_cancel_requested);
         orb_net_free(man);
         lock_ota();
-        set_status_locked(ORB_OTA_STATE_ERROR, 0, "检查失败", err);
-        s_online_running = false;
+        online_worker_finish_locked(handle, false, false, cancelled, "检查失败", err);
         unlock_ota();
         vTaskDelete(NULL);
         return;
     }
 
-    bool do_assets = (man->assets_update_needed && man->has_assets);
+    bool do_assets = (man->assets_update_needed && man->has_assets &&
+                      orb_ota_get_txn_protocol_version() >= ORB_OTA_COMBO_MIN_PROTOCOL_VERSION);
 
     lock_ota();
     memset(&s_combo, 0, sizeof(s_combo));
@@ -2418,23 +3058,21 @@ static void online_ota_task(void *arg)
     snprintf(s_status.target_version, sizeof(s_status.target_version), "%s", man->version);
     unlock_ota();
 
-    /* 1. Stage assets.bin WITHOUT committing NVS or entering READY_REBOOT */
+    /* 1. Stage assets.bin WITHOUT committing NVS or releasing exclusive handle */
     if (do_assets) {
         lock_ota();
         set_status_locked(ORB_OTA_STATE_DOWNLOADING, 5, "正在下载字库", NULL);
         unlock_ota();
-        rc = download_and_stream_target(man->assets_url, ORB_OTA_TARGET_ASSETS,
+        rc = download_and_stream_target(handle, man->assets_url, ORB_OTA_TARGET_ASSETS,
                                         man->assets_size, man->assets_sha256, NULL,
                                         man->assets_version, man->min_assets_version,
                                         man->assets_crc32, true /* defer_commit */,
                                         err, sizeof(err));
-        if (rc != ORB_OTA_OK) {
+        if (rc != ORB_OTA_OK || atomic_load(&s_cancel_requested)) {
+            bool cancelled = atomic_load(&s_cancel_requested);
             orb_net_free(man);
             lock_ota();
-            memset(&s_combo, 0, sizeof(s_combo));
-            s_status.reboot_required = false;
-            set_status_locked(ORB_OTA_STATE_ERROR, 0, "字库失败", err);
-            s_online_running = false;
+            online_worker_finish_locked(handle, false, true, cancelled, "字库失败", err);
             unlock_ota();
             vTaskDelete(NULL);
             return;
@@ -2445,28 +3083,20 @@ static void online_ota_task(void *arg)
         unlock_ota();
     }
 
-    /* 2. Download, flash, and verify orb_badge.bin; commit BOTH atomically at end */
+    /* 2. Download, flash, and verify orb_badge.bin under the SAME exclusive handle */
     lock_ota();
     set_status_locked(ORB_OTA_STATE_DOWNLOADING, do_assets ? 46 : 10, "正在下载固件", NULL);
     unlock_ota();
-    rc = download_and_stream_target(man->app_url, ORB_OTA_TARGET_APP,
+    rc = download_and_stream_target(handle, man->app_url, ORB_OTA_TARGET_APP,
                                     man->app_size, man->app_sha256, man->version,
                                     0u, 0u, 0u, false,
                                     err, sizeof(err));
     orb_net_free(man);
 
     lock_ota();
-    if (rc != ORB_OTA_OK) {
-        /* Roll back uncommitted staged assets file so old app NEVER applies it */
-        if (do_assets) {
-            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
-        }
-        s_status.reboot_required = false;
-        set_status_locked(ORB_OTA_STATE_ERROR, 0, "固件失败", err);
-    }
-    memset(&s_combo, 0, sizeof(s_combo));
-    s_online_running = false;
+    bool committed = (rc == ORB_OTA_OK && s_owner == ORB_OTA_OWNER_READY_REBOOT);
+    bool cancelled = atomic_load(&s_cancel_requested);
+    online_worker_finish_locked(handle, committed, do_assets, cancelled && !committed, "固件失败", err);
     unlock_ota();
     vTaskDelete(NULL);
 }
@@ -2475,9 +3105,17 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
 {
     if (!s_inited) orb_ota_init();
     lock_ota();
-    if (s_online_running || s_stream.active) {
+    if (orb_reset_barrier_active()) {
         unlock_ota();
-        set_err(err_buf, err_sz, "已有 OTA 任务在进行中");
+        set_err(err_buf, err_sz, "设备正在恢复出厂设置");
+        return ORB_OTA_ERR_BUSY;
+    }
+    if (s_owner != ORB_OTA_OWNER_NONE || s_online_running || s_stream.active) {
+        const char *msg = (s_owner == ORB_OTA_OWNER_READY_REBOOT)
+                          ? "已有升级待重启，请先重启或取消"
+                          : "已有 OTA 任务在进行中";
+        unlock_ota();
+        set_err(err_buf, err_sz, msg);
         return ORB_OTA_ERR_BUSY;
     }
     if (s_status.pending_verify) {
@@ -2486,25 +3124,39 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
         return ORB_OTA_ERR_ROLLBACK_STATE;
     }
 
-    char *url_copy = (char *)calloc(1, 256);
-    if (!url_copy) {
+    online_task_arg_t *targ = (online_task_arg_t *)calloc(1, sizeof(online_task_arg_t));
+    if (!targ) {
         unlock_ota();
         set_err(err_buf, err_sz, "内存不足");
         return ORB_OTA_ERR_NOMEM;
     }
     if (url_override && url_override[0]) {
         if (!orb_ota_is_url_allowed(url_override)) {
-            free(url_copy);
+            free(targ);
             unlock_ota();
             set_err(err_buf, err_sz, "更新地址协议无效（仅支持 HTTPS）");
             return ORB_OTA_ERR_INVALID;
         }
-        snprintf(url_copy, 256, "%s", url_override);
+        snprintf(targ->url, sizeof(targ->url), "%s", url_override);
     } else {
-        orb_ota_get_manifest_url(url_copy, 256);
+        orb_ota_get_manifest_url(targ->url, sizeof(targ->url));
     }
 
-    s_online_running = true;
+    if (!s_online_done_sem) {
+        s_online_done_sem = xSemaphoreCreateBinaryStatic(&s_online_done_sem_buf);
+    }
+    if (s_online_done_sem) {
+        (void)xSemaphoreTake(s_online_done_sem, 0);
+    }
+
+    orb_ota_txn_handle_t h = alloc_handle_locked();
+    targ->handle      = h;
+    s_owner           = ORB_OTA_OWNER_ONLINE;
+    s_txn_handle      = h;
+    s_manual_handle   = ORB_OTA_TXN_HANDLE_INVALID;
+    s_online_running  = true;
+    atomic_store(&s_cancel_requested, false);
+
     s_status.state = ORB_OTA_STATE_CHECKING;
     s_status.progress_pct = 0;
     s_status.reboot_required = false;
@@ -2513,11 +3165,13 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
     /* Internal SRAM stack required because this worker writes SPI Flash / FATFS / NVS */
     BaseType_t ok = xTaskCreatePinnedToCore(
         online_ota_task, "orb_ota_worker",
-        OTA_WORKER_STACK_SIZE, url_copy, 4, NULL, 0);
+        OTA_WORKER_STACK_SIZE, targ, 4, NULL, 0);
     if (ok != pdPASS) {
+        s_owner          = ORB_OTA_OWNER_NONE;
+        s_txn_handle     = ORB_OTA_TXN_HANDLE_INVALID;
         s_online_running = false;
-        s_status.state = ORB_OTA_STATE_IDLE;
-        free(url_copy);
+        s_status.state   = ORB_OTA_STATE_IDLE;
+        free(targ);
         unlock_ota();
         set_err(err_buf, err_sz, "启动升级任务失败");
         return ORB_OTA_ERR_NOMEM;
@@ -2557,6 +3211,7 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
                 checks->net_init_ok &&
                 checks->tasks_alive &&
                 !s_boot_assets_apply_failed &&
+                !s_boot_media_mount_failed &&
                 (int_free >= min_req);
 
     if (pass) {
@@ -2581,13 +3236,14 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
         return false;
     }
 
-    ESP_LOGE(TAG, "OTA boot self-test FAILED (disp=%d ui=%d fonts=%d net=%d tasks=%d as_err=%d int_free=%u) -> ROLLING BACK",
+    ESP_LOGE(TAG, "OTA boot self-test FAILED (disp=%d ui=%d fonts=%d net=%d tasks=%d as_err=%d fs_err=%d int_free=%u) -> ROLLING BACK",
              checks ? (int)checks->display_ok : 0,
              checks ? (int)checks->ui_ok : 0,
              checks ? (int)checks->fonts_ok : 0,
              checks ? (int)checks->net_init_ok : 0,
              checks ? (int)checks->tasks_alive : 0,
              (int)s_boot_assets_apply_failed,
+             (int)s_boot_media_mount_failed,
              (unsigned)int_free);
     vTaskDelay(pdMS_TO_TICKS(400));
     esp_err_t rb_err = esp_ota_mark_app_invalid_rollback_and_reboot();
@@ -2607,6 +3263,31 @@ static void reboot_delay_task(void *arg)
     esp_restart();
 }
 
+static void schedule_reboot_unlocked(uint32_t delay_ms)
+{
+    if (xTaskCreatePinnedToCore(reboot_delay_task, "orb_reboot", 2048,
+                                (void *)(uintptr_t)delay_ms, 5, NULL, 0) != pdPASS) {
+        vTaskDelay(pdMS_TO_TICKS(delay_ms ? delay_ms : 200));
+        esp_restart();
+    }
+}
+
+bool orb_ota_commit_reboot(uint32_t delay_ms)
+{
+    if (!s_inited) orb_ota_init();
+    lock_ota();
+    if (!can_reboot_locked()) {
+        unlock_ota();
+        return false;
+    }
+    s_owner            = ORB_OTA_OWNER_REBOOTING;
+    s_reboot_scheduled = true;
+    unlock_ota();
+
+    schedule_reboot_unlocked(delay_ms);
+    return true;
+}
+
 void orb_ota_request_reboot(uint32_t delay_ms)
 {
     lock_ota();
@@ -2614,12 +3295,14 @@ void orb_ota_request_reboot(uint32_t delay_ms)
         unlock_ota();
         return;
     }
+    if (s_owner == ORB_OTA_OWNER_MANUAL || s_owner == ORB_OTA_OWNER_ONLINE) {
+        ESP_LOGW(TAG, "Refusing reboot while OTA transaction is actively writing (owner=%d)", (int)s_owner);
+        unlock_ota();
+        return;
+    }
+    s_owner            = ORB_OTA_OWNER_REBOOTING;
     s_reboot_scheduled = true;
     unlock_ota();
 
-    if (xTaskCreatePinnedToCore(reboot_delay_task, "orb_reboot", 2048,
-                                (void *)(uintptr_t)delay_ms, 5, NULL, 0) != pdPASS) {
-        vTaskDelay(pdMS_TO_TICKS(delay_ms ? delay_ms : 200));
-        esp_restart();
-    }
+    schedule_reboot_unlocked(delay_ms);
 }
