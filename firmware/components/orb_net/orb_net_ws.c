@@ -479,9 +479,14 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
         hdr_block = (char *)orb_net_malloc(total);
         if (hdr_block) {
             char *p = hdr_block;
+            size_t rem = total;
             for (size_t i = 0; i < cfg->header_count; i++) {
                 if (cfg->headers[i].name && cfg->headers[i].value) {
-                    p += sprintf(p, "%s: %s\r\n", cfg->headers[i].name, cfg->headers[i].value);
+                    int n = snprintf(p, rem, "%s: %s\r\n", cfg->headers[i].name, cfg->headers[i].value);
+                    if (n > 0 && (size_t)n < rem) {
+                        p += n;
+                        rem -= (size_t)n;
+                    }
                 }
             }
             *p = '\0';

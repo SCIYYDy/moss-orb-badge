@@ -1277,6 +1277,247 @@ static void test_live_ws_backpressure_preserves_ack_state_and_playback_stopped(v
     mock_net_reset();
 }
 
+/* ---- Direct Host Tests of Firmware firmware/components/orb_net/orb_net_ws.c ---- */
+#define ORB_NET_WS_HOST_TEST 1
+#include "../../firmware/components/orb_net/orb_net_ws.c"
+
+typedef struct {
+    atomic_bool connected;
+    atomic_int  closed_events;
+    atomic_int  text_events;
+    atomic_int  events_after_destroy;
+    atomic_int  tx_results_after_destroy;
+    atomic_bool destroy_started;
+    atomic_int  tx_sent_ctrl;
+    atomic_int  tx_sent_audio;
+    atomic_int  tx_failed_ctrl;
+    atomic_int  tx_failed_audio;
+    atomic_int  tx_dropped;
+    atomic_uint last_close_code;
+} fw_ws_obs_t;
+
+static void fw_ws_test_on_event(orb_ws_t *ws, const orb_ws_event_t *evt, void *ud)
+{
+    (void)ws;
+    fw_ws_obs_t *o = (fw_ws_obs_t *)ud;
+    if (!o || !evt) return;
+    if (atomic_load(&o->destroy_started)) {
+        atomic_fetch_add(&o->events_after_destroy, 1);
+    }
+    if (evt->type == ORB_WS_EVT_CONNECTED) {
+        atomic_store(&o->connected, true);
+    } else if (evt->type == ORB_WS_EVT_TEXT) {
+        atomic_fetch_add(&o->text_events, 1);
+    } else if (evt->type == ORB_WS_EVT_CLOSED) {
+        atomic_store(&o->last_close_code, evt->close_code);
+        atomic_fetch_add(&o->closed_events, 1);
+    }
+}
+
+static void fw_ws_test_on_tx_result(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *ud)
+{
+    (void)ws;
+    fw_ws_obs_t *o = (fw_ws_obs_t *)ud;
+    if (!o || !res) return;
+    if (atomic_load(&o->destroy_started)) {
+        atomic_fetch_add(&o->tx_results_after_destroy, 1);
+    }
+    if (res->outcome == ORB_WS_TX_OUTCOME_SENT) {
+        if (res->tx_class == ORB_WS_TX_AUDIO) atomic_fetch_add(&o->tx_sent_audio, 1);
+        else atomic_fetch_add(&o->tx_sent_ctrl, 1);
+    } else if (res->outcome == ORB_WS_TX_OUTCOME_FAILED) {
+        if (res->tx_class == ORB_WS_TX_AUDIO) atomic_fetch_add(&o->tx_failed_audio, 1);
+        else atomic_fetch_add(&o->tx_failed_ctrl, 1);
+    } else if (res->outcome == ORB_WS_TX_OUTCOME_DROPPED) {
+        atomic_fetch_add(&o->tx_dropped, 1);
+    }
+}
+
+static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
+{
+    fw_ws_harness_reset();
+    fw_ws_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+
+    orb_ws_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = "ws://127.0.0.1:9999/realtime";
+    cfg.on_event = fw_ws_test_on_event;
+    cfg.on_tx_result = fw_ws_test_on_tx_result;
+    cfg.user_data = &obs;
+
+    orb_ws_t *ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    g_fw_ws.tracked_ws_ptr = ws;
+
+    /* Wait for CONNECTED event */
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) {
+        fw_ws_sleep_ms(5);
+    }
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+    ORB_TEST_CHECK(fw_orb_ws_is_connected(ws));
+
+    /* Hold TX task inside first send so we can saturate the real FIFO deterministically */
+    fw_ws_set_tx_gate(true);
+    const char *prime = "{\"action\":\"ping\"}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, prime, strlen(prime)), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) < 1; i++) {
+        fw_ws_sleep_ms(5);
+    }
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.tx_entered_send), 1);
+
+    /* Saturate AUDIO quota with 32 Base64 TEXT frames (ASR uplink) */
+    const char *asr_audio = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AAAA\"}";
+    for (int i = 0; i < 32; i++) {
+        ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
+                        ORB_NET_OK);
+    }
+    /* 33rd audio text frame and binary PCM frame MUST both fail with ORB_NET_ERR_QUEUE_FULL */
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
+                    ORB_NET_ERR_QUEUE_FULL);
+    uint8_t pcm[64] = {0};
+    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, pcm, sizeof(pcm)), ORB_NET_ERR_QUEUE_FULL);
+
+    /* Reserved 16 CONTROL slots MUST still accept control frames despite 100% audio saturation */
+    const char *ctrl = "{\"action\":\"playback.stopped\"}";
+    for (int i = 0; i < 16; i++) {
+        ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_OK);
+    }
+    /* 17th control frame exceeds total 48-slot FIFO -> ORB_NET_ERR_QUEUE_FULL */
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_ERR_QUEUE_FULL);
+
+    /* Release gate and inject 2 write failures -> verify SENT vs FAILED reporting */
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    g_fw_ws.send_fail_next = 2;
+    g_fw_ws.hold_tx_gate = false;
+    pthread_cond_broadcast(&g_fw_ws.gate_cv);
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+
+    for (int i = 0; i < 200; i++) {
+        orb_ws_tx_stats_t st;
+        fw_orb_ws_get_tx_stats(ws, &st);
+        if (st.sent_control + st.failed_control + st.sent_audio + st.failed_audio >= 49) {
+            break;
+        }
+        fw_ws_sleep_ms(5);
+    }
+
+    orb_ws_tx_stats_t st;
+    ORB_TEST_CHECK(fw_orb_ws_get_tx_stats(ws, &st));
+    ORB_TEST_EQ_INT(st.enqueued_audio, 32);
+    ORB_TEST_EQ_INT(st.enqueued_control, 17); /* 1 prime + 16 control */
+    ORB_TEST_EQ_INT(st.rejected_queue_full, 3);
+    /* First 2 writes failed (1 priming ctrl + 1 first audio frame) */
+    ORB_TEST_EQ_INT(st.failed_control + st.failed_audio, 2);
+    ORB_TEST_EQ_INT(st.sent_control + st.sent_audio, 47);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_failed_ctrl) + atomic_load(&obs.tx_failed_audio), 2);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl) + atomic_load(&obs.tx_sent_audio), 47);
+
+    /* Verify audio byte-cap (72 KiB) leaves 24 KiB reserved for control frames */
+    fw_ws_set_tx_gate(true);
+    int entered_before = atomic_load(&g_fw_ws.tx_entered_send);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, prime, strlen(prime)), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) <= entered_before; i++) {
+        fw_ws_sleep_ms(5);
+    }
+    uint8_t big_audio[4096];
+    memset(big_audio, 0x33, sizeof(big_audio));
+    for (int i = 0; i < 18; i++) { /* 18 * 4096 = 73,728 B = 72 KiB */
+        ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_OK);
+    }
+    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_ERR_QUEUE_FULL);
+    /* Control text still fits cleanly in reserved 24 KiB */
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_OK);
+    fw_ws_set_tx_gate(false);
+
+    /* Close -> subsequent sends and duplicate close MUST return ORB_NET_ERR_CLOSED */
+    ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "done"), ORB_NET_OK);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_ERR_CLOSED);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, pcm, sizeof(pcm)), ORB_NET_ERR_CLOSED);
+    ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "dup"), ORB_NET_ERR_CLOSED);
+
+    fw_orb_ws_destroy(ws);
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
+}
+
+static void test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf(void)
+{
+    fw_ws_harness_reset();
+    /* Simulate slow network matching esp_websocket_client.c:1535-1563:
+     * - close frame send takes 1100 ms (> 1s)
+     * - server STOPPED wait takes 2150 ms (> 1s and > 2000 ms close timeout, forcing REQUESTED_STOP_BIT)
+     * - late RX DATA + CLOSED + FINISH arrive while owner is waiting in orb_ws_destroy() */
+    g_fw_ws.close_send_delay_ms = 1100;
+    g_fw_ws.close_stopped_wait_delay_ms = 2150;
+    g_fw_ws.emit_late_rx_during_close = true;
+
+    fw_ws_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+
+    orb_ws_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = "wss://api.mosi.cn/v1/realtime";
+    cfg.on_event = fw_ws_test_on_event;
+    cfg.on_tx_result = fw_ws_test_on_tx_result;
+    cfg.user_data = &obs;
+
+    orb_ws_t *ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    g_fw_ws.tracked_ws_ptr = ws;
+
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) {
+        fw_ws_sleep_ms(5);
+    }
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    /* Initiate graceful close, let TX task enter esp_websocket_client_close_with_code() */
+    ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "slow network close"), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_close) < 1; i++) {
+        fw_ws_sleep_ms(5);
+    }
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.tx_entered_close), 1);
+
+    /* Owner calls destroy while slow close (> 1s send + > 2s STOPPED wait) is still in flight */
+    fw_ws_sleep_ms(100);
+    atomic_store(&obs.destroy_started, true);
+    uint64_t t0 = fw_ws_mono_ms();
+    fw_orb_ws_destroy(ws);
+    uint64_t destroy_ms = fw_ws_mono_ms() - t0;
+
+    /* Confirm slow close genuinely exceeded 1s on BOTH send and STOPPED wait, and forced-stop path ran */
+    ORB_TEST_CHECK(atomic_load(&g_fw_ws.close_timeout_ms_seen) >= 2000U);
+    ORB_TEST_CHECK(atomic_load(&g_fw_ws.close_elapsed_ms) >= 3000U);
+    ORB_TEST_CHECK(destroy_ms >= 2800U);
+    ORB_TEST_CHECK(atomic_load(&g_fw_ws.close_forced_stop));
+
+    /* Verify strict owner teardown order:
+     * close finishes -> TX joins (tx_done) -> SDK stop -> SDK destroy -> ws memory freed */
+    int i_close_enter  = fw_ws_trace_index(FW_WS_TRACE_CLOSE_ENTER);
+    int i_close_sent   = fw_ws_trace_index(FW_WS_TRACE_CLOSE_SENT);
+    int i_close_forced = fw_ws_trace_index(FW_WS_TRACE_CLOSE_TIMEOUT_FORCED);
+    int i_close_exit   = fw_ws_trace_index(FW_WS_TRACE_CLOSE_EXIT);
+    int i_tx_done      = fw_ws_trace_index(FW_WS_TRACE_TX_DONE_GIVE);
+    int i_stop_enter   = fw_ws_trace_index(FW_WS_TRACE_SDK_STOP_ENTER);
+    int i_stop_exit    = fw_ws_trace_index(FW_WS_TRACE_SDK_STOP_EXIT);
+    int i_sdk_destroy  = fw_ws_trace_index(FW_WS_TRACE_SDK_DESTROY);
+    int i_ws_free      = fw_ws_trace_index(FW_WS_TRACE_WS_FREE);
+
+    ORB_TEST_CHECK(i_close_enter >= 0);
+    ORB_TEST_CHECK(i_close_enter < i_close_sent);
+    ORB_TEST_CHECK(i_close_sent < i_close_forced);
+    ORB_TEST_CHECK(i_close_forced < i_close_exit);
+    ORB_TEST_CHECK(i_close_exit < i_tx_done);
+    ORB_TEST_CHECK(i_tx_done < i_stop_enter);
+    ORB_TEST_CHECK(i_stop_enter < i_stop_exit);
+    ORB_TEST_CHECK(i_stop_exit < i_sdk_destroy);
+    ORB_TEST_CHECK(i_sdk_destroy < i_ws_free);
+
+    /* Zero use-after-free violations and zero user callbacks after destroy started */
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
+    ORB_TEST_EQ_INT(atomic_load(&obs.events_after_destroy), 0);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_results_after_destroy), 0);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_parse_emotion_args_unit);
@@ -1287,5 +1528,7 @@ int main(void)
     ORB_TEST_RUN(test_live_rejection_speech_stopped_before_transcript_done_and_ready_boundary);
     ORB_TEST_RUN(test_live_rejection_speech_stopped_after_playback_finished);
     ORB_TEST_RUN(test_live_ws_backpressure_preserves_ack_state_and_playback_stopped);
+    ORB_TEST_RUN(test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes);
+    ORB_TEST_RUN(test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf);
     ORB_TEST_SUMMARY("test_svc_live");
 }
