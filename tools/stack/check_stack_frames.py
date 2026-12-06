@@ -28,6 +28,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 # Task entry points that must always exist as distinct non-inlined symbols with
 # valid Xtensa `entry` prologues in the linked firmware ELF.
@@ -478,7 +479,174 @@ def canonical_name(sym: str) -> str:
     return sym
 
 
-def parse_disassembly_text(disasm_text: str, audited_symbols: set[str]) -> ElfAuditData:
+_INSN_RE = re.compile(r"^\s*([0-9a-fA-F]+):\s+([0-9a-fA-F]+)\s+(.*)$")
+_MOVSP_RE = re.compile(r"\bmovsp\s+a1\s*,")
+_SP_ARITH_RE = re.compile(r"\b(?:sub|addi(?:\.n)?|addmi|add(?:\.n)?)\s+a1,\s*a1\b")
+_UNCOND_TERM_RE = re.compile(r"^(?:j|j\.l|jx|retw|retw\.n|ret|ret\.n)\b")
+_BRANCH_TARGET_RE = re.compile(
+    r"^(?:j|j\.l|b[a-z0-9_.]+)\s+(?:.*,\s*)?([0-9a-fA-F]+)(?:\s+<([^+>]+)(?:\+0x[0-9a-fA-F]+)?>)?\b"
+)
+_MAX_INLINE_GAP_BYTES = 64
+_MAX_RESYNCS_PER_FN = 16
+
+
+@dataclass(frozen=True)
+class _InsnLine:
+    addr: int
+    byte_len: int
+    text: str
+    raw_line: str
+
+
+def _parse_insn_lines(disasm_text: str) -> list[_InsnLine]:
+    out: list[_InsnLine] = []
+    for line in disasm_text.splitlines():
+        m = _INSN_RE.match(line)
+        if not m:
+            continue
+        hex_bytes = m.group(2)
+        if len(hex_bytes) % 2 != 0:
+            continue
+        out.append(
+            _InsnLine(
+                addr=int(m.group(1), 16),
+                byte_len=len(hex_bytes) // 2,
+                text=m.group(3).strip(),
+                raw_line=line.strip(),
+            )
+        )
+    return out
+
+
+def _is_dyn_sp_insn(insn_text: str) -> bool:
+    return bool(_MOVSP_RE.search(insn_text) or _SP_ARITH_RE.search(insn_text))
+
+
+def _collect_in_fn_branch_targets(
+    insns: list[_InsnLine],
+    fn_sym: str,
+    fn_start: int,
+    fn_end: int,
+) -> set[int]:
+    targets: set[int] = set()
+    for insn in insns:
+        m = _BRANCH_TARGET_RE.match(insn.text)
+        if not m:
+            continue
+        tgt_sym = m.group(2)
+        if tgt_sym is not None and tgt_sym != fn_sym:
+            continue
+        tgt = int(m.group(1), 16)
+        if fn_start <= tgt < fn_end:
+            targets.add(tgt)
+    return targets
+
+
+def _find_desync_resync_target(
+    insns: list[_InsnLine],
+    fn_sym: str,
+    fn_start: int,
+    fn_end: int,
+    hit_addrs: set[int],
+    min_gap_start: int,
+) -> tuple[int, int] | None:
+    """Find the earliest unconditional-jump inline padding/literal gap that caused
+    objdump instruction desynchronization at or before a dynamic-SP hit.
+
+    Returns `(gap_start, next_target)` only when:
+      1. An unconditional jump/terminator (`j`, `retw.n`, etc.) ends at `gap_start`.
+      2. A reachable in-function branch target `next_target` lies strictly ahead within
+         `_MAX_INLINE_GAP_BYTES` (`gap_start < next_target <= gap_start + 64`).
+      3. No in-function branch targets any address inside `[gap_start, next_target)`
+         (proving `[gap_start, next_target)` is unreachable alignment/literal filler).
+      4. `next_target` is missing from objdump's decoded instruction start addresses
+         (proving objdump stepped over `next_target` and desynchronized) OR a hit
+         fell strictly inside the unreachable filler `[gap_start, next_target)`.
+      5. At least one dynamic-SP hit lies at or after `gap_start`.
+    """
+    decoded_addrs = {i.addr for i in insns}
+    branch_targets = _collect_in_fn_branch_targets(insns, fn_sym, fn_start, fn_end)
+    if not branch_targets:
+        return None
+
+    for insn in insns:
+        if not _UNCOND_TERM_RE.match(insn.text):
+            continue
+        gap_start = insn.addr + insn.byte_len
+        if gap_start < min_gap_start:
+            continue
+        if not any(h >= gap_start for h in hit_addrs):
+            continue
+
+        # Earliest reachable branch target strictly after the unreachable gap start.
+        cands = [t for t in branch_targets if gap_start < t <= gap_start + _MAX_INLINE_GAP_BYTES]
+        if not cands:
+            continue
+        next_target = min(cands)
+
+        # Ensure nothing branches into [gap_start, next_target); otherwise it's live code!
+        if any(gap_start <= t < next_target for t in branch_targets):
+            continue
+
+        desynced = (next_target not in decoded_addrs) or any(
+            gap_start <= h < next_target for h in hit_addrs
+        )
+        if desynced:
+            return (gap_start, next_target)
+    return None
+
+
+def _scan_function_dyn_sp(
+    fn_sym: str,
+    fn_start: int,
+    insns: list[_InsnLine],
+    resync_fn: Callable[[int, int], str] | None,
+) -> list[str]:
+    """Scan an audited function for dynamic SP adjustments, resynchronizing ONLY
+    across provably unreachable unconditional-jump filler/literal gaps via `resync_fn`."""
+    cur_insns = list(insns)
+    if not cur_insns:
+        return []
+    fn_end = max(i.addr + max(i.byte_len, 1) for i in cur_insns)
+
+    min_gap_start = fn_start
+    for _ in range(_MAX_RESYNCS_PER_FN):
+        hits = [i for i in cur_insns if _is_dyn_sp_insn(i.text)]
+        if not hits:
+            return []
+        if resync_fn is None:
+            return [f"{fn_sym}: {h.raw_line}" for h in hits]
+
+        hit_addrs = {h.addr for h in hits}
+        gap = _find_desync_resync_target(
+            cur_insns, fn_sym, fn_start, fn_end, hit_addrs, min_gap_start
+        )
+        if gap is None:
+            return [f"{fn_sym}: {h.raw_line}" for h in hits]
+
+        gap_start, next_target = gap
+        resync_text = resync_fn(next_target, fn_end)
+        resync_insns = [
+            i for i in _parse_insn_lines(resync_text) if next_target <= i.addr < fn_end
+        ]
+        # Fail-closed: re-disassembly MUST cleanly start at the exact jump target address.
+        if not resync_insns or resync_insns[0].addr != next_target:
+            return [f"{fn_sym}: {h.raw_line}" for h in hits]
+
+        prefix = [i for i in cur_insns if i.addr < gap_start]
+        cur_insns = prefix + resync_insns
+        min_gap_start = next_target
+
+    # Exhausted resync cap: fail-closed with any remaining hits.
+    return [f"{fn_sym}: {h.raw_line}" for h in cur_insns if _is_dyn_sp_insn(h.text)]
+
+
+def parse_disassembly_text(
+    disasm_text: str,
+    audited_symbols: set[str],
+    *,
+    resync_fn: Callable[[int, int], str] | None = None,
+) -> ElfAuditData:
     """Parse Xtensa objdump `-d` output into function symbols, `entry` frames, and dynamic SP hits."""
     if not disasm_text or not disasm_text.strip():
         raise RuntimeError("objdump -d produced empty disassembly output")
@@ -494,25 +662,31 @@ def parse_disassembly_text(disasm_text: str, audited_symbols: set[str]) -> ElfAu
     dyn_adjust: list[str] = []
     total_entry_count = 0
 
-    fn_re = re.compile(r"^[0-9a-fA-F]+ <([^>]+)>:")
+    fn_re = re.compile(r"^([0-9a-fA-F]+) <([^>]+)>:")
     entry_re = re.compile(r"\bentry\s+a1,\s+(0x[0-9a-fA-F]+|\d+)\b")
-    # In Xtensa Windowed ABI, GCC emits `movsp a1, a<reg>` for alloca/VLA/>32KiB frames.
-    # Also catch direct `a1` arithmetic (`addi/addi.n/addmi/sub/add/add.n a1, a1, ...`)
-    # across the ENTIRE function body (not capped at the first 12 instructions).
-    movsp_re = re.compile(r"\bmovsp\s+a1\s*,")
-    sp_arith_re = re.compile(r"\b(?:sub|addi(?:\.n)?|addmi|add(?:\.n)?)\s+a1,\s*a1\b")
 
     cur_sym: str | None = None
     cur_canon: str | None = None
+    cur_fn_start: int = 0
     seen_entry = False
+    cur_audited_insns: list[_InsnLine] = []
+
+    def flush_cur_fn() -> None:
+        if cur_sym and cur_canon and cur_canon in audited_symbols and cur_audited_insns:
+            dyn_adjust.extend(
+                _scan_function_dyn_sp(cur_sym, cur_fn_start, cur_audited_insns, resync_fn)
+            )
 
     for line in disasm_text.splitlines():
         m = fn_re.match(line)
         if m:
-            cur_sym = m.group(1)
+            flush_cur_fn()
+            cur_fn_start = int(m.group(1), 16)
+            cur_sym = m.group(2)
             cur_canon = canonical_name(cur_sym)
             disassembled_fns.setdefault(cur_canon, []).append(cur_sym)
             seen_entry = False
+            cur_audited_insns = []
             continue
         if not cur_sym or not cur_canon:
             continue
@@ -529,8 +703,18 @@ def parse_disassembly_text(disasm_text: str, audited_symbols: set[str]) -> ElfAu
                 continue
 
         if cur_canon in audited_symbols:
-            if movsp_re.search(line) or sp_arith_re.search(line):
-                dyn_adjust.append(f"{cur_sym}: {line.strip()}")
+            im = _INSN_RE.match(line)
+            if im and len(im.group(2)) % 2 == 0:
+                cur_audited_insns.append(
+                    _InsnLine(
+                        addr=int(im.group(1), 16),
+                        byte_len=len(im.group(2)) // 2,
+                        text=im.group(3).strip(),
+                        raw_line=line.strip(),
+                    )
+                )
+
+    flush_cur_fn()
 
     if not disassembled_fns or total_entry_count == 0:
         raise RuntimeError(
@@ -563,7 +747,25 @@ def parse_elf_frames(
         raise RuntimeError(
             f"objdump -d failed (rc={proc.returncode}): {proc.stderr.strip()}"
         )
-    return parse_disassembly_text(proc.stdout, audited_symbols)
+
+    def _resync_range(start_addr: int, stop_addr: int) -> str:
+        rproc = subprocess.run(
+            [
+                objdump,
+                "-d",
+                f"--start-address=0x{start_addr:x}",
+                f"--stop-address=0x{stop_addr:x}",
+                elf_path,
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        if rproc.returncode != 0:
+            return ""
+        return rproc.stdout
+
+    return parse_disassembly_text(proc.stdout, audited_symbols, resync_fn=_resync_range)
 
 
 def resolve_audited_symbol(

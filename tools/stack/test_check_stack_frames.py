@@ -32,11 +32,13 @@ def _build_synthetic_disassembly(
     omit: set[str] | None = None,
     no_entry: set[str] | None = None,
     extra_insns: dict[str, list[str]] | None = None,
+    raw_fn_bodies: dict[str, tuple[str, int, list[str]]] | None = None,
     frame_overrides: dict[str, int] | None = None,
 ) -> str:
     omit = omit or set()
     no_entry = no_entry or set()
     extra_insns = extra_insns or {}
+    raw_fn_bodies = raw_fn_bodies or {}
     frame_overrides = frame_overrides or {}
 
     lines = [
@@ -50,6 +52,12 @@ def _build_synthetic_disassembly(
     addr = 0x42000000
     for sym in _all_non_inlined_symbols():
         if sym in omit:
+            continue
+        if sym in raw_fn_bodies:
+            exact_sym, start_addr, body_lines = raw_fn_bodies[sym]
+            lines.append(f"{start_addr:08x} <{exact_sym}>:")
+            lines.extend(body_lines)
+            lines.append("")
             continue
         lines.append(f"{addr:08x} <{sym}>:")
         if sym not in no_entry:
@@ -71,6 +79,7 @@ def _write_mock_objdump(
     i_out: str,
     f_out: str,
     d_out: str,
+    resync_map: dict[str, str] | None = None,
     rc_i: int = 0,
     rc_f: int = 0,
     rc_d: int = 0,
@@ -82,6 +91,12 @@ def _write_mock_objdump(
     f_file.write_text(f_out, encoding="utf-8")
     d_file.write_text(d_out, encoding="utf-8")
 
+    resync_files: dict[str, str] = {}
+    for idx, (start_hex, text) in enumerate((resync_map or {}).items()):
+        rf = path.parent / f"{path.name}_r{idx}.txt"
+        rf.write_text(text, encoding="utf-8")
+        resync_files[start_hex.lower()] = str(rf)
+
     script = f"""#!/usr/bin/env python3
 import sys
 arg = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -92,6 +107,14 @@ if arg == "-f":
     sys.stdout.write(open({str(f_file)!r}, encoding="utf-8").read())
     sys.exit({rc_f})
 if arg == "-d":
+    resync_files = {resync_files!r}
+    for a in sys.argv[2:]:
+        if a.startswith("--start-address="):
+            key = a.split("=", 1)[1].lower()
+            if key in resync_files:
+                sys.stdout.write(open(resync_files[key], encoding="utf-8").read())
+                sys.exit(0)
+            sys.exit(1)
     sys.stdout.write(open({str(d_file)!r}, encoding="utf-8").read())
     sys.exit({rc_d})
 sys.exit(2)
@@ -272,6 +295,150 @@ class StackAuditHardeningTests(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("task stack 3072 B", res.stderr)
+
+    def test_resyncs_j_skipped_inline_literal_desync_false_positive(self) -> None:
+        """Real ESP32-S3 byte pattern from flush_playback_and_enqueue_acks$constprop$0:
+        `420be11d: j 420be124` jumps over 4-byte inline padding `420be120..420be123`
+        (`00 31 e6 12`), causing sequential objdump to desynchronize and decode
+        `420be123: d4c112` as a bogus `addi a1, a1, -44` straddling real `420be124: l32r a12`.
+        """
+        desync_body = [
+            "420be118:\t12ea21        \tl32r\ta2, 42082cc0",
+            "420be11b:\t699c      \tbeqz.n\ta9, 420be135 <flush_playback_and_enqueue_acks$constprop$0+0x79>",
+            "420be11d:\t0000c6        \tj\t420be124 <flush_playback_and_enqueue_acks$constprop$0+0x68>",
+            "420be120:\te63100        \tee.ldf.64.xp\tf3, f14, a0, a1",
+            "420be123:\td4c112        \taddi\ta1, a1, -44",
+            "420be126:\te7a112        \tmovi\ta1, 0x1e7",
+            "420be129:\t02dd12        \taddmi\ta1, a13, 0x200",
+            "420be12c:\t50a0b2        \tmovi\ta11, 80",
+            "420be12f:\t12aa81        \tl32r\ta8, 42082bd8",
+            "420be132:\t0008e0        \tcallx8\ta8",
+            "420be135:\tf01d      \tretw.n",
+        ]
+        fn_body = [
+            "420be0bc:\t008136        \tentry\ta1, 64",
+            *desync_body,
+        ]
+        disasm = _build_synthetic_disassembly(
+            raw_fn_bodies={
+                "flush_playback_and_enqueue_acks": (
+                    "flush_playback_and_enqueue_acks$constprop$0",
+                    0x420BE0BC,
+                    fn_body,
+                )
+            }
+        )
+
+        # Without resync_fn (pre-fix behavior / fail-closed), bogus addi a1 is flagged.
+        no_resync = csf.parse_disassembly_text(disasm, {"flush_playback_and_enqueue_acks"})
+        self.assertEqual(len(no_resync.dyn_adjust), 1)
+        self.assertIn("420be123", no_resync.dyn_adjust[0])
+
+        # With resync at jump target 0x420be124, real instructions contain no dynamic SP adjust.
+        true_resync = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420be124 <flush_playback_and_enqueue_acks$constprop$0+0x68>:",
+                "420be124:\t12d4c1        \tl32r\ta12, 42082c74",
+                "420be127:\t12e7a1        \tl32r\ta10, 42082cc4",
+                "420be12a:\t02dd      \tmov.n\ta13, a2",
+                "420be12c:\t50a0b2        \tmovi\ta11, 80",
+                "420be12f:\t12aa81        \tl32r\ta8, 42082bd8",
+                "420be132:\t0008e0        \tcallx8\ta8",
+                "420be135:\tf01d      \tretw.n",
+            ]
+        )
+        mock = self.tmp_dir / "resync_ok_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=disasm,
+            resync_map={"0x420be124": true_resync},
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+        self.assertIn("STACK AUDIT PASSED", res.stdout)
+
+    def test_still_rejects_real_addi_a1_after_j_resync(self) -> None:
+        """If a real `addi a1, a1, -128` exists in the resynchronized code after a `j` gap,
+        the audit MUST still fail (no silent ignoring of dynamic SP adjustments)."""
+        fn_body = [
+            "420be0bc:\t008136        \tentry\ta1, 64",
+            "420be11d:\t0000c6        \tj\t420be124 <flush_playback_and_enqueue_acks$constprop$0+0x68>",
+            "420be120:\te63100        \tee.ldf.64.xp\tf3, f14, a0, a1",
+            "420be123:\td4c112        \taddi\ta1, a1, -44",
+            "420be126:\te7a112        \tmovi\ta1, 0x1e7",
+            "420be129:\t02dd12        \taddmi\ta1, a13, 0x200",
+            "420be12c:\t80c112        \taddi\ta1, a1, -128",
+            "420be12f:\tf01d      \tretw.n",
+        ]
+        disasm = _build_synthetic_disassembly(
+            raw_fn_bodies={
+                "flush_playback_and_enqueue_acks": (
+                    "flush_playback_and_enqueue_acks$constprop$0",
+                    0x420BE0BC,
+                    fn_body,
+                )
+            }
+        )
+        resync_with_real_addi = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420be124 <flush_playback_and_enqueue_acks$constprop$0+0x68>:",
+                "420be124:\t12d4c1        \tl32r\ta12, 42082c74",
+                "420be127:\t12e7a1        \tl32r\ta10, 42082cc4",
+                "420be12a:\t02dd      \tmov.n\ta13, a2",
+                "420be12c:\t80c112        \taddi\ta1, a1, -128",
+                "420be12f:\tf01d      \tretw.n",
+            ]
+        )
+        mock = self.tmp_dir / "resync_real_addi_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=disasm,
+            resync_map={"0x420be124": resync_with_real_addi},
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Dynamic SP adjustment in audited function", res.stderr)
+        self.assertIn("420be12c", res.stderr)
+
+    def test_still_rejects_reachable_addi_a1_inside_j_span_when_branch_targets_it(self) -> None:
+        """If another branch targets the bytes after `j`, they are live code (not unreachable
+        filler) and any `addi a1, a1` inside MUST fail the audit."""
+        fn_body = [
+            "420be0bc:\t008136        \tentry\ta1, 64",
+            "420be0bf:\t000016        \tbeqz\ta9, 420be0c5 <flush_playback_and_enqueue_acks+0x9>",
+            "420be0c2:\t0000c6        \tj\t420be0c8 <flush_playback_and_enqueue_acks+0xc>",
+            "420be0c5:\td4c112        \taddi\ta1, a1, -44",
+            "420be0c8:\tf01d      \tretw.n",
+        ]
+        disasm = _build_synthetic_disassembly(
+            raw_fn_bodies={
+                "flush_playback_and_enqueue_acks": (
+                    "flush_playback_and_enqueue_acks",
+                    0x420BE0BC,
+                    fn_body,
+                )
+            }
+        )
+        mock = self.tmp_dir / "reachable_addi_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=disasm,
+            resync_map={"0x420be0c8": "420be0c8:\tf01d      \tretw.n\n"},
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("Dynamic SP adjustment in audited function", res.stderr)
+        self.assertIn("420be0c5", res.stderr)
 
     def test_rejects_psram_stack_disabled_in_sdkconfig(self) -> None:
         bad_sdk = self.tmp_dir / "sdkconfig"
