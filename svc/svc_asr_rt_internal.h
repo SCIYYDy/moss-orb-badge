@@ -1,6 +1,7 @@
 #pragma once
 
 #include "svc_asr_rt.h"
+#include "orb_platform_net.h"
 #include <stddef.h>
 
 #ifdef __cplusplus
@@ -25,6 +26,12 @@ const char *svc_asr_rt_stop_payload(void);
  * machine (same handler invoked on ORB_WS_EVT_TEXT).
  */
 void svc_asr_rt_handle_text_event(svc_asr_rt_t *asr, const char *json, size_t len);
+
+/**
+ * Feed a single WS TX outcome receipt directly into the ASR control-frame
+ * correlation state machine (same handler invoked on orb_ws_config_t.on_tx_result).
+ */
+void svc_asr_rt_handle_tx_result(svc_asr_rt_t *asr, const orb_ws_tx_result_t *res);
 
 #ifdef __cplusplus
 }

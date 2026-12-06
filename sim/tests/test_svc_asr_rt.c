@@ -451,6 +451,118 @@ static void test_asr_backpressure_tail_and_stop_retry_and_control_quota(void)
     mock_net_reset();
 }
 
+static void test_asr_stop_preemptive_tx_failure_not_overwritten(void)
+{
+    mock_net_reset();
+    asr_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    svc_asr_rt_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cbs.on_error = obs_on_error;
+    cfg.user_data = &obs;
+
+    svc_asr_rt_t *asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_IDLE);
+
+    /* Simulate TX callback firing FAILED before orb_ws_send_text() returns to caller */
+    mock_ws_set_sync_ctrl_write_fail_next(1, ORB_NET_ERR_IO);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_ERR_IO);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 1);
+    ORB_TEST_EQ_INT(obs.error_count, 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_FAILED);
+
+    /* Retry MUST actually send a second session.stop (pre-fix bug overwrote stop_sent=true!) */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_SENT);
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(1));
+
+    /* Subsequent stop after confirmed SENT is an idempotent no-op */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+
+    svc_asr_rt_destroy(asr);
+    mock_net_reset();
+}
+
+static void test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close(void)
+{
+    uint8_t chunk[SVC_ASR_RT_CHUNK_BYTES];
+    memset(chunk, 0x2A, sizeof(chunk));
+
+    /* A. Distinguish ENQUEUED vs SENT, ignore audio / mismatched control receipts, retry on wire FAILED */
+    mock_net_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    asr_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    svc_asr_rt_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.cbs.on_error = obs_on_error;
+    cfg.user_data = &obs;
+
+    svc_asr_rt_t *asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
+
+    /* Duplicate stop while ENQUEUED does NOT enqueue a second frame */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+
+    /* Failing the queued AUDIO frame MUST NOT affect session.stop ENQUEUED state */
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, true), 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
+    ORB_TEST_EQ_INT(obs.error_count, 0);
+
+    /* Mismatched-length control receipt MUST NOT match or corrupt session.stop state */
+    orb_ws_tx_result_t bogus = {
+        .tx_class = ORB_WS_TX_CONTROL,
+        .binary = false,
+        .len = 999,
+        .outcome = ORB_WS_TX_OUTCOME_FAILED,
+        .err_code = ORB_NET_ERR_IO,
+    };
+    svc_asr_rt_handle_tx_result(asr, &bogus);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
+    ORB_TEST_EQ_INT(obs.error_count, 0);
+
+    /* Now drain the real session.stop with wire failure -> transitions to FAILED */
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, true), 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_FAILED);
+    ORB_TEST_EQ_INT(obs.error_count, 1);
+
+    /* Retry enqueues fresh session.stop -> ENQUEUED -> drain SENT -> confirmed SENT */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 3);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
+    ORB_TEST_EQ_INT(mock_ws_fifo_drain(1, false), 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_SENT);
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(2));
+    svc_asr_rt_destroy(asr);
+
+    /* B. Socket closes while session.stop is still in FIFO -> DROPPED marks FAILED & closed=true */
+    mock_net_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    memset(&obs, 0, sizeof(obs));
+    asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_ENQUEUED);
+    ORB_TEST_CHECK(!svc_asr_rt_is_closed(asr));
+
+    mock_ws_emit_closed(1006, "reset");
+    ORB_TEST_CHECK(svc_asr_rt_is_closed(asr));
+    ORB_TEST_EQ_INT(svc_asr_rt_stop_state(asr), SVC_ASR_STOP_FAILED);
+    ORB_TEST_EQ_INT(obs.error_count, 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_ERR_CLOSED);
+
+    svc_asr_rt_destroy(asr);
+    mock_net_reset();
+}
+
 /* ---- Direct Host Tests of Firmware firmware/components/orb_net/orb_net_ws.c ---- */
 #define ORB_NET_WS_HOST_TEST 1
 #include "../../firmware/components/orb_net/orb_net_ws.c"
@@ -652,6 +764,8 @@ int main(void)
     ORB_TEST_RUN(test_asr_partial_revision_gating_and_done_override);
     ORB_TEST_RUN(test_asr_pcm_chunking_and_stop_payload);
     ORB_TEST_RUN(test_asr_backpressure_tail_and_stop_retry_and_control_quota);
+    ORB_TEST_RUN(test_asr_stop_preemptive_tx_failure_not_overwritten);
+    ORB_TEST_RUN(test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close);
     ORB_TEST_RUN(test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipts);
     ORB_TEST_SUMMARY("test_svc_asr_rt");
 }

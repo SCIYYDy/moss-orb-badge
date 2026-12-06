@@ -25,6 +25,13 @@ extern "C" {
 
 typedef struct svc_asr_rt svc_asr_rt_t;
 
+typedef enum {
+    SVC_ASR_STOP_IDLE = 0,  /**< session.stop not yet requested */
+    SVC_ASR_STOP_ENQUEUED,  /**< session.stop accepted into WS TX FIFO, wire write pending */
+    SVC_ASR_STOP_SENT,      /**< session.stop confirmed written to underlying WS transport */
+    SVC_ASR_STOP_FAILED,    /**< session.stop wire write failed or dropped before send */
+} svc_asr_stop_state_t;
+
 typedef struct {
     char   segment_id[32];
     int    revision;
@@ -78,6 +85,16 @@ bool svc_asr_rt_is_ready(const svc_asr_rt_t *asr);
 
 /** Returns true once `session.completed` has been received. */
 bool svc_asr_rt_is_completed(const svc_asr_rt_t *asr);
+
+/**
+ * Query session.stop transmission state (thread-safe).
+ * Distinguishes queued (`SVC_ASR_STOP_ENQUEUED`) from confirmed wire write
+ * (`SVC_ASR_STOP_SENT`) and wire failure/drop (`SVC_ASR_STOP_FAILED`).
+ */
+svc_asr_stop_state_t svc_asr_rt_stop_state(const svc_asr_rt_t *asr);
+
+/** Returns true once the underlying WebSocket connection has closed. */
+bool svc_asr_rt_is_closed(const svc_asr_rt_t *asr);
 
 #ifdef __cplusplus
 }

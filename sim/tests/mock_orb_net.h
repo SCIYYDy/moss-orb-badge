@@ -33,6 +33,7 @@ uint16_t          mock_ws_sent_close_code(void);
 void   mock_ws_set_fail_next_text(int count, int rc);
 void   mock_ws_set_fail_next_audio(int count, int rc);
 void   mock_ws_set_fail_on_substring(const char *substr, int count, int rc);
+void   mock_ws_set_sync_ctrl_write_fail_next(int count, int err_code);
 void   mock_ws_enable_fifo_quota(bool enable, size_t max_items, size_t audio_max_items);
 size_t mock_ws_fifo_drain(size_t max_items, bool simulate_write_fail);
 size_t mock_ws_fifo_depth(void);

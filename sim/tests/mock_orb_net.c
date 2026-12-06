@@ -42,6 +42,8 @@ static int  s_fail_audio_rc = ORB_NET_OK;
 static char s_fail_substr[64];
 static int  s_fail_substr_count = 0;
 static int  s_fail_substr_rc = ORB_NET_OK;
+static int  s_sync_ctrl_fail_count = 0;
+static int  s_sync_ctrl_fail_err = ORB_NET_ERR_IO;
 
 static bool             s_fifo_enabled = false;
 static size_t           s_fifo_max_items = 48;
@@ -78,6 +80,8 @@ void mock_net_reset(void)
     s_fail_substr[0] = '\0';
     s_fail_substr_count = 0;
     s_fail_substr_rc = ORB_NET_OK;
+    s_sync_ctrl_fail_count = 0;
+    s_sync_ctrl_fail_err = ORB_NET_ERR_IO;
 
     s_fifo_enabled = false;
     s_fifo_max_items = 48;
@@ -115,6 +119,12 @@ void mock_ws_set_fail_on_substring(const char *substr, int count, int rc)
     snprintf(s_fail_substr, sizeof(s_fail_substr), "%s", substr ? substr : "");
     s_fail_substr_count = count;
     s_fail_substr_rc = rc;
+}
+
+void mock_ws_set_sync_ctrl_write_fail_next(int count, int err_code)
+{
+    s_sync_ctrl_fail_count = count;
+    s_sync_ctrl_fail_err = err_code ? err_code : ORB_NET_ERR_IO;
 }
 
 void mock_ws_enable_fifo_quota(bool enable, size_t max_items, size_t audio_max_items)
@@ -303,20 +313,27 @@ static int mock_ws_admit(orb_ws_t *ws, size_t len, bool binary, orb_ws_tx_class_
         s_fifo_count++;
         if (tx_class == ORB_WS_TX_AUDIO) s_fifo_audio_count++;
     }
+    bool sync_ctrl_fail = (!s_fifo_enabled && tx_class == ORB_WS_TX_CONTROL && s_sync_ctrl_fail_count > 0);
+    if (sync_ctrl_fail) {
+        s_sync_ctrl_fail_count--;
+    }
     if (tx_class == ORB_WS_TX_AUDIO) {
         ws->tx_stats.enqueued_audio++;
         if (!s_fifo_enabled) ws->tx_stats.sent_audio++;
     } else {
         ws->tx_stats.enqueued_control++;
-        if (!s_fifo_enabled) ws->tx_stats.sent_control++;
+        if (!s_fifo_enabled) {
+            if (sync_ctrl_fail) ws->tx_stats.failed_control++;
+            else ws->tx_stats.sent_control++;
+        }
     }
     if (!s_fifo_enabled && ws->on_tx_result) {
         orb_ws_tx_result_t res = {
             .tx_class = tx_class,
             .binary = binary,
             .len = len,
-            .outcome = ORB_WS_TX_OUTCOME_SENT,
-            .err_code = ORB_NET_OK,
+            .outcome = sync_ctrl_fail ? ORB_WS_TX_OUTCOME_FAILED : ORB_WS_TX_OUTCOME_SENT,
+            .err_code = sync_ctrl_fail ? s_sync_ctrl_fail_err : ORB_NET_OK,
         };
         ws->on_tx_result(ws, &res, ws->user_data);
     }

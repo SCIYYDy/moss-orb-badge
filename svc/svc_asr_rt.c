@@ -8,7 +8,26 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#else
+#include <pthread.h>
+#endif
+
 #define ASR_RT_MAX_TRACKED_SEGS 32
+#define ASR_RT_CTRL_FIFO_CAP    8U
+
+typedef enum {
+    ASR_CTRL_KIND_NONE = 0,
+    ASR_CTRL_KIND_STOP = 1,
+} asr_ctrl_kind_t;
+
+typedef struct {
+    uint32_t        seq;
+    asr_ctrl_kind_t kind;
+    size_t          len;
+} asr_ctrl_tx_t;
 
 typedef struct {
     bool     used;
@@ -23,10 +42,27 @@ struct svc_asr_rt {
     svc_asr_rt_callbacks_t cbs;
     void                  *user_data;
 
-    bool     ready;
-    bool     completed;
-    bool     stop_sent;
-    uint32_t event_seq;
+    /* Strict leaf lock protecting cross-thread control & lifecycle state
+     * (ready, completed, closed, stop_state, ctrl_fifo). NEVER held across
+     * orb_ws_* calls or user callbacks. */
+#ifdef ESP_PLATFORM
+    SemaphoreHandle_t mu;
+#else
+    pthread_mutex_t   mu;
+    bool              mu_inited;
+#endif
+
+    bool                 ready;
+    bool                 completed;
+    bool                 closed;
+    svc_asr_stop_state_t stop_state;
+    uint32_t             stop_active_seq;
+    int                  stop_last_err;
+    uint32_t             ctrl_next_seq;
+    asr_ctrl_tx_t        ctrl_fifo[ASR_RT_CTRL_FIFO_CAP];
+    size_t               ctrl_head;
+    size_t               ctrl_count;
+    uint32_t             event_seq;
 
     char   session_id[96];
     char   task_id[96];
@@ -41,6 +77,46 @@ struct svc_asr_rt {
     uint8_t pcm_buf[SVC_ASR_RT_CHUNK_BYTES];
     size_t  pcm_len;
 };
+
+static void asr_lock(svc_asr_rt_t *asr)
+{
+    if (!asr) return;
+#ifdef ESP_PLATFORM
+    if (asr->mu) xSemaphoreTake(asr->mu, portMAX_DELAY);
+#else
+    if (asr->mu_inited) pthread_mutex_lock(&asr->mu);
+#endif
+}
+
+static void asr_unlock(svc_asr_rt_t *asr)
+{
+    if (!asr) return;
+#ifdef ESP_PLATFORM
+    if (asr->mu) xSemaphoreGive(asr->mu);
+#else
+    if (asr->mu_inited) pthread_mutex_unlock(&asr->mu);
+#endif
+}
+
+static void asr_ctrl_remove_seq_locked(svc_asr_rt_t *asr, uint32_t seq)
+{
+    if (!asr || asr->ctrl_count == 0) return;
+    size_t found = asr->ctrl_count;
+    for (size_t i = 0; i < asr->ctrl_count; i++) {
+        size_t idx = (asr->ctrl_head + i) % ASR_RT_CTRL_FIFO_CAP;
+        if (asr->ctrl_fifo[idx].seq == seq) {
+            found = i;
+            break;
+        }
+    }
+    if (found >= asr->ctrl_count) return;
+    for (size_t i = found; i + 1U < asr->ctrl_count; i++) {
+        size_t dst = (asr->ctrl_head + i) % ASR_RT_CTRL_FIFO_CAP;
+        size_t src = (asr->ctrl_head + i + 1U) % ASR_RT_CTRL_FIFO_CAP;
+        asr->ctrl_fifo[dst] = asr->ctrl_fifo[src];
+    }
+    asr->ctrl_count--;
+}
 
 static asr_seg_track_t *asr_find_or_alloc_seg(svc_asr_rt_t *asr, const char *segment_id)
 {
@@ -144,7 +220,9 @@ void svc_asr_rt_handle_text_event(svc_asr_rt_t *asr, const char *json, size_t le
         if (cJSON_IsString(jtid) && jtid->valuestring) {
             snprintf(asr->task_id, sizeof(asr->task_id), "%s", jtid->valuestring);
         }
+        asr_lock(asr);
         asr->ready = true;
+        asr_unlock(asr);
         if (asr->cbs.on_ready) {
             asr->cbs.on_ready(asr->session_id, asr->task_id, asr->user_data);
         }
@@ -205,7 +283,9 @@ void svc_asr_rt_handle_text_event(svc_asr_rt_t *asr, const char *json, size_t le
         if (cJSON_IsNumber(jcnt)) asr->done_seg_count = jcnt->valueint;
         if (cJSON_IsNumber(jdur)) asr->done_duration_s = jdur->valuedouble;
     } else if (strcmp(kind, "session.completed") == 0) {
+        asr_lock(asr);
         asr->completed = true;
+        asr_unlock(asr);
         if (asr->cbs.on_completed) {
             asr->cbs.on_completed(asr->done_seg_count, asr->done_duration_s, asr->user_data);
         }
@@ -241,7 +321,10 @@ static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_
             break;
 
         case ORB_WS_EVT_CLOSED:
+            asr_lock(asr);
             asr->ready = false;
+            asr->closed = true;
+            asr_unlock(asr);
             if (asr->cbs.on_closed) {
                 asr->cbs.on_closed(evt->close_code, evt->close_reason ? evt->close_reason : "", asr->user_data);
             }
@@ -252,18 +335,57 @@ static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_
     }
 }
 
+void svc_asr_rt_handle_tx_result(svc_asr_rt_t *asr, const orb_ws_tx_result_t *res)
+{
+    if (!asr || !res) return;
+    if (res->tx_class != ORB_WS_TX_CONTROL) return;
+
+    bool notify_err = false;
+    const char *err_code_str = NULL;
+    const char *err_msg = NULL;
+    void (*err_cb)(const char *, const char *, void *) = NULL;
+    void *err_ud = NULL;
+
+    asr_lock(asr);
+    if (asr->ctrl_count > 0) {
+        asr_ctrl_tx_t head = asr->ctrl_fifo[asr->ctrl_head];
+        if (!res->binary && res->len == head.len) {
+            asr->ctrl_head = (asr->ctrl_head + 1U) % ASR_RT_CTRL_FIFO_CAP;
+            asr->ctrl_count--;
+            if (head.kind == ASR_CTRL_KIND_STOP && head.seq == asr->stop_active_seq) {
+                if (res->outcome == ORB_WS_TX_OUTCOME_SENT) {
+                    asr->stop_state = SVC_ASR_STOP_SENT;
+                    asr->stop_last_err = ORB_NET_OK;
+                } else {
+                    asr->stop_state = SVC_ASR_STOP_FAILED;
+                    asr->stop_last_err = (res->err_code != ORB_NET_OK)
+                                             ? res->err_code
+                                             : ORB_NET_ERR_IO;
+                    notify_err = true;
+                    if (res->outcome == ORB_WS_TX_OUTCOME_DROPPED) {
+                        err_code_str = "ws_tx_dropped";
+                        err_msg = "websocket control dropped on close";
+                    } else {
+                        err_code_str = "ws_tx_failed";
+                        err_msg = "websocket control write failed";
+                    }
+                    err_cb = asr->cbs.on_error;
+                    err_ud = asr->user_data;
+                }
+            }
+        }
+    }
+    asr_unlock(asr);
+
+    if (notify_err && err_cb) {
+        err_cb(err_code_str, err_msg, err_ud);
+    }
+}
+
 static void asr_ws_tx_result_cb(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *user_data)
 {
     (void)ws;
-    svc_asr_rt_t *asr = (svc_asr_rt_t *)user_data;
-    if (!asr || !res || res->outcome != ORB_WS_TX_OUTCOME_FAILED) return;
-    if (res->tx_class == ORB_WS_TX_CONTROL) {
-        /* If session.stop failed to write out on wire, allow retry if still open */
-        asr->stop_sent = false;
-        if (asr->cbs.on_error) {
-            asr->cbs.on_error("ws_tx_failed", "websocket control write failed", asr->user_data);
-        }
-    }
+    svc_asr_rt_handle_tx_result((svc_asr_rt_t *)user_data, res);
 }
 
 svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
@@ -308,6 +430,21 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
         memset(key_buf, 0, sizeof(key_buf));
         return NULL;
     }
+#ifdef ESP_PLATFORM
+    asr->mu = xSemaphoreCreateMutex();
+    if (!asr->mu) {
+        memset(key_buf, 0, sizeof(key_buf));
+        orb_net_free(asr);
+        return NULL;
+    }
+#else
+    if (pthread_mutex_init(&asr->mu, NULL) != 0) {
+        memset(key_buf, 0, sizeof(key_buf));
+        orb_net_free(asr);
+        return NULL;
+    }
+    asr->mu_inited = true;
+#endif
     if (cfg) {
         asr->cbs = cfg->cbs;
         asr->user_data = cfg->user_data;
@@ -335,6 +472,11 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
     memset(auth_val, 0, sizeof(auth_val));
 
     if (!asr->ws) {
+#ifdef ESP_PLATFORM
+        if (asr->mu) vSemaphoreDelete(asr->mu);
+#else
+        if (asr->mu_inited) pthread_mutex_destroy(&asr->mu);
+#endif
         orb_net_free(asr);
         return NULL;
     }
@@ -344,7 +486,14 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
 int svc_asr_rt_feed_pcm(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
 {
     if (!asr || (!pcm && len > 0)) return ORB_NET_ERR_INVALID;
-    if (asr->stop_sent || !asr->ws) return ORB_NET_ERR_CLOSED;
+
+    asr_lock(asr);
+    bool disallow = asr->closed ||
+                    asr->stop_state == SVC_ASR_STOP_ENQUEUED ||
+                    asr->stop_state == SVC_ASR_STOP_SENT ||
+                    !asr->ws;
+    asr_unlock(asr);
+    if (disallow) return ORB_NET_ERR_CLOSED;
 
     size_t off = 0;
     while (off < len) {
@@ -375,25 +524,78 @@ int svc_asr_rt_feed_pcm(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
 int svc_asr_rt_stop(svc_asr_rt_t *asr)
 {
     if (!asr || !asr->ws) return ORB_NET_ERR_INVALID;
-    if (asr->stop_sent) return ORB_NET_OK;
+
+    asr_lock(asr);
+    svc_asr_stop_state_t cur_st = asr->stop_state;
+    bool closed = asr->closed;
+    asr_unlock(asr);
+
+    if (cur_st == SVC_ASR_STOP_ENQUEUED || cur_st == SVC_ASR_STOP_SENT) {
+        return ORB_NET_OK;
+    }
+    if (closed) {
+        return ORB_NET_ERR_CLOSED;
+    }
 
     if (asr->pcm_len > 0) {
         int rc = send_audio_chunk(asr, asr->pcm_buf, asr->pcm_len);
         if (rc != ORB_NET_OK) {
-            /* Keep tail PCM in pcm_buf and leave stop_sent false so caller can retry */
+            /* Keep tail PCM in pcm_buf and leave stop_state retryable */
             return rc;
         }
         asr->pcm_len = 0;
     }
 
     const char *stop_msg = svc_asr_rt_stop_payload();
-    int rc = orb_ws_send_text(asr->ws, stop_msg, strlen(stop_msg));
+    size_t stop_len = strlen(stop_msg);
+
+    asr_lock(asr);
+    if (asr->stop_state == SVC_ASR_STOP_ENQUEUED || asr->stop_state == SVC_ASR_STOP_SENT) {
+        asr_unlock(asr);
+        return ORB_NET_OK;
+    }
+    if (asr->closed) {
+        asr_unlock(asr);
+        return ORB_NET_ERR_CLOSED;
+    }
+    if (asr->ctrl_count >= ASR_RT_CTRL_FIFO_CAP) {
+        asr_unlock(asr);
+        return ORB_NET_ERR_QUEUE_FULL;
+    }
+    uint32_t seq = ++asr->ctrl_next_seq;
+    size_t slot = (asr->ctrl_head + asr->ctrl_count) % ASR_RT_CTRL_FIFO_CAP;
+    asr->ctrl_fifo[slot].seq = seq;
+    asr->ctrl_fifo[slot].kind = ASR_CTRL_KIND_STOP;
+    asr->ctrl_fifo[slot].len = stop_len;
+    asr->ctrl_count++;
+    asr->stop_active_seq = seq;
+    asr->stop_state = SVC_ASR_STOP_ENQUEUED;
+    asr->stop_last_err = ORB_NET_OK;
+    asr_unlock(asr);
+
+    int rc = orb_ws_send_text(asr->ws, stop_msg, stop_len);
+
+    asr_lock(asr);
     if (rc != ORB_NET_OK) {
-        /* Tail was already enqueued (pcm_len == 0); retry will send only session.stop */
+        /* Enqueue failed before WS accepted frame: roll back pending receipt slot */
+        asr_ctrl_remove_seq_locked(asr, seq);
+        if (asr->stop_active_seq == seq) {
+            asr->stop_state = (rc == ORB_NET_ERR_CLOSED)
+                                  ? SVC_ASR_STOP_FAILED
+                                  : SVC_ASR_STOP_IDLE;
+            asr->stop_last_err = rc;
+        }
+        asr_unlock(asr);
         return rc;
     }
-    asr->stop_sent = true;
-    return ORB_NET_OK;
+    /* Frame was accepted into WS TX FIFO; TX callback may already have run
+     * synchronously or preemptively and transitioned stop_state to SENT/FAILED. */
+    int out_rc = ORB_NET_OK;
+    if (asr->stop_active_seq == seq && asr->stop_state == SVC_ASR_STOP_FAILED) {
+        out_rc = (asr->stop_last_err != ORB_NET_OK) ? asr->stop_last_err : ORB_NET_ERR_IO;
+    }
+    asr_unlock(asr);
+    return out_rc;
 }
 
 void svc_asr_rt_destroy(svc_asr_rt_t *asr)
@@ -410,15 +612,57 @@ void svc_asr_rt_destroy(svc_asr_rt_t *asr)
         orb_ws_destroy(asr->ws);
         asr->ws = NULL;
     }
+#ifdef ESP_PLATFORM
+    if (asr->mu) {
+        vSemaphoreDelete(asr->mu);
+        asr->mu = NULL;
+    }
+#else
+    if (asr->mu_inited) {
+        pthread_mutex_destroy(&asr->mu);
+        asr->mu_inited = false;
+    }
+#endif
     orb_net_free(asr);
 }
 
 bool svc_asr_rt_is_ready(const svc_asr_rt_t *asr)
 {
-    return asr && asr->ready && orb_ws_is_connected(asr->ws);
+    if (!asr) return false;
+    svc_asr_rt_t *m = (svc_asr_rt_t *)asr;
+    asr_lock(m);
+    bool r = m->ready && !m->closed;
+    orb_ws_t *ws = m->ws;
+    asr_unlock(m);
+    return r && orb_ws_is_connected(ws);
 }
 
 bool svc_asr_rt_is_completed(const svc_asr_rt_t *asr)
 {
-    return asr && asr->completed;
+    if (!asr) return false;
+    svc_asr_rt_t *m = (svc_asr_rt_t *)asr;
+    asr_lock(m);
+    bool c = m->completed;
+    asr_unlock(m);
+    return c;
+}
+
+svc_asr_stop_state_t svc_asr_rt_stop_state(const svc_asr_rt_t *asr)
+{
+    if (!asr) return SVC_ASR_STOP_IDLE;
+    svc_asr_rt_t *m = (svc_asr_rt_t *)asr;
+    asr_lock(m);
+    svc_asr_stop_state_t st = m->stop_state;
+    asr_unlock(m);
+    return st;
+}
+
+bool svc_asr_rt_is_closed(const svc_asr_rt_t *asr)
+{
+    if (!asr) return true;
+    svc_asr_rt_t *m = (svc_asr_rt_t *)asr;
+    asr_lock(m);
+    bool cl = m->closed;
+    asr_unlock(m);
+    return cl;
 }
