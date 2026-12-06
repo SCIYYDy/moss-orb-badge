@@ -16,6 +16,8 @@
 #include "orb_web.h"
 #include "sys/orb_sys_setup.h"
 
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -195,6 +197,14 @@ static void on_web_key_failed(const char *reason, void *user_ctx)
     }
 }
 
+static void on_web_token_rotated(const char *new_token, void *user_ctx)
+{
+    (void)new_token;
+    (void)user_ctx;
+    ESP_LOGI(TAG, "orb_web one-time token rotated; refreshing on-screen QR URLs");
+    push_web_state_to_ui(false);
+}
+
 static void ota_progress_async_cb(void *arg)
 {
     orb_ota_status_t *st = (orb_ota_status_t *)arg;
@@ -215,10 +225,23 @@ static void on_ota_progress(const orb_ota_status_t *status, void *user_ctx)
     }
 }
 
+typedef struct {
+    StaticSemaphore_t sem_buf;
+    SemaphoreHandle_t sem;
+    atomic_uint       gen;
+    atomic_bool       armed;
+} lvgl_probe_state_t;
+
+static lvgl_probe_state_t s_lvgl_probe;
+
 static void lvgl_alive_probe_cb(void *arg)
 {
-    SemaphoreHandle_t done = (SemaphoreHandle_t)arg;
-    if (done) xSemaphoreGive(done);
+    unsigned expected_gen = (unsigned)(uintptr_t)arg;
+    if (atomic_load_explicit(&s_lvgl_probe.armed, memory_order_acquire) &&
+        atomic_load_explicit(&s_lvgl_probe.gen, memory_order_acquire) == expected_gen &&
+        s_lvgl_probe.sem != NULL) {
+        xSemaphoreGive(s_lvgl_probe.sem);
+    }
 }
 
 static void on_net_status_changed(const orb_net_status_t *status, void *user_data)
@@ -241,6 +264,7 @@ static void on_net_status_changed(const orb_net_status_t *status, void *user_dat
             wcfg.on_media_updated = on_web_media_updated;
             wcfg.on_key_updated   = on_web_key_updated;
             wcfg.on_key_failed    = on_web_key_failed;
+            wcfg.on_token_rotated = on_web_token_rotated;
             wcfg.user_ctx         = NULL;
             esp_err_t werr = orb_web_start(&wcfg);
             if (werr != ESP_OK) {
@@ -268,6 +292,18 @@ void app_main(void)
     esp_err_t err = orb_hal_init();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "orb_hal_init failed: %s", esp_err_to_name(err));
+        orb_ota_init();
+        if (orb_ota_is_pending_verify()) {
+            ESP_LOGE(TAG, "HAL init failed on PENDING_VERIFY image; triggering OTA rollback reboot");
+            orb_ota_self_test_t fail_checks = {
+                .display_ok  = false,
+                .ui_ok       = false,
+                .fonts_ok    = false,
+                .net_init_ok = false,
+                .tasks_alive = false,
+            };
+            (void)orb_ota_run_boot_self_test(&fail_checks);
+        }
         return;
     }
 
@@ -321,12 +357,22 @@ void app_main(void)
     /* Confirm new OTA firmware valid only after display, UI, fonts, net, and LVGL task self-test pass */
     if (orb_ota_is_pending_verify()) {
         bool lvgl_alive = false;
-        SemaphoreHandle_t probe_sem = xSemaphoreCreateBinary();
-        if (probe_sem) {
-            if (orb_live_async_call(lvgl_alive_probe_cb, probe_sem)) {
-                lvgl_alive = (xSemaphoreTake(probe_sem, pdMS_TO_TICKS(3000)) == pdTRUE);
+        if (!s_lvgl_probe.sem) {
+            s_lvgl_probe.sem = xSemaphoreCreateBinaryStatic(&s_lvgl_probe.sem_buf);
+        }
+        if (s_lvgl_probe.sem) {
+            (void)xSemaphoreTake(s_lvgl_probe.sem, 0);
+            unsigned gen = atomic_fetch_add_explicit(&s_lvgl_probe.gen, 1u, memory_order_acq_rel) + 1u;
+            atomic_store_explicit(&s_lvgl_probe.armed, true, memory_order_release);
+            void *probe_arg = (void *)(uintptr_t)gen;
+            if (orb_live_async_call(lvgl_alive_probe_cb, probe_arg)) {
+                lvgl_alive = (xSemaphoreTake(s_lvgl_probe.sem, pdMS_TO_TICKS(3000)) == pdTRUE);
             }
-            vSemaphoreDelete(probe_sem);
+            atomic_store_explicit(&s_lvgl_probe.armed, false, memory_order_release);
+            if (!lvgl_alive && orb_hal_display_lock(50)) {
+                (void)lv_async_call_cancel(lvgl_alive_probe_cb, probe_arg);
+                orb_hal_display_unlock();
+            }
         }
         orb_ota_self_test_t checks = {
             .display_ok  = true,

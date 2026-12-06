@@ -14,7 +14,9 @@
 #include "apps/moss/orb_moss_live.h"
 #include "apps/orb_live_async.h"
 #include "apps/settings/orb_settings.h"
+#include "media/orb_media.h"
 #include "sys/orb_notes_policy.h"
+#include "sys/orb_ota_ext.h"
 #include "sys/orb_sys_prov.h"
 #include "sys/orb_sys_setup.h"
 
@@ -27,7 +29,6 @@
 #include <pthread.h>
 #endif
 
-#include <dirent.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -192,69 +193,116 @@ static void disconnect_active_key_services(void)
     orb_frame_live_shutdown();
 }
 
-static void delete_orbm_files_in_media(void)
+static bool kv_erase_i32_checked(const char *key)
 {
-    char dir_path[256];
-#ifdef ESP_PLATFORM
-    snprintf(dir_path, sizeof(dir_path), "%s", ORB_MEDIA_MOUNT_POINT);
-#else
-    if (!orb_platform_fs_sim_resolve_path(ORB_MEDIA_MOUNT_POINT, dir_path, sizeof(dir_path))) {
-        return;
-    }
-#endif
-    DIR *dp = opendir(dir_path);
-    if (!dp) return;
+    (void)orb_platform_kv_erase(key);
+    int32_t dummy = 0;
+    return !orb_platform_kv_get_i32(key, &dummy);
+}
 
-    struct dirent *ent;
-    while ((ent = readdir(dp)) != NULL) {
-        const char *name = ent->d_name;
-        size_t nlen = strlen(name);
-        if (nlen > 5 && strcmp(name + nlen - 5, ".orbm") == 0) {
-            char vpath[300];
-            snprintf(vpath, sizeof(vpath), "%s/%s", ORB_MEDIA_MOUNT_POINT, name);
-            (void)orb_platform_fs_remove(vpath);
+bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
+{
+    orb_factory_reset_result_t res;
+    memset(&res, 0, sizeof(res));
+
+    /* 1. Engage persistence write barrier & bump invalidation epoch FIRST so no in-flight
+     *    meeting summary can recreate files/KV during erase or the pre-reboot window. */
+    (void)orb_meeting_persist_barrier_begin();
+
+    /* 2. Disconnect any active cloud sessions using API Key */
+    disconnect_active_key_services();
+
+    /* 3. Erase API Key & Wi-Fi credentials via orb_net cleanup APIs */
+    bool had_key = orb_net_has_api_key();
+    bool key_erased = orb_net_clear_api_key();
+    res.api_key_ok = (key_erased || !had_key) && !orb_net_has_api_key();
+
+    res.wifi_ok = orb_net_clear_wifi();
+
+    /* 4. Wipe Frame media, Meeting notes (+ mtg_last_* KV), and OTA state (+ ota_* KV)
+     *    using each module's exported cleanup API. */
+    res.media_ok = orb_media_wipe_all();
+    orb_frame_reload_media();
+
+    res.notes_ok = orb_meeting_notes_wipe_all();
+
+    res.ota_ok = orb_ota_factory_reset();
+
+    /* 5. Reset runtime defaults & erase all remaining app/system KV keys (including
+     *    Hourglass "hg_min", Snake "snake_best", and MOSS "moss_duplex_tip"). */
+    orb_feedback_set_muted(false);
+    orb_platform_set_brightness(ORB_POWER_BRIGHTNESS_DEFAULT);
+
+    bool kv_ok = true;
+    kv_ok &= kv_erase_i32_checked(ORB_POWER_KV_SCREEN_OFF_S);
+    kv_ok &= kv_erase_i32_checked(ORB_POWER_KV_BRIGHTNESS);
+    kv_ok &= kv_erase_i32_checked("fb_mute");
+    kv_ok &= kv_erase_i32_checked("hg_min");
+    kv_ok &= kv_erase_i32_checked("snake_best");
+    kv_ok &= kv_erase_i32_checked("moss_duplex_tip");
+    res.kv_ok = kv_ok;
+
+    /* 6. Aggregate verification results */
+    uint32_t mask = 0;
+    if (!res.api_key_ok) mask |= (1u << 0);
+    if (!res.wifi_ok)    mask |= (1u << 1);
+    if (!res.media_ok)   mask |= (1u << 2);
+    if (!res.notes_ok)   mask |= (1u << 3);
+    if (!res.ota_ok)     mask |= (1u << 4);
+    if (!res.kv_ok)      mask |= (1u << 5);
+    res.failed_mask = mask;
+    res.ok = (mask == 0);
+
+    if (!res.ok) {
+        size_t pos = (size_t)snprintf(res.error_summary, sizeof(res.error_summary), "重置失败:");
+        static const char *kTags[6] = { "Key", "Wi-Fi", "Media", "Notes", "OTA", "KV" };
+        bool first = true;
+        for (int i = 0; i < 6; i++) {
+            if ((mask & (1u << i)) && pos + 8 < sizeof(res.error_summary)) {
+                int w = snprintf(res.error_summary + pos, sizeof(res.error_summary) - pos,
+                                 "%s%s", first ? " " : "/", kTags[i]);
+                if (w > 0) pos += (size_t)w;
+                first = false;
+            }
         }
+        /* Release barrier on failure so user can retry; persist_epoch stays bumped. */
+        orb_meeting_persist_barrier_end();
     }
-    closedir(dp);
+
+    if (out_result) {
+        *out_result = res;
+    }
+    return res.ok;
 }
 
 static void perform_factory_reset(void)
 {
-    /* 1. Disconnect any active cloud sessions using API Key */
-    disconnect_active_key_services();
+    orb_factory_reset_result_t res;
+    if (!orb_settings_execute_factory_reset(&res)) {
+        s_st.hold_done   = false;
+        s_st.hold_active = false;
+        if (s_st.hold_arc) lv_arc_set_value(s_st.hold_arc, 0);
+        if (s_st.hold_pct_lbl) lv_label_set_text(s_st.hold_pct_lbl, "长按 2 秒");
+        if (s_st.hold_hint_lbl) {
+            lv_label_set_text(s_st.hold_hint_lbl,
+                              res.error_summary[0] ? res.error_summary : "重置失败，请重试");
+            lv_obj_set_style_text_color(s_st.hold_hint_lbl, orb_color_hex(SET_WARN_HEX), 0);
+        }
+        orb_feedback(ORB_FB_WARN, s_st.hold_arc);
+        return;
+    }
 
-    /* 2. Erase API Key & Wi-Fi credentials */
-    (void)orb_net_clear_api_key();
-    (void)orb_net_clear_wifi();
-
-    /* 3. Wipe Frame artworks, all Meeting notes, and any staged OTA assets */
-    (void)orb_platform_fs_remove("/media/current.orbm");
-    (void)orb_platform_fs_remove("/media/incoming.orbm");
-    (void)orb_platform_fs_remove("/media/.ota_assets.bin");
-    delete_orbm_files_in_media();
-    (void)orb_meeting_notes_enforce_limits(0, 0, NULL);
-    orb_frame_reload_media();
-
-    /* 4. Erase all persisted settings KV & restore runtime defaults */
-    (void)orb_platform_kv_erase(ORB_POWER_KV_SCREEN_OFF_S);
-    (void)orb_platform_kv_erase(ORB_POWER_KV_BRIGHTNESS);
-    (void)orb_platform_kv_erase("fb_mute");
-    (void)orb_platform_kv_erase("ota_manifest_url");
-    (void)orb_platform_kv_erase("ota_assets_pend");
-    (void)orb_platform_kv_erase("ota_assets_ver");
-    (void)orb_platform_kv_erase("ota_assets_crc");
-    orb_feedback_set_muted(false);
-    (void)orb_platform_kv_erase("fb_mute");
-    orb_platform_set_brightness(ORB_POWER_BRIGHTNESS_DEFAULT);
-
-    /* 5. Request reboot -> next boot enters first-use flow */
+    /* All erase steps verified -> display status & schedule reboot (barrier stays active) */
     if (s_st.hold_hint_lbl) {
         lv_label_set_text(s_st.hold_hint_lbl, "已重置，正在重启...");
+        lv_obj_set_style_text_color(s_st.hold_hint_lbl, orb_color_hex(SET_SUCCESS_HEX), 0);
     }
     (void)orb_ota_request_reboot(800);
 
 #ifndef ESP_PLATFORM
-    /* In simulator, immediately re-evaluate boot state to enter first-use onboarding */
+    /* In simulator, simulated reboot does not exit the process: release barrier after reboot
+     * request (persist_epoch remains bumped) and re-evaluate boot state to enter onboarding. */
+    orb_meeting_persist_barrier_end();
     orb_sys_boot_evaluate();
 #endif
 }
