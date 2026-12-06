@@ -150,10 +150,11 @@ static void stop_timer(void)
 
 static void push_sample_summary(void)
 {
+    /* Retention bullet kept aligned with ui/sys/orb_notes_policy.h (20 notes or 1 MiB). */
     static const char *const k_bullets[ORB_MEETING_MAX_BULLETS] = {
         "ESP32-S3 原品版周五到货，焊接调试麦与功放",
         "音频固定 16kHz 单声道 16 位小端 PCM",
-        "本地保留最近 5 场纪要，热点网页扫码下载",
+        "本地最多保留 20 场或 1 MiB，网页扫码下载",
     };
     orb_meeting_push_summary(
         "Orb Badge 第一阶段进展同步",
