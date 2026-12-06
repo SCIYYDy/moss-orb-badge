@@ -689,7 +689,12 @@ static void free_reclaim_txn(orb_notes_reclaim_txn_t *txn)
     orb_net_free(txn);
 }
 
-static bool restore_single_note(const note_snap_entry_t *e, char *path_scratch, size_t scratch_sz)
+typedef struct {
+    char dir_path[384];
+    char full_path[640];
+} note_path_scratch_t;
+
+static bool restore_single_note(const note_snap_entry_t *e, note_path_scratch_t *scratch)
 {
     if (!e || !e->unlinked) return true;
     char vpath[144];
@@ -716,13 +721,11 @@ static bool restore_single_note(const note_snap_entry_t *e, char *path_scratch, 
     }
 
     /* Best-effort restore original mtime so oldest-first ordering stays consistent */
-    if (path_scratch && scratch_sz >= 256u) {
-        if (resolve_notes_dir_path(path_scratch, scratch_sz / 2u)) {
-            char *full = path_scratch + (scratch_sz / 2u);
-            snprintf(full, scratch_sz / 2u, "%s/%s", path_scratch, e->name);
-            struct utimbuf ut = { .actime = e->mtime, .modtime = e->mtime };
-            (void)utime(full, &ut);
-        }
+    if (scratch && resolve_notes_dir_path(scratch->dir_path, sizeof(scratch->dir_path))) {
+        snprintf(scratch->full_path, sizeof(scratch->full_path), "%s/%s",
+                 scratch->dir_path, e->name);
+        struct utimbuf ut = { .actime = e->mtime, .modtime = e->mtime };
+        (void)utime(scratch->full_path, &ut);
     }
     return true;
 }
@@ -742,17 +745,15 @@ orb_notes_reclaim_txn_t *orb_notes_reclaim_txn_begin(size_t bytes_needed,
     }
 #endif
 
-    char *scratch = (char *)orb_net_malloc(1024u);
+    note_path_scratch_t *scratch = (note_path_scratch_t *)orb_net_malloc(sizeof(*scratch));
     if (!scratch) return NULL;
-    char *dir_path = scratch;
-    char *full_path = scratch + 384u;
 
-    if (!resolve_notes_dir_path(dir_path, 384u)) {
+    if (!resolve_notes_dir_path(scratch->dir_path, sizeof(scratch->dir_path))) {
         orb_net_free(scratch);
         return NULL;
     }
 
-    DIR *dir = opendir(dir_path);
+    DIR *dir = opendir(scratch->dir_path);
     if (!dir) {
         orb_net_free(scratch);
         return NULL;
@@ -770,9 +771,10 @@ orb_notes_reclaim_txn_t *orb_notes_reclaim_txn_begin(size_t bytes_needed,
     struct dirent *ent;
     while ((ent = readdir(dir)) != NULL) {
         if (ent->d_name[0] == '.' || !notes_has_md_suffix(ent->d_name)) continue;
-        snprintf(full_path, 640u, "%s/%s", dir_path, ent->d_name);
+        snprintf(scratch->full_path, sizeof(scratch->full_path), "%s/%s",
+                 scratch->dir_path, ent->d_name);
         struct stat st;
-        if (stat(full_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (stat(scratch->full_path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
         if (count >= cap) {
             if (cap >= 256u) break;
@@ -870,7 +872,7 @@ orb_notes_reclaim_txn_t *orb_notes_reclaim_txn_begin(size_t bytes_needed,
         snprintf(vpath, sizeof(vpath), "%s/%s", ORB_NOTES_DIR_PATH, txn->items[i].name);
         if (!orb_platform_fs_remove(vpath)) {
             for (size_t j = 0; j < i; j++) {
-                (void)restore_single_note(&txn->items[j], scratch, 1024u);
+                (void)restore_single_note(&txn->items[j], scratch);
             }
             free_reclaim_txn(txn);
             orb_net_free(scratch);
@@ -898,10 +900,10 @@ bool orb_notes_reclaim_txn_rollback(orb_notes_reclaim_txn_t *txn)
         free_reclaim_txn(txn);
         return true;
     }
-    char *scratch = (char *)orb_net_malloc(1024u);
+    note_path_scratch_t *scratch = (note_path_scratch_t *)orb_net_malloc(sizeof(*scratch));
     bool all_ok = true;
     for (size_t i = 0; i < txn->count; i++) {
-        if (!restore_single_note(&txn->items[i], scratch, scratch ? 1024u : 0u)) {
+        if (!restore_single_note(&txn->items[i], scratch)) {
             all_ok = false;
         }
     }
