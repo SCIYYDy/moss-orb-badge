@@ -89,10 +89,13 @@
 
 ### 2.2 实时转写 (`moss-transcribe-diarize-flash-2026-09-02`)
 
-1. **`session.stop` 严格禁止多余字段**：
+1. **`session.stop` 严格禁止多余字段，且需区分「已入队」与「已写出」**：
    - 文档第 3 节（旧 playground 文档）写的 `{"type":"session.stop","event_id":"client-stop-1"}` 在第 5 节的 `moss-transcribe-diarize-flash-2026-09-02` 上会直接触发服务端关闭：`code=1002, reason="invalid client event"`，导致末尾约 8 秒音频丢失且收不到 `session.completed`。
    - 必须发送纯 `{"type":"session.stop"}`（不带 `event_id`），此时服务端补发完末尾分段的 `done`，再返回 `transcript.done` 与 `session.completed` 并以 `1000` 正常关闭。
-2. **说话人标签与 `speaker_status` 实测行为**：
+   - 客户端 `svc_asr_rt` 通过叶锁与控制帧回执关联区分 `SVC_ASR_STOP_ENQUEUED` / `SVC_ASR_STOP_SENT` / `SVC_ASR_STOP_FAILED`：底层写出返回 `0`（正长度）或短写时按失败上报；若写出失败且连接仍存活则有界重试，若连接已关闭或帧在关闭时被丢弃则立即结束 `session.completed` 等待并转入已收集逐字稿总结。
+2. **上行背压与缓冲极限遗漏标记**：
+   - `orb_meeting_live` 上行音频采用 `peek + 成功入队后再 consume` 语义，瞬时 `ORB_NET_ERR_QUEUE_FULL` 不丢失已采音频且保留音频/控制帧配额与顺序；仅当持续背压/断线导致本地 16 KiB（~500 ms）环形缓冲真正触顶溢出时计入丢帧统计、在录制界面展示克制提示，并在逐字稿与生成的 Markdown 纪要中写入 `## 录音遗漏标记`。
+3. **说话人标签与 `speaker_status` 实测行为**：
    - 每个分段的 `partial` 前 1–2 个 `revision` 通常不含 `speaker` 字段，到 `revision >= 3` 时才开始给出临时 `speaker`，且中途可能变化（本次实测观测到 `seg_0004`、`seg_0009` 从 `S03` 修正为 `S01`）。
    - `transcript.segment.done` 可能**同时包含 `speaker` 和 `"speaker_status": "unresolved"`**（例如短句 `seg_0007`），不能假设 `speaker_status == "unresolved"` 时就一定没有 `speaker` 字段；两人对话在短插句处也可能出现临时 `S03`。
 
