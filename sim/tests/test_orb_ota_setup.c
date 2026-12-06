@@ -942,12 +942,15 @@ static void test_blocker3_combined_ota_atomicity_and_rollback(void)
     CHECK(booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
     CHECK(!orb_platform_fs_exists("/media/.ota_assets.bin"));
 
-    /* 3d. Power cut AFTER TXN_COMMITTED, BEFORE boot slot switch */
+    /* 3d. Power cut AFTER TXN_COMMITTED, BEFORE boot slot switch (occurs during commit_reboot) */
     sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
     CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_BEFORE_SLOT_SWITCH);
     CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT && orb_ota_can_reboot());
+    CHECK(!sim_ota_test_commit_without_reboot());
+    orb_ota_get_status(&mid_st);
     CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
     sim_ota_test_simulate_boot();
     orb_ota_get_status(&booted_st);
@@ -960,6 +963,7 @@ static void test_blocker3_combined_ota_atomicity_and_rollback(void)
     CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&mid_st);
     CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
     /* First boot enters ota_1 PENDING_VERIFY, backs up v1 assets, then power-cuts mid-flash */
     sim_ota_test_simulate_boot();
@@ -977,6 +981,7 @@ static void test_blocker3_combined_ota_atomicity_and_rollback(void)
     CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&mid_st);
     CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
     sim_ota_test_simulate_boot(); /* ota_1 crashes mid-flash */
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_RESTORE);
@@ -1171,6 +1176,7 @@ static void test_blocker5_boot_selftest_rollback(void)
     orb_ota_status_t ost;
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
 
     sim_ota_test_simulate_boot();
     orb_ota_get_status(&ost);
@@ -1196,6 +1202,7 @@ static void test_blocker5_boot_selftest_rollback(void)
     CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_simulate_boot();
     orb_ota_get_status(&ost);
     CHECK(strcmp(ost.running_slot, "ota_1") == 0 && ost.pending_verify);
@@ -1213,6 +1220,7 @@ static void test_blocker5_boot_selftest_rollback(void)
     CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
     sim_ota_test_simulate_boot();
     orb_ota_get_status(&ost);
@@ -1775,6 +1783,7 @@ static void test_r5_blocker2_boot_apply_persistence_and_mount(void)
     CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
 
     sim_kv_test_set_fault(SIM_KV_FAULT_WRITE_IO, "ota_txn", 0, 1);
     sim_ota_test_simulate_boot();
@@ -1792,6 +1801,7 @@ static void test_r5_blocker2_boot_apply_persistence_and_mount(void)
     CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
 
     sim_kv_test_set_fault(SIM_KV_FAULT_COMMIT_IO, "ota_txn", 0, 1);
     sim_ota_test_simulate_boot();
@@ -1808,6 +1818,7 @@ static void test_r5_blocker2_boot_apply_persistence_and_mount(void)
     CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
 
     sim_fs_set_available(false);
     sim_ota_test_simulate_boot();
@@ -1824,6 +1835,7 @@ static void test_r5_blocker2_boot_apply_persistence_and_mount(void)
     CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
 
     sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
     sim_ota_test_simulate_boot(); /* Torn assets partition, APPLYING + backup persisted */
@@ -1843,6 +1855,7 @@ static void test_r5_blocker2_boot_apply_persistence_and_mount(void)
     sim_ota_test_reset("v1.0.0-blk2", as_v1, as_v1_len);
     CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_kv_test_set_fault(SIM_KV_FAULT_READ_IO, "ota_txn", 0, 1);
     sim_ota_test_simulate_boot();
     sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
@@ -1934,6 +1947,7 @@ static void test_r5_blocker3_ota_protocol_version_gate(void)
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
     CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_simulate_boot();
     orb_ota_get_status(&ost);
     CHECK(strcmp(ost.running_version, "v2.3.0-proto") == 0);
@@ -1948,6 +1962,7 @@ static void test_r5_blocker3_ota_protocol_version_gate(void)
     CHECK(orb_ota_start_online_update(url_v2, err, sizeof(err)) == ORB_OTA_OK);
     wait_ota_terminal_state(&ost);
     CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_simulate_boot();
     CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 2u && crc == as_v2_crc);
 
@@ -2143,6 +2158,7 @@ static void test_r5_important2_real_fonts_resource_v2_tooling(void)
     CHECK(orb_ota_stream_end_ex(h, new_ver, sizeof(new_ver), got_sha, sizeof(got_sha),
                                 err, sizeof(err)) == ORB_OTA_OK);
     CHECK(strcmp(new_ver, "assets-v2") == 0);
+    CHECK(sim_ota_test_commit_without_reboot());
     sim_ota_test_simulate_boot();
     uint32_t fmt = 0, res = 0, crc = 0;
     CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && fmt == 1u && res == 2u);
@@ -2464,6 +2480,244 @@ static void test_r5_important5_kv_io_error_vs_not_found(void)
     printf("[PASS] test_r5_important5_kv_io_error_vs_not_found\n");
 }
 
+/* ---- R8 Blocker 1: Deferred otadata Switch, Cancel Two-Sector Semantics & Power-Cut Regression ---- */
+
+static void test_r8_blocker1_cancel_otadata_two_sector_and_powercut(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    sim_ota_test_set_otadata_write_fail(false);
+    orb_reset_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_media_write_barrier_end();
+
+    size_t as_v1_len = 0, as_v2_len = 0;
+    uint32_t as_v1_crc = 0, as_v2_crc = 0;
+    uint8_t *as_v1 = make_fake_orba_assets_ex(1u, 1u, true, 1024u, 0x1Au, &as_v1_len, &as_v1_crc);
+    uint8_t *as_v2 = make_fake_orba_assets_ex(1u, 2u, true, 1024u, 0x2Bu, &as_v2_len, &as_v2_crc);
+    size_t app_len = 4096u;
+    uint8_t *app_v2 = make_fake_esp32s3_app("v2.8.0-r8b1", app_len, 0x5Au);
+    uint8_t *app_v3 = make_fake_esp32s3_app("v3.0.0-r8b1", app_len, 0x6Bu);
+    char app_v2_sha[65], app_v3_sha[65], as_v2_sha[65];
+    test_sha256_hex(app_v2, app_len, app_v2_sha);
+    test_sha256_hex(app_v3, app_len, app_v3_sha);
+    test_sha256_hex(as_v2, as_v2_len, as_v2_sha);
+
+    mock_cloud_t mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.app_bin = app_v2; mc.app_len = app_len;
+    mc.assets_bin = as_v1; mc.assets_len = as_v1_len;
+    mc.assets_v2_bin = as_v2; mc.assets_v2_len = as_v2_len;
+    mock_cloud_start(&mc);
+    snprintf(mc.manifest_v2_json, sizeof(mc.manifest_v2_json),
+             "{\"schema_version\":1,\"ota_protocol_version\":2,\"version\":\"v2.8.0-r8b1\","
+             "\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"format_version\":1,\"resource_version\":2,"
+             "\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_v2_sha,
+             (unsigned)mc.port, as_v2_len, as_v2_sha, (unsigned)as_v2_crc);
+
+    char murl[256], err[96];
+    snprintf(murl, sizeof(murl), "http://127.0.0.1:%u/manifest_v2.json", (unsigned)mc.port);
+
+    orb_ota_self_test_t all_ok = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = true, .min_internal_free_bytes = 0
+    };
+    orb_ota_status_t ost;
+    sim_ota_otadata_entry_t two[2];
+    int boot_slot = -1;
+
+    /* 1. Deferred boot-slot switch: READY_REBOOT MUST NOT switch otadata before orb_ota_commit_reboot().
+     *    Unexpected power-cut during READY_REBOOT stays on ota_0 VALID and cleans staged files. */
+    sim_ota_test_reset("v1.0.0-r8b1", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT && orb_ota_can_reboot());
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+
+    sim_ota_test_get_otadata(two, &boot_slot);
+    CHECK(boot_slot == 0);
+    CHECK(two[0].crc_valid && two[0].ota_state == SIM_OTA_IMG_VALID);
+    CHECK(!two[1].crc_valid); /* Inactive sector untouched / erased */
+
+    /* Simulate sudden power-cut without user confirming reboot */
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8b1") == 0);
+    CHECK(!ost.pending_verify);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)); /* Orphan stage cleaned */
+    uint32_t fmt = 0, res = 0, crc = 0;
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+
+    /* 2. Cancel -> Reboot #1 (power-cut before self-test) -> Reboot #2 MUST stay on ota_0 VALID,
+     *    NEVER booting cancelled ota_1! */
+    sim_ota_test_reset("v1.0.0-r8b1", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(orb_ota_cancel_pending());
+    CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_NONE && !orb_ota_can_reboot());
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+
+    sim_ota_test_get_otadata(two, &boot_slot);
+    CHECK(boot_slot == 0);
+    CHECK(two[0].crc_valid && two[0].ota_state == SIM_OTA_IMG_VALID && !two[1].crc_valid);
+
+    /* Reboot #1 without confirming self-test (power cut during boot) */
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && !ost.pending_verify);
+    /* Reboot #2 after power cut -> MUST STILL boot ota_0 VALID, NEVER cancelled ota_1! */
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8b1") == 0);
+    CHECK(!ost.pending_verify);
+
+    /* 3. Two-slot history (ota_0 -> ota_1 VALID, then OTA to ota_0 -> cancel -> reboot -> power-cut -> reboot) */
+    sim_ota_test_reset("v1.0.0-r8b1", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && ost.pending_verify);
+    CHECK(orb_ota_run_boot_self_test(&all_ok));
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && !ost.pending_verify);
+
+    /* Now stage v3 into ota_0, cancel it, then reboot twice with power-cut */
+    orb_ota_txn_handle_t h3 = ORB_OTA_TXN_HANDLE_INVALID;
+    char v3_out[32] = "", sha3_out[65] = "";
+    CHECK(orb_ota_stream_begin_ex(ORB_OTA_TARGET_APP, app_len, app_v3_sha, NULL,
+                                  &h3, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_write_ex(h3, app_v3, app_len, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_end_ex(h3, v3_out, sizeof(v3_out), sha3_out, sizeof(sha3_out),
+                                err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_can_reboot());
+    CHECK(orb_ota_cancel_pending());
+
+    sim_ota_test_simulate_boot(); /* Power-cut #1 */
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && strcmp(ost.running_version, "v2.8.0-r8b1") == 0);
+    CHECK(!ost.pending_verify);
+    sim_ota_test_simulate_boot(); /* Power-cut #2 */
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && strcmp(ost.running_version, "v2.8.0-r8b1") == 0);
+    CHECK(!ost.pending_verify);
+
+    /* 4. Defensive early boot-slot switch + otadata write failure:
+     *    - Simulate an early boot switch leaving ota_1 as NEW in sector 1 + ota_txn persisted.
+     *    - While otadata writes fail, BOTH orb_ota_cancel_pending() AND orb_ota_factory_reset()
+     *      MUST return false and MUST NOT clear ota_txn, staged assets, or READY_REBOOT lock!
+     *    - Once otadata writes recover, cancel succeeds, restores ota_0=VALID and erases ota_1,
+     *      so reboot + power-cut NEVER boots cancelled ota_1! */
+    sim_ota_test_reset("v1.0.0-r8b1", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_force_early_boot_switch());
+    sim_ota_test_get_otadata(two, &boot_slot);
+    CHECK(boot_slot == 1); /* Candidate ota_1 is now active NEW in otadata! */
+
+    uint8_t txn_probe[256];
+    size_t txn_sz = sizeof(txn_probe);
+    CHECK(orb_platform_kv_get_blob_ex("ota_txn", txn_probe, &txn_sz) == ORB_KV_OK);
+
+    sim_ota_test_set_otadata_write_fail(true);
+    CHECK(!orb_ota_cancel_pending());
+    CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_READY_REBOOT);
+    CHECK(orb_ota_can_reboot());
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    txn_sz = sizeof(txn_probe);
+    CHECK(orb_platform_kv_get_blob_ex("ota_txn", txn_probe, &txn_sz) == ORB_KV_OK);
+
+    CHECK(!orb_ota_factory_reset());
+    CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_READY_REBOOT);
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    txn_sz = sizeof(txn_probe);
+    CHECK(orb_platform_kv_get_blob_ex("ota_txn", txn_probe, &txn_sz) == ORB_KV_OK);
+
+    /* Clear otadata write failure -> defensive cancel MUST revert to ota_0=VALID AND invalidate ota_1! */
+    sim_ota_test_set_otadata_write_fail(false);
+    CHECK(orb_ota_cancel_pending());
+    CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_NONE && !orb_ota_can_reboot());
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    txn_sz = sizeof(txn_probe);
+    CHECK(orb_platform_kv_get_blob_ex("ota_txn", txn_probe, &txn_sz) == ORB_KV_NOT_FOUND);
+
+    sim_ota_test_get_otadata(two, &boot_slot);
+    CHECK(boot_slot == 0);
+    /* Verify running ota_0 is VALID (never left as NEW) and cancelled ota_1 sector is invalidated */
+    int valid_cnt = 0;
+    for (int i = 0; i < 2; i++) {
+        if (two[i].crc_valid && two[i].ota_state != SIM_OTA_IMG_INVALID &&
+            two[i].ota_state != SIM_OTA_IMG_ABORTED) {
+            CHECK(((two[i].ota_seq - 1u) % 2u) == 0u);
+            CHECK(two[i].ota_state == SIM_OTA_IMG_VALID);
+            valid_cnt++;
+        }
+    }
+    CHECK(valid_cnt == 1);
+
+    /* Reboot #1 (power-cut before self-test) + Reboot #2 MUST stay on ota_0 VALID! */
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && !ost.pending_verify);
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8b1") == 0);
+    CHECK(!ost.pending_verify);
+
+    /* 5. Commit-time otadata write failure via HTTP POST /api/ota/reboot:
+     *    - Returns 500, does NOT burn reboot_token, rolls back ota_txn, stays READY_REBOOT.
+     *    - Retrying with the SAME reboot_token after fault clears returns 200 and boots v2! */
+    sim_ota_test_reset("v1.0.0-r8b1", as_v1, as_v1_len);
+    CHECK(sim_web_start(0, false, NULL, NULL));
+    uint16_t port = sim_web_get_port();
+    char tok[32] = "", hdrs[256], resp[4096];
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: app\r\nX-Orb-Sha256: %s\r\n",
+             tok, app_v2_sha);
+    int st = http_raw_request(port, "POST", "/api/ota", hdrs, app_v2, app_len, resp, sizeof(resp));
+    CHECK(st == 200);
+    cJSON *rj = cJSON_Parse(resp);
+    CHECK(rj != NULL);
+    const cJSON *rbt = cJSON_GetObjectItemCaseSensitive(rj, "reboot_token");
+    CHECK(cJSON_IsString(rbt) && rbt->valuestring[0] != '\0');
+    char rb_hdr[128];
+    snprintf(rb_hdr, sizeof(rb_hdr), "X-Orb-Token: %s\r\n", rbt->valuestring);
+    cJSON_Delete(rj);
+
+    uint32_t rb_before = sim_ota_get_reboot_count();
+    sim_ota_test_set_otadata_write_fail(true);
+    st = http_raw_request(port, "POST", "/api/ota/reboot", rb_hdr, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 500 && strstr(resp, "ota_commit_failed") != NULL);
+    CHECK(orb_ota_can_reboot() && orb_ota_get_owner() == ORB_OTA_OWNER_READY_REBOOT);
+    CHECK(sim_ota_get_reboot_count() == rb_before);
+
+    /* Retry with the SAME reboot_token once otadata writes succeed */
+    sim_ota_test_set_otadata_write_fail(false);
+    st = http_raw_request(port, "POST", "/api/ota/reboot", rb_hdr, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 200);
+    orb_net_sleep_ms(300);
+    CHECK(sim_ota_get_reboot_count() == rb_before + 1u);
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && strcmp(ost.running_version, "v2.8.0-r8b1") == 0);
+    CHECK(ost.pending_verify);
+    CHECK(orb_ota_run_boot_self_test(&all_ok));
+
+    sim_web_stop();
+    mock_cloud_stop(&mc);
+    free(as_v1); free(as_v2); free(app_v2); free(app_v3);
+
+    s_passed++;
+    printf("[PASS] test_r8_blocker1_cancel_otadata_two_sector_and_powercut\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -2502,6 +2756,7 @@ int main(void)
     test_r5_important3_large_upload_and_assets_reclaim_safety();
     test_r5_important4_factory_reset_freezes_web_and_ota();
     test_r5_important5_kv_io_error_vs_not_found();
+    test_r8_blocker1_cancel_otadata_two_sector_and_powercut();
 
     orb_net_deinit();
     sim_platform_shutdown();

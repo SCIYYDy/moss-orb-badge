@@ -97,16 +97,24 @@ void orb_ota_stream_abort_ex(orb_ota_txn_handle_t handle);
 bool orb_ota_can_reboot(void);
 
 /**
- * Atomically check READY_REBOOT ownership, transition owner to REBOOTING, and
- * schedule device reboot after `delay_ms`. Returns false if not ready to reboot.
+ * Atomically check READY_REBOOT ownership, persist any pending OTA transaction
+ * record to NVS, activate the candidate boot partition (esp_ota_set_boot_partition
+ * is deferred until this explicit reboot confirmation), transition owner to
+ * REBOOTING, and schedule device reboot after `delay_ms`.
+ * Returns false (leaving otadata untouched and not rebooting) if not ready or
+ * if NVS/otadata commit fails.
  */
 bool orb_ota_commit_reboot(uint32_t delay_ms);
 
 /**
- * Explicitly and safely cancel a committed READY_REBOOT OTA transaction (reverts
- * boot partition back to running slot, clears NVS transaction blob & staged files,
- * and releases ownership back to NONE). Returns false if reboot already started or
- * active online/manual transaction cannot be cancelled cleanly.
+ * Explicitly and safely cancel a READY_REBOOT OTA transaction:
+ *   - Because boot-slot switching is deferred to `orb_ota_commit_reboot()`, normal
+ *     cancellation leaves the running VALID otadata entry completely untouched.
+ *   - Defensively, if boot partition was somehow already switched away from the
+ *     running slot, reverts to running slot, marks running slot VALID (not NEW),
+ *     and invalidates the cancelled slot's otadata sector; if that revert fails,
+ *     aborts immediately WITHOUT clearing NVS txn or staged files.
+ * Returns false if reboot already started or cancellation/revert fails.
  */
 bool orb_ota_cancel_pending(void);
 
@@ -232,15 +240,43 @@ bool sim_ota_test_inspect_assets_partition(uint32_t *out_format_ver,
                                            uint32_t *out_crc32);
 
 /**
- * Simulate a cold boot cycle:
- *   - Mirrors ESP-IDF bootloader rollback: if current running slot is still
- *     PENDING_VERIFY when reset occurs, bootloader marks it ABORTED and boots
- *     the previous slot.
- *   - Otherwise, if a new boot slot was committed, boots into that slot in
- *     PENDING_VERIFY state.
+ * Simulated ESP-IDF v5.5.5 otadata sector states (matches esp_ota_img_states_t).
+ */
+typedef enum {
+    SIM_OTA_IMG_NEW            = 0x0u,
+    SIM_OTA_IMG_PENDING_VERIFY = 0x1u,
+    SIM_OTA_IMG_VALID          = 0x2u,
+    SIM_OTA_IMG_INVALID        = 0x3u,
+    SIM_OTA_IMG_ABORTED        = 0x4u,
+    SIM_OTA_IMG_UNDEFINED      = 0xFFFFFFFFu,
+} sim_ota_img_state_t;
+
+typedef struct {
+    uint32_t ota_seq;   /* 0xFFFFFFFF = erased/empty */
+    uint32_t ota_state; /* sim_ota_img_state_t */
+    bool     crc_valid;
+} sim_ota_otadata_entry_t;
+
+/**
+ * Simulate a cold boot cycle using authentic ESP-IDF v5.5.5 two-sector otadata rules
+ * (bootloader_utility.c:398-470 & bootloader_common_loader.c:74-171):
+ *   - Any otadata sector in PENDING_VERIFY is marked ABORTED before slot selection.
+ *   - Selects the valid sector with highest ota_seq; if in NEW, transitions to PENDING_VERIFY.
  *   - Runs orb_ota_apply_pending_assets_on_boot() and refreshes orb_ota_init() state.
  */
 void sim_ota_test_simulate_boot(void);
+
+/** Commit READY_REBOOT txn + otadata switch WITHOUT rebooting yet (for boot-fault tests). */
+bool sim_ota_test_commit_without_reboot(void);
+
+/** Force early otadata boot switch while remaining in READY_REBOOT (for defensive revert tests). */
+bool sim_ota_test_force_early_boot_switch(void);
+
+/** Inject otadata flash write/erase failures in simulator. */
+void sim_ota_test_set_otadata_write_fail(bool fail);
+
+/** Inspect both simulated otadata sectors and the boot slot Bootloader would select. */
+void sim_ota_test_get_otadata(sim_ota_otadata_entry_t out_two[2], int *out_boot_slot);
 
 /** Direct access to simulated FS quota/availability & mount-policy inspection for tests. */
 void sim_fs_set_available(bool available);

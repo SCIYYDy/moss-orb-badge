@@ -116,6 +116,9 @@ static orb_ota_txn_handle_t  s_manual_handle = ORB_OTA_TXN_HANDLE_INVALID;
 static uint32_t              s_next_handle_seq = 1u;
 static bool                  s_ready_boot_switched = false;
 static bool                  s_ready_has_assets = false;
+static const esp_partition_t *s_pending_boot_part = NULL;
+static bool                  s_has_pending_txn = false;
+static ota_txn_record_t      s_pending_txn;
 static bool                  s_online_running = false;
 static bool                  s_reboot_scheduled = false;
 static atomic_bool           s_cancel_requested = false;
@@ -1114,15 +1117,78 @@ void orb_ota_get_status(orb_ota_status_t *out)
     unlock_ota();
 }
 
+/*
+ * Defensive otadata recovery when boot partition was already switched away from
+ * the running partition (per ESP-IDF v5.5.5 esp_ota_ops.c:581-596, 912-942,
+ * 1041-1097 and bootloader_utility.c:398-451):
+ *   1. Point boot partition back to `running` if needed.
+ *   2. Immediately mark `running` as ESP_OTA_IMG_VALID (esp_ota_set_boot_partition
+ *      writes ESP_OTA_IMG_NEW under CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE, which
+ *      would turn into PENDING_VERIFY -> ABORTED if a subsequent boot lost power).
+ *   3. Invalidate the inactive (cancelled) otadata sector so Bootloader cannot
+ *      fall back to the cancelled image even on interrupted boot.
+ */
 static bool revert_boot_partition_to_running(void)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     if (!running) return false;
-    esp_err_t err = esp_ota_set_boot_partition(running);
-    if (err != ESP_OK) {
-        ESP_LOGE(TAG, "Failed reverting boot partition to %s: %s",
-                 running->label, esp_err_to_name(err));
+
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    if (boot != running) {
+        esp_err_t err = esp_ota_set_boot_partition(running);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "Failed reverting boot partition to %s: %s",
+                     running->label, esp_err_to_name(err));
+            return false;
+        }
+    }
+
+    esp_ota_img_states_t run_st = ESP_OTA_IMG_UNDEFINED;
+    if (esp_ota_get_state_partition(running, &run_st) != ESP_OK ||
+        run_st != ESP_OTA_IMG_VALID) {
+        esp_err_t verr = esp_ota_mark_app_valid_cancel_rollback();
+        if (verr != ESP_OK) {
+            ESP_LOGE(TAG, "Failed marking running slot %s VALID after revert: %s",
+                     running->label, esp_err_to_name(verr));
+            return false;
+        }
+    }
+
+    const esp_partition_t *other = esp_ota_get_next_update_partition(running);
+    if (other && other != running) {
+        esp_ota_img_states_t other_st = ESP_OTA_IMG_UNDEFINED;
+        if (esp_ota_get_state_partition(other, &other_st) == ESP_OK &&
+            other_st != ESP_OTA_IMG_INVALID &&
+            other_st != ESP_OTA_IMG_ABORTED) {
+            esp_err_t ierr = esp_ota_invalidate_inactive_ota_data_slot();
+            if (ierr != ESP_OK) {
+                ESP_LOGE(TAG, "Failed invalidating cancelled slot %s in otadata: %s",
+                         other->label, esp_err_to_name(ierr));
+                return false;
+            }
+        }
+    }
+
+    /* Post-condition verification: running is boot partition, VALID, and candidate absent/invalid */
+    if (esp_ota_get_boot_partition() != running) {
+        ESP_LOGE(TAG, "Post-revert boot partition mismatch");
         return false;
+    }
+    run_st = ESP_OTA_IMG_UNDEFINED;
+    if (esp_ota_get_state_partition(running, &run_st) != ESP_OK ||
+        run_st != ESP_OTA_IMG_VALID) {
+        ESP_LOGE(TAG, "Post-revert running slot state is not VALID (%d)", (int)run_st);
+        return false;
+    }
+    if (other && other != running) {
+        esp_ota_img_states_t other_st = ESP_OTA_IMG_UNDEFINED;
+        if (esp_ota_get_state_partition(other, &other_st) == ESP_OK &&
+            other_st != ESP_OTA_IMG_INVALID &&
+            other_st != ESP_OTA_IMG_ABORTED) {
+            ESP_LOGE(TAG, "Post-revert cancelled slot %s still selectable (%d)",
+                     other->label, (int)other_st);
+            return false;
+        }
     }
     return true;
 }
@@ -1207,10 +1273,22 @@ bool orb_ota_cancel_pending(void)
         return false;
     }
 
-    bool ok = true;
-    if (s_ready_boot_switched) {
-        ok &= revert_boot_partition_to_running();
+    /* Normal deferred-switch path never touched otadata before orb_ota_commit_reboot().
+     * Defensively verify boot partition == running; if revert fails, MUST NOT clear
+     * txn metadata or staged assets files! */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    bool need_revert = s_ready_boot_switched || (running && boot && boot != running);
+    if (need_revert) {
+        if (!revert_boot_partition_to_running()) {
+            ESP_LOGE(TAG, "Cancel aborted: boot partition revert failed; preserving OTA txn and stage");
+            unlock_ota();
+            return false;
+        }
+        s_ready_boot_switched = false;
     }
+
+    bool ok = true;
     ok &= clear_txn_kv_checked();
     if (orb_platform_fs_is_ready()) {
         ok &= orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
@@ -1228,6 +1306,9 @@ bool orb_ota_cancel_pending(void)
         s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
         s_ready_boot_switched = false;
         s_ready_has_assets    = false;
+        s_pending_boot_part   = NULL;
+        s_has_pending_txn     = false;
+        memset(&s_pending_txn, 0, sizeof(s_pending_txn));
         s_status.reboot_required = false;
         set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
     }
@@ -1286,9 +1367,20 @@ bool orb_ota_factory_reset(void)
         return false;
     }
 
-    bool revert_ok = true;
-    if (s_owner == ORB_OTA_OWNER_READY_REBOOT && s_ready_boot_switched) {
-        revert_ok = revert_boot_partition_to_running();
+    /* Fail-closed: if otadata was switched away from running slot and revert fails,
+     * refuse to clear OTA txn or staged files (leaving consistent state instead of
+     * a bootable candidate slot paired with deleted assets/txn). */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const esp_partition_t *boot = esp_ota_get_boot_partition();
+    bool need_revert = s_ready_boot_switched || (running && boot && boot != running);
+    if (need_revert) {
+        if (!revert_boot_partition_to_running()) {
+            ESP_LOGE(TAG, "Factory reset OTA cleanup aborted: boot partition revert failed");
+            atomic_store(&s_cancel_requested, false);
+            unlock_ota();
+            return false;
+        }
+        s_ready_boot_switched = false;
     }
 
     s_owner               = ORB_OTA_OWNER_RESETTING;
@@ -1296,6 +1388,9 @@ bool orb_ota_factory_reset(void)
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = false;
+    s_pending_boot_part   = NULL;
+    s_has_pending_txn     = false;
+    memset(&s_pending_txn, 0, sizeof(s_pending_txn));
     s_has_last_manifest   = false;
     memset(&s_last_manifest, 0, sizeof(s_last_manifest));
     memset(&s_combo, 0, sizeof(s_combo));
@@ -1306,7 +1401,7 @@ bool orb_ota_factory_reset(void)
     s_status.error[0]        = '\0';
     unlock_ota();
 
-    bool ok = revert_ok;
+    bool ok = true;
     ok &= kv_erase_str_checked(OTA_KV_MANIFEST_URL);
     ok &= clear_txn_kv_checked();
 
@@ -2028,53 +2123,32 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             return ORB_OTA_ERR_BUSY;
         }
 
-        /* Bind transaction metadata (single atomic blob + readback check) BEFORE boot slot switch */
+        /* Defer both NVS transaction commit AND esp_ota_set_boot_partition() until
+         * explicit reboot confirmation in orb_ota_commit_reboot() so cancelling or
+         * losing power in READY_REBOOT leaves the running VALID otadata sector
+         * untouched and never exposes a cancelled image to Bootloader rollback. */
         bool was_combo_assets = (s_owner == ORB_OTA_OWNER_ONLINE && s_combo.active && s_combo.has_assets);
-        bool txn_kv_ok = true;
+        ota_txn_record_t pending_rec;
+        memset(&pending_rec, 0, sizeof(pending_rec));
         if (was_combo_assets) {
             const esp_partition_t *running = esp_ota_get_running_partition();
             const char *prev_slot = running ? running->label : s_status.running_slot;
-            ota_txn_record_t rec;
-            memset(&rec, 0, sizeof(rec));
-            rec.state = OTA_TXN_COMMITTED;
-            rec.flags = OTA_TXN_FLAG_HAS_APP | OTA_TXN_FLAG_HAS_AS;
-            snprintf(rec.target_slot, sizeof(rec.target_slot), "%.15s", s_stream.update_part->label);
-            snprintf(rec.prev_slot, sizeof(rec.prev_slot), "%.15s", prev_slot);
-            memcpy(rec.app_sha, digest, 32);
-            rec.app_size = (uint32_t)s_stream.received;
-            if (!hex64_to_bytes(s_combo.assets_sha256, rec.assets_sha)) {
-                txn_kv_ok = false;
-            } else {
-                rec.assets_res_ver = s_combo.assets_res_ver;
-                rec.assets_crc32   = s_combo.assets_crc32;
-                txn_kv_ok = txn_save_and_verify(&rec);
-            }
-        } else {
-            /* App-only update: clear any old uncommitted assets txn */
-            txn_kv_ok = clear_txn_kv_checked();
-        }
-        if (!txn_kv_ok) {
-            (void)clear_txn_kv_checked();
-            if (was_combo_assets) orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            stream_cleanup_locked();
-            release_manual_owner_locked(handle);
-            set_err(err_buf, err_sz, "写入 OTA 事务状态失败");
-            set_status_locked(ORB_OTA_STATE_ERROR, 0, "提交失败", err_buf);
-            return ORB_OTA_ERR_IO;
-        }
-
-        err = esp_ota_set_boot_partition(s_stream.update_part);
-        if (err != ESP_OK) {
-            ESP_LOGE(TAG, "esp_ota_set_boot_partition failed: %s", esp_err_to_name(err));
-            (void)clear_txn_kv_checked();
-            if (was_combo_assets) {
+            pending_rec.state = OTA_TXN_COMMITTED;
+            pending_rec.flags = OTA_TXN_FLAG_HAS_APP | OTA_TXN_FLAG_HAS_AS;
+            snprintf(pending_rec.target_slot, sizeof(pending_rec.target_slot), "%.15s", s_stream.update_part->label);
+            snprintf(pending_rec.prev_slot, sizeof(pending_rec.prev_slot), "%.15s", prev_slot);
+            memcpy(pending_rec.app_sha, digest, 32);
+            pending_rec.app_size = (uint32_t)s_stream.received;
+            if (!hex64_to_bytes(s_combo.assets_sha256, pending_rec.assets_sha)) {
                 orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+                stream_cleanup_locked();
+                release_manual_owner_locked(handle);
+                set_err(err_buf, err_sz, "组合升级字库摘要状态异常");
+                set_status_locked(ORB_OTA_STATE_ERROR, 0, "提交失败", err_buf);
+                return ORB_OTA_ERR_IO;
             }
-            stream_cleanup_locked();
-            release_manual_owner_locked(handle);
-            set_err(err_buf, err_sz, "切换启动分区失败");
-            set_status_locked(ORB_OTA_STATE_ERROR, 0, "切换失败", err_buf);
-            return ORB_OTA_ERR_IO;
+            pending_rec.assets_res_ver = s_combo.assets_res_ver;
+            pending_rec.assets_crc32   = s_combo.assets_crc32;
         }
 
         if (out_new_version && ver_sz > 0) {
@@ -2084,20 +2158,23 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             snprintf(out_sha256, sha_sz, "%s", got_sha);
         }
 
-        /* Lock unified ownership in READY_REBOOT until reboot or explicit safe cancel */
+        /* Lock unified ownership in READY_REBOOT until explicit reboot or safe cancel */
+        s_pending_boot_part   = s_stream.update_part;
+        s_has_pending_txn     = was_combo_assets;
+        s_pending_txn         = pending_rec;
         s_stream.active       = false;
         s_stream.owner_handle = ORB_OTA_TXN_HANDLE_INVALID;
         s_owner               = ORB_OTA_OWNER_READY_REBOOT;
         s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
-        s_ready_boot_switched = true;
+        s_ready_boot_switched = false;
         s_ready_has_assets    = was_combo_assets;
         s_status.reboot_required = true;
         if (s_combo.active) {
             memset(&s_combo, 0, sizeof(s_combo));
         }
         set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "完成 · 请重启", NULL);
-        ESP_LOGI(TAG, "App OTA committed -> slot=%s version=%s sha256=%.16s... (combo_assets=%d)",
-                 s_stream.update_part->label, s_stream.parsed_version, got_sha,
+        ESP_LOGI(TAG, "App OTA verified & ready for reboot -> candidate=%s version=%s sha256=%.16s... (combo_assets=%d, otadata deferred)",
+                 s_pending_boot_part->label, s_stream.parsed_version, got_sha,
                  (int)was_combo_assets);
         return ORB_OTA_OK;
     }
@@ -2240,7 +2317,7 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         return ORB_OTA_OK;
     }
 
-    /* Standalone assets OTA: commit single atomic transaction blob bound to running slot */
+    /* Standalone assets OTA: hold transaction record in memory until explicit reboot confirm */
     const esp_partition_t *running = esp_ota_get_running_partition();
     const char *run_slot = running ? running->label : s_status.running_slot;
     ota_txn_record_t rec;
@@ -2253,23 +2330,17 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
     rec.assets_res_ver = new_res;
     rec.assets_crc32   = new_crc;
 
-    if (!txn_save_and_verify(&rec)) {
-        (void)clear_txn_kv_checked();
-        orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-        release_manual_owner_locked(handle);
-        set_err(err_buf, err_sz, "写入字库事务标记失败");
-        set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-        return ORB_OTA_ERR_IO;
-    }
-
-    /* Lock unified ownership in READY_REBOOT until reboot or explicit safe cancel */
+    /* Lock unified ownership in READY_REBOOT until explicit reboot or safe cancel */
+    s_pending_boot_part   = NULL;
+    s_has_pending_txn     = true;
+    s_pending_txn         = rec;
     s_owner               = ORB_OTA_OWNER_READY_REBOOT;
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = true;
     s_status.reboot_required = true;
     set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "字库就绪 · 请重启", NULL);
-    ESP_LOGI(TAG, "Standalone assets OTA committed (fmt=v%u res=v%u crc=0x%08x sha256=%.16s...)",
+    ESP_LOGI(TAG, "Standalone assets OTA staged & ready for reboot (fmt=v%u res=v%u crc=0x%08x sha256=%.16s...)",
              (unsigned)new_fmt, (unsigned)new_res, (unsigned)new_crc, got_sha);
     return ORB_OTA_OK;
 }
@@ -3280,6 +3351,39 @@ bool orb_ota_commit_reboot(uint32_t delay_ms)
         unlock_ota();
         return false;
     }
+
+    /* Commit NVS transaction BEFORE activating candidate boot partition */
+    if (s_has_pending_txn) {
+        if (!txn_save_and_verify(&s_pending_txn)) {
+            ESP_LOGE(TAG, "orb_ota_commit_reboot: failed persisting ota_txn; aborting reboot");
+            unlock_ota();
+            return false;
+        }
+    } else {
+        if (!clear_txn_kv_checked()) {
+            ESP_LOGE(TAG, "orb_ota_commit_reboot: failed clearing stale ota_txn; aborting reboot");
+            unlock_ota();
+            return false;
+        }
+    }
+
+    /* Only switch otadata boot partition HERE on explicit user reboot confirmation */
+    if (s_pending_boot_part != NULL) {
+        esp_err_t err = esp_ota_set_boot_partition(s_pending_boot_part);
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "orb_ota_commit_reboot: esp_ota_set_boot_partition(%s) failed: %s",
+                     s_pending_boot_part->label, esp_err_to_name(err));
+            if (s_has_pending_txn) {
+                (void)clear_txn_kv_checked();
+            }
+            unlock_ota();
+            return false;
+        }
+        s_ready_boot_switched = true;
+        ESP_LOGI(TAG, "Activated OTA boot partition -> %s (committed for reboot)",
+                 s_pending_boot_part->label);
+    }
+
     s_owner            = ORB_OTA_OWNER_REBOOTING;
     s_reboot_scheduled = true;
     unlock_ota();

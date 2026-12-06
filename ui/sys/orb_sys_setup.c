@@ -41,6 +41,7 @@ typedef struct {
     lv_obj_t *ota_sub_lbl;
     bool      ota_active;
     bool      ota_dismissible;
+    bool      ota_ready_reboot;
 
     /* Right-swipe dismiss for dismissible OTA error modal */
     bool    swiping;
@@ -311,8 +312,22 @@ int orb_setup_validate_api_key(const char *api_key,
 
 static void ota_overlay_touch_cb(lv_event_t *e)
 {
-    if (!s_sys.ota_dismissible) return;
     lv_event_code_t code = lv_event_get_code(e);
+    if (s_sys.ota_ready_reboot && !s_sys.ota_dismissible) {
+        if (code == LV_EVENT_SHORT_CLICKED && orb_ota_can_reboot()) {
+            orb_feedback(ORB_FB_TICK, s_sys.ota_arc);
+            if (orb_ota_commit_reboot(400)) {
+                s_sys.ota_ready_reboot = false;
+                if (s_sys.ota_stage_lbl) {
+                    lv_label_set_text(s_sys.ota_stage_lbl, "正在重启...");
+                }
+            } else {
+                orb_feedback(ORB_FB_WARN, s_sys.ota_arc);
+            }
+        }
+        return;
+    }
+    if (!s_sys.ota_dismissible) return;
     lv_indev_t *indev = lv_indev_active();
     if (!indev) return;
 
@@ -480,8 +495,9 @@ void orb_sys_setup_show_ota(const orb_ota_status_t *status)
     orb_sys_prov_hide();
     ensure_ota_root_created();
     lv_obj_set_x(s_sys.ota_root, 0);
-    s_sys.ota_active      = true;
-    s_sys.ota_dismissible = (status->state == ORB_OTA_STATE_ERROR);
+    s_sys.ota_active       = true;
+    s_sys.ota_dismissible  = (status->state == ORB_OTA_STATE_ERROR);
+    s_sys.ota_ready_reboot = (status->state == ORB_OTA_STATE_READY_REBOOT);
 
     lv_arc_set_value(s_sys.ota_arc, status->progress_pct);
     char pbuf[16];
@@ -540,9 +556,10 @@ void orb_sys_setup_hide(bool force)
     s_sys.ota_pct_lbl     = NULL;
     s_sys.ota_stage_lbl   = NULL;
     s_sys.ota_sub_lbl     = NULL;
-    s_sys.ota_active      = false;
-    s_sys.ota_dismissible = false;
-    s_sys.swiping         = false;
+    s_sys.ota_active       = false;
+    s_sys.ota_dismissible  = false;
+    s_sys.ota_ready_reboot = false;
+    s_sys.swiping          = false;
 }
 
 bool orb_sys_is_overlay_active(void)

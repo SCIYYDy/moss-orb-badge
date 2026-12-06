@@ -78,13 +78,11 @@ typedef struct {
     uint32_t crc32;
 } sim_txn_record_t;
 
-typedef enum {
-    SIM_SLOT_EMPTY          = 0,
-    SIM_SLOT_VALID          = 1,
-    SIM_SLOT_NEW            = 2,
-    SIM_SLOT_PENDING_VERIFY = 3,
-    SIM_SLOT_ABORTED        = 4,
-} sim_slot_state_t;
+typedef struct {
+    uint32_t ota_seq;   /* UINT32_MAX = erased/empty; valid >= 1 -> slot = (ota_seq - 1) % 2 */
+    uint32_t ota_state; /* sim_ota_img_state_t */
+    uint32_t crc;       /* IEEE CRC32 of ota_seq */
+} sim_otadata_sector_t;
 
 #define SIM_OTA_ESP_MAGIC       0xE9u
 #define SIM_OTA_ESP32S3_CHIP    0x0009u
@@ -207,11 +205,11 @@ static void sha256_final(sha256_ctx_t *ctx, uint8_t hash[32])
  * ============================================================================ */
 
 typedef struct {
-    const char      *label;
-    sim_slot_state_t state;
-    char             version[32];
-    char             sha256[65];
-    size_t           size;
+    const char *label;
+    bool        has_image;
+    char        version[32];
+    char        sha256[65];
+    size_t      size;
 } sim_app_slot_t;
 
 typedef struct {
@@ -267,19 +265,27 @@ static orb_ota_txn_handle_t  s_manual_handle = ORB_OTA_TXN_HANDLE_INVALID;
 static uint32_t              s_next_handle_seq = 1u;
 static bool                  s_ready_boot_switched = false;
 static bool                  s_ready_has_assets = false;
+static int                   s_pending_boot_slot = -1;
+static bool                  s_has_pending_txn = false;
+static sim_txn_record_t      s_pending_txn;
 static bool                  s_online_running = false;
 static bool                  s_reboot_scheduled = false;
 static atomic_bool           s_cancel_requested = false;
 static bool                  s_boot_assets_apply_failed = false;
 static bool                  s_boot_media_mount_failed = false;
 static uint32_t              s_sim_txn_proto_ver = ORB_OTA_TXN_PROTOCOL_VERSION;
+static bool                  s_otadata_write_fail = false;
 
 static sim_app_slot_t        s_slots[2] = {
-    { .label = "ota_0", .state = SIM_SLOT_VALID, .version = ORB_APP_VERSION },
-    { .label = "ota_1", .state = SIM_SLOT_EMPTY, .version = "" },
+    { .label = "ota_0", .has_image = true,  .version = ORB_APP_VERSION },
+    { .label = "ota_1", .has_image = false, .version = "" },
 };
+static sim_otadata_sector_t  s_otadata[2] = {
+    { .ota_seq = UINT32_MAX, .ota_state = SIM_OTA_IMG_UNDEFINED, .crc = UINT32_MAX },
+    { .ota_seq = UINT32_MAX, .ota_state = SIM_OTA_IMG_UNDEFINED, .crc = UINT32_MAX },
+};
+static bool                  s_otadata_inited = false;
 static int                   s_running_slot = 0;
-static int                   s_boot_slot    = 0;
 
 /* Simulated 2 MiB assets flash partition (allocated on demand when populated) */
 static uint8_t              *s_sim_assets_part = NULL;
@@ -495,6 +501,210 @@ static bool consume_fault(sim_ota_fault_t want)
         return true;
     }
     return false;
+}
+
+/* ============================================================================
+ * Authentic ESP-IDF v5.5.5 Two-Sector otadata Model
+ * Mirrors components/app_update/esp_ota_ops.c,
+ * components/bootloader_support/src/bootloader_utility.c, and
+ * components/bootloader_support/src/bootloader_common_loader.c.
+ * ============================================================================ */
+
+static uint32_t sim_otadata_crc(const sim_otadata_sector_t *s)
+{
+    return orb_media_crc32(&s->ota_seq, sizeof(s->ota_seq));
+}
+
+static bool sim_otadata_is_invalid(const sim_otadata_sector_t *s)
+{
+    return s->ota_seq == UINT32_MAX ||
+           s->ota_state == SIM_OTA_IMG_INVALID ||
+           s->ota_state == SIM_OTA_IMG_ABORTED;
+}
+
+static bool sim_otadata_is_valid(const sim_otadata_sector_t *s)
+{
+    return !sim_otadata_is_invalid(s) && s->crc == sim_otadata_crc(s);
+}
+
+static int sim_otadata_get_active(const sim_otadata_sector_t two[2])
+{
+    bool v0 = sim_otadata_is_valid(&two[0]);
+    bool v1 = sim_otadata_is_valid(&two[1]);
+    if (v0 && v1) {
+        return (two[0].ota_seq >= two[1].ota_seq) ? 0 : 1;
+    }
+    if (v0) return 0;
+    if (v1) return 1;
+    return -1;
+}
+
+static void sim_otadata_init_default_locked(void)
+{
+    /* Mirrors bootloader_utility.c set_actual_ota_seq(bs, 0) after first boot on ota_0 */
+    s_otadata[0].ota_seq   = 1u;
+    s_otadata[0].ota_state = SIM_OTA_IMG_VALID;
+    s_otadata[0].crc       = sim_otadata_crc(&s_otadata[0]);
+    s_otadata[1].ota_seq   = UINT32_MAX;
+    s_otadata[1].ota_state = SIM_OTA_IMG_UNDEFINED;
+    s_otadata[1].crc       = UINT32_MAX;
+    s_otadata_inited       = true;
+}
+
+static void sim_otadata_ensure_inited_locked(void)
+{
+    if (!s_otadata_inited) {
+        sim_otadata_init_default_locked();
+    }
+}
+
+static int sim_otadata_get_boot_slot_locked(void)
+{
+    sim_otadata_ensure_inited_locked();
+    int active = sim_otadata_get_active(s_otadata);
+    if (active == -1) return 0;
+    return (int)((s_otadata[active].ota_seq - 1u) % 2u);
+}
+
+static bool sim_otadata_get_slot_state_locked(int slot_idx, sim_ota_img_state_t *out_state)
+{
+    sim_otadata_ensure_inited_locked();
+    if (!out_state || slot_idx < 0 || slot_idx > 1) return false;
+    bool found = false;
+    uint32_t best_seq = 0;
+    for (int i = 0; i < 2; i++) {
+        if (s_otadata[i].ota_seq != UINT32_MAX &&
+            s_otadata[i].crc == sim_otadata_crc(&s_otadata[i]) &&
+            (int)((s_otadata[i].ota_seq - 1u) % 2u) == slot_idx) {
+            if (!found || s_otadata[i].ota_seq >= best_seq) {
+                best_seq = s_otadata[i].ota_seq;
+                *out_state = (sim_ota_img_state_t)s_otadata[i].ota_state;
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+static bool sim_otadata_set_boot_partition_locked(int target_slot)
+{
+    sim_otadata_ensure_inited_locked();
+    if (target_slot < 0 || target_slot > 1 || !s_slots[target_slot].has_image) {
+        return false;
+    }
+    if (s_otadata_write_fail) {
+        return false;
+    }
+    int active = sim_otadata_get_active(s_otadata);
+    if (active != -1) {
+        uint32_t seq = s_otadata[active].ota_seq;
+        uint32_t i = 0;
+        uint32_t rem = (uint32_t)(target_slot + 1) % 2u;
+        while (seq > rem + i * 2u) {
+            i++;
+        }
+        int next = (~active) & 1;
+        s_otadata[next].ota_seq   = rem + i * 2u;
+        s_otadata[next].ota_state = SIM_OTA_IMG_NEW; /* CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE */
+        s_otadata[next].crc       = sim_otadata_crc(&s_otadata[next]);
+    } else {
+        s_otadata[0].ota_seq   = (uint32_t)target_slot + 1u;
+        s_otadata[0].ota_state = SIM_OTA_IMG_NEW;
+        s_otadata[0].crc       = sim_otadata_crc(&s_otadata[0]);
+    }
+    return true;
+}
+
+static bool sim_otadata_mark_valid_locked(void)
+{
+    sim_otadata_ensure_inited_locked();
+    int active = sim_otadata_get_active(s_otadata);
+    if (active == -1) return false;
+    if (s_otadata[active].ota_state != SIM_OTA_IMG_VALID) {
+        if (s_otadata_write_fail) return false;
+        s_otadata[active].ota_state = SIM_OTA_IMG_VALID;
+        s_otadata[active].crc       = sim_otadata_crc(&s_otadata[active]);
+    }
+    return true;
+}
+
+static bool sim_otadata_rollback_possible_locked(void)
+{
+    sim_otadata_ensure_inited_locked();
+    int active = sim_otadata_get_active(s_otadata);
+    if (active == -1) return false;
+    int last = (~active) & 1;
+    if (!sim_otadata_is_valid(&s_otadata[last])) return false;
+    int slot = (int)((s_otadata[last].ota_seq - 1u) % 2u);
+    return s_slots[slot].has_image;
+}
+
+static bool sim_otadata_mark_invalid_rollback_locked(void)
+{
+    if (!sim_otadata_rollback_possible_locked()) return false;
+    if (s_otadata_write_fail) return false;
+    int active = sim_otadata_get_active(s_otadata);
+    s_otadata[active].ota_state = SIM_OTA_IMG_INVALID;
+    s_otadata[active].crc       = sim_otadata_crc(&s_otadata[active]);
+    return true;
+}
+
+static bool sim_otadata_invalidate_inactive_locked(void)
+{
+    sim_otadata_ensure_inited_locked();
+    int active = sim_otadata_get_active(s_otadata);
+    if (active == -1) return false;
+    int inactive = (~active) & 1;
+    if (s_otadata[inactive].ota_seq == UINT32_MAX ||
+        s_otadata[inactive].crc != sim_otadata_crc(&s_otadata[inactive])) {
+        return false;
+    }
+    int slot = (int)((s_otadata[inactive].ota_seq - 1u) % 2u);
+    if (slot == s_running_slot) return false;
+    if (s_otadata_write_fail) return false;
+    s_otadata[inactive].ota_seq   = UINT32_MAX;
+    s_otadata[inactive].ota_state = SIM_OTA_IMG_UNDEFINED;
+    s_otadata[inactive].crc       = UINT32_MAX;
+    return true;
+}
+
+static bool revert_boot_partition_to_running_locked(void)
+{
+    sim_otadata_ensure_inited_locked();
+    if (sim_otadata_get_boot_slot_locked() != s_running_slot) {
+        if (!sim_otadata_set_boot_partition_locked(s_running_slot)) {
+            return false;
+        }
+    }
+    sim_ota_img_state_t run_st = SIM_OTA_IMG_UNDEFINED;
+    if (!sim_otadata_get_slot_state_locked(s_running_slot, &run_st) ||
+        run_st != SIM_OTA_IMG_VALID) {
+        if (!sim_otadata_mark_valid_locked()) {
+            return false;
+        }
+    }
+    int other = 1 - s_running_slot;
+    sim_ota_img_state_t other_st = SIM_OTA_IMG_UNDEFINED;
+    if (sim_otadata_get_slot_state_locked(other, &other_st) &&
+        other_st != SIM_OTA_IMG_INVALID &&
+        other_st != SIM_OTA_IMG_ABORTED) {
+        if (!sim_otadata_invalidate_inactive_locked()) {
+            return false;
+        }
+    }
+    run_st = SIM_OTA_IMG_UNDEFINED;
+    if (sim_otadata_get_boot_slot_locked() != s_running_slot ||
+        !sim_otadata_get_slot_state_locked(s_running_slot, &run_st) ||
+        run_st != SIM_OTA_IMG_VALID) {
+        return false;
+    }
+    other_st = SIM_OTA_IMG_UNDEFINED;
+    if (sim_otadata_get_slot_state_locked(other, &other_st) &&
+        other_st != SIM_OTA_IMG_INVALID &&
+        other_st != SIM_OTA_IMG_ABORTED) {
+        return false;
+    }
+    return true;
 }
 
 /* ---- URL & Redirect Validation Policy ---- */
@@ -934,11 +1144,14 @@ static bool validate_assets_hdr_prefix_locked(char *err_buf, size_t err_sz)
 
 static void refresh_status_from_slots_locked(void)
 {
+    sim_otadata_ensure_inited_locked();
     const sim_app_slot_t *cur = &s_slots[s_running_slot];
     snprintf(s_status.running_version, sizeof(s_status.running_version), "%s",
              cur->version[0] ? cur->version : ORB_APP_VERSION);
     snprintf(s_status.running_slot, sizeof(s_status.running_slot), "%s", cur->label);
-    s_status.pending_verify = (cur->state == SIM_SLOT_PENDING_VERIFY);
+    sim_ota_img_state_t run_st = SIM_OTA_IMG_UNDEFINED;
+    s_status.pending_verify = sim_otadata_get_slot_state_locked(s_running_slot, &run_st) &&
+                              (run_st == SIM_OTA_IMG_PENDING_VERIFY);
 
     if (s_sim_assets_populated) {
         uint32_t fmt = 0, res = 0, crc = 0;
@@ -1076,14 +1289,17 @@ bool orb_ota_cancel_pending(void)
         return false;
     }
 
-    bool ok = true;
-    if (s_ready_boot_switched) {
-        s_boot_slot = s_running_slot;
-        int other = 1 - s_running_slot;
-        if (s_slots[other].state == SIM_SLOT_NEW) {
-            s_slots[other].state = SIM_SLOT_EMPTY;
+    bool need_revert = s_ready_boot_switched ||
+                       (sim_otadata_get_boot_slot_locked() != s_running_slot);
+    if (need_revert) {
+        if (!revert_boot_partition_to_running_locked()) {
+            pthread_mutex_unlock(&s_mu);
+            return false;
         }
+        s_ready_boot_switched = false;
     }
+
+    bool ok = true;
     ok &= clear_txn_kv_checked();
     if (orb_platform_fs_is_ready()) {
         ok &= orb_platform_fs_remove(SIM_OTA_STAGE_TMP);
@@ -1101,6 +1317,9 @@ bool orb_ota_cancel_pending(void)
         s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
         s_ready_boot_switched = false;
         s_ready_has_assets    = false;
+        s_pending_boot_slot   = -1;
+        s_has_pending_txn     = false;
+        memset(&s_pending_txn, 0, sizeof(s_pending_txn));
         s_status.reboot_required = false;
         set_status_locked(ORB_OTA_STATE_IDLE, 0, "", NULL);
     }
@@ -1159,12 +1378,15 @@ bool orb_ota_factory_reset(void)
         return false;
     }
 
-    if (s_owner == ORB_OTA_OWNER_READY_REBOOT && s_ready_boot_switched) {
-        s_boot_slot = s_running_slot;
-        int other = 1 - s_running_slot;
-        if (s_slots[other].state == SIM_SLOT_NEW) {
-            s_slots[other].state = SIM_SLOT_EMPTY;
+    bool need_revert = s_ready_boot_switched ||
+                       (sim_otadata_get_boot_slot_locked() != s_running_slot);
+    if (need_revert) {
+        if (!revert_boot_partition_to_running_locked()) {
+            atomic_store(&s_cancel_requested, false);
+            pthread_mutex_unlock(&s_mu);
+            return false;
         }
+        s_ready_boot_switched = false;
     }
 
     s_owner               = ORB_OTA_OWNER_RESETTING;
@@ -1172,6 +1394,9 @@ bool orb_ota_factory_reset(void)
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = false;
+    s_pending_boot_slot   = -1;
+    s_has_pending_txn     = false;
+    memset(&s_pending_txn, 0, sizeof(s_pending_txn));
     s_has_last_manifest   = false;
     memset(&s_last_manifest, 0, sizeof(s_last_manifest));
     memset(&s_combo, 0, sizeof(s_combo));
@@ -1287,6 +1512,12 @@ static int stream_begin_locked(orb_ota_txn_handle_t handle,
             return ORB_OTA_ERR_SPACE;
         }
         s_st.update_slot_idx = 1 - s_running_slot;
+        /* Mirrors esp_ota_begin(): invalidate inactive otadata slot before erasing candidate */
+        (void)sim_otadata_invalidate_inactive_locked();
+        s_slots[s_st.update_slot_idx].has_image = false;
+        s_slots[s_st.update_slot_idx].version[0] = '\0';
+        s_slots[s_st.update_slot_idx].sha256[0] = '\0';
+        s_slots[s_st.update_slot_idx].size = 0;
     } else if (target == ORB_OTA_TARGET_ASSETS) {
         if (total_size < 20u || total_size > SIM_OTA_MAX_ASSETS_SZ) {
             set_err(err_buf, err_sz, "assets.bin 大小无效或超出 2 MB");
@@ -1498,74 +1729,53 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         sim_app_slot_t *dst = &s_slots[target_idx];
         const sim_app_slot_t *cur = &s_slots[s_running_slot];
 
-        dst->state = SIM_SLOT_NEW;
+        dst->has_image = true;
         snprintf(dst->version, sizeof(dst->version), "%s", s_st.parsed_version);
         snprintf(dst->sha256, sizeof(dst->sha256), "%s", got_sha);
         dst->size = s_st.received;
 
+        /* Defer NVS txn commit AND otadata boot-slot switch until orb_ota_commit_reboot() */
         bool was_combo_assets = (s_combo.active && s_combo.has_assets);
-        bool txn_ok = true;
+        sim_txn_record_t pending_rec;
+        memset(&pending_rec, 0, sizeof(pending_rec));
         if (was_combo_assets) {
-            sim_txn_record_t rec;
-            memset(&rec, 0, sizeof(rec));
-            rec.state = SIM_TXN_COMMITTED;
-            rec.flags = SIM_TXN_FLAG_HAS_APP | SIM_TXN_FLAG_HAS_AS;
-            snprintf(rec.target_slot, sizeof(rec.target_slot), "%.15s", dst->label);
-            snprintf(rec.prev_slot, sizeof(rec.prev_slot), "%.15s", cur->label);
-            memcpy(rec.app_sha, digest, 32);
-            rec.app_size = (uint32_t)s_st.received;
-            if (!hex64_to_bytes(s_combo.assets_sha256, rec.assets_sha)) {
-                txn_ok = false;
-            } else {
-                rec.assets_res_ver = s_combo.assets_res_ver;
-                rec.assets_crc32   = s_combo.assets_crc32;
-                txn_ok = txn_save_and_verify(&rec);
+            pending_rec.state = SIM_TXN_COMMITTED;
+            pending_rec.flags = SIM_TXN_FLAG_HAS_APP | SIM_TXN_FLAG_HAS_AS;
+            snprintf(pending_rec.target_slot, sizeof(pending_rec.target_slot), "%.15s", dst->label);
+            snprintf(pending_rec.prev_slot, sizeof(pending_rec.prev_slot), "%.15s", cur->label);
+            memcpy(pending_rec.app_sha, digest, 32);
+            pending_rec.app_size = (uint32_t)s_st.received;
+            if (!hex64_to_bytes(s_combo.assets_sha256, pending_rec.assets_sha)) {
+                dst->has_image = false;
+                stream_cleanup_locked();
+                release_manual_owner_locked(handle);
+                set_err(err_buf, err_sz, "组合升级字库摘要状态异常");
+                set_status_locked(ORB_OTA_STATE_ERROR, 0, "提交失败", err_buf);
+                return ORB_OTA_ERR_IO;
             }
-        } else {
-            txn_ok = clear_txn_kv_checked();
+            pending_rec.assets_res_ver = s_combo.assets_res_ver;
+            pending_rec.assets_crc32   = s_combo.assets_crc32;
         }
-        if (!txn_ok) {
-            dst->state = SIM_SLOT_EMPTY;
-            stream_cleanup_locked();
-            release_manual_owner_locked(handle);
-            set_err(err_buf, err_sz, "写入 OTA 事务状态失败");
-            set_status_locked(ORB_OTA_STATE_ERROR, 0, "提交失败", err_buf);
-            return ORB_OTA_ERR_IO;
-        }
-
-        /* Fault injection: power cut after TXN_COMMITTED written, BEFORE boot slot switch */
-        if (consume_fault(SIM_OTA_FAULT_POWER_CUT_BEFORE_SLOT_SWITCH)) {
-            s_st.active       = false;
-            s_st.owner_handle = ORB_OTA_TXN_HANDLE_INVALID;
-            s_owner           = ORB_OTA_OWNER_NONE;
-            s_txn_handle      = ORB_OTA_TXN_HANDLE_INVALID;
-            s_manual_handle   = ORB_OTA_TXN_HANDLE_INVALID;
-            memset(&s_combo, 0, sizeof(s_combo));
-            s_online_running  = false;
-            pthread_cond_broadcast(&s_owner_cv);
-            set_err(err_buf, err_sz, "模拟断电（切换启动分区前）");
-            set_status_locked(ORB_OTA_STATE_ERROR, 0, "模拟断电", err_buf);
-            return ORB_OTA_ERR_IO;
-        }
-
-        s_boot_slot = target_idx;
 
         if (out_new_version && ver_sz > 0) snprintf(out_new_version, ver_sz, "%s", s_st.parsed_version);
         if (out_sha256 && sha_sz > 0) snprintf(out_sha256, sha_sz, "%s", got_sha);
 
-        /* Lock unified ownership in READY_REBOOT until reboot or explicit safe cancel */
+        /* Lock unified ownership in READY_REBOOT until explicit reboot or safe cancel */
+        s_pending_boot_slot   = target_idx;
+        s_has_pending_txn     = was_combo_assets;
+        s_pending_txn         = pending_rec;
         s_st.active           = false;
         s_st.owner_handle     = ORB_OTA_TXN_HANDLE_INVALID;
         s_owner               = ORB_OTA_OWNER_READY_REBOOT;
         s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
-        s_ready_boot_switched = true;
+        s_ready_boot_switched = false;
         s_ready_has_assets    = was_combo_assets;
         s_status.reboot_required = true;
         if (s_combo.active) {
             memset(&s_combo, 0, sizeof(s_combo));
         }
         set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "完成 · 请重启", NULL);
-        printf("[sim_ota] App OTA committed -> slot=%s version=%s size=%zu sha256=%.16s...\n",
+        printf("[sim_ota] App OTA verified & ready -> candidate=%s version=%s size=%zu sha256=%.16s... (otadata deferred)\n",
                dst->label, s_st.parsed_version, s_st.received, got_sha);
         fflush(stdout);
         return ORB_OTA_OK;
@@ -1704,7 +1914,7 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         return ORB_OTA_OK;
     }
 
-    /* Standalone assets OTA: commit single atomic transaction blob bound to running slot */
+    /* Standalone assets OTA: hold transaction record until explicit reboot confirm */
     const char *run_slot = s_slots[s_running_slot].label;
     sim_txn_record_t rec;
     memset(&rec, 0, sizeof(rec));
@@ -1716,22 +1926,16 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
     rec.assets_res_ver = ares;
     rec.assets_crc32   = acrc;
 
-    if (!txn_save_and_verify(&rec)) {
-        (void)clear_txn_kv_checked();
-        orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-        release_manual_owner_locked(handle);
-        set_err(err_buf, err_sz, "写入字库事务标记失败");
-        set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
-        return ORB_OTA_ERR_IO;
-    }
-
+    s_pending_boot_slot   = -1;
+    s_has_pending_txn     = true;
+    s_pending_txn         = rec;
     s_owner               = ORB_OTA_OWNER_READY_REBOOT;
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = true;
     s_status.reboot_required = true;
     set_status_locked(ORB_OTA_STATE_READY_REBOOT, 100, "字库就绪 · 请重启", NULL);
-    printf("[sim_ota] Standalone assets OTA committed: fmt=v%u res=v%u crc=0x%08x sha256=%.16s...\n",
+    printf("[sim_ota] Standalone assets OTA staged & ready: fmt=v%u res=v%u crc=0x%08x sha256=%.16s...\n",
            (unsigned)afmt, (unsigned)ares, (unsigned)acrc, got_sha);
     fflush(stdout);
     return ORB_OTA_OK;
@@ -2515,7 +2719,9 @@ static bool apply_pending_assets_locked(void)
     (void)orb_platform_fs_remove(SIM_OTA_BACKUP_TMP);
 
     const sim_app_slot_t *run = &s_slots[s_running_slot];
-    bool is_pending_verify = (run->state == SIM_SLOT_PENDING_VERIFY);
+    sim_ota_img_state_t run_ota_st = SIM_OTA_IMG_UNDEFINED;
+    bool is_pending_verify = sim_otadata_get_slot_state_locked(s_running_slot, &run_ota_st) &&
+                             (run_ota_st == SIM_OTA_IMG_PENDING_VERIFY);
 
     if (txn_st == SIM_TXN_NONE) {
         if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
@@ -2676,20 +2882,35 @@ bool orb_ota_is_pending_verify(void)
 
 static void simulate_boot_locked(void)
 {
-    /* Mirror ESP-IDF rollback bootloader:
-     * If running slot was still PENDING_VERIFY at reset, mark ABORTED and revert to other valid slot. */
-    if (s_slots[s_running_slot].state == SIM_SLOT_PENDING_VERIFY) {
-        s_slots[s_running_slot].state = SIM_SLOT_ABORTED;
-        int prev = 1 - s_running_slot;
-        if (s_slots[prev].state == SIM_SLOT_VALID) {
-            s_running_slot = prev;
-            s_boot_slot    = prev;
+    sim_otadata_ensure_inited_locked();
+
+    /* Authentic ESP-IDF v5.5.5 bootloader_utility_get_selected_boot_partition()
+     * (components/bootloader_support/src/bootloader_utility.c:398-470):
+     * 1. Any otadata sector still in PENDING_VERIFY is marked ABORTED. */
+    for (int i = 0; i < 2; i++) {
+        if (s_otadata[i].ota_seq != UINT32_MAX &&
+            s_otadata[i].crc == sim_otadata_crc(&s_otadata[i]) &&
+            s_otadata[i].ota_state == SIM_OTA_IMG_PENDING_VERIFY) {
+            s_otadata[i].ota_state = SIM_OTA_IMG_ABORTED;
+            s_otadata[i].crc       = sim_otadata_crc(&s_otadata[i]);
         }
-    } else if (s_boot_slot != s_running_slot &&
-               (s_slots[s_boot_slot].state == SIM_SLOT_NEW || s_slots[s_boot_slot].state == SIM_SLOT_VALID)) {
-        s_running_slot = s_boot_slot;
-        if (s_slots[s_running_slot].state == SIM_SLOT_NEW) {
-            s_slots[s_running_slot].state = SIM_SLOT_PENDING_VERIFY;
+    }
+
+    /* 2. Select valid otadata sector with highest ota_seq; NEW -> PENDING_VERIFY. */
+    int active = sim_otadata_get_active(s_otadata);
+    if (active != -1) {
+        int boot_idx = (int)((s_otadata[active].ota_seq - 1u) % 2u);
+        if (s_otadata[active].ota_state == SIM_OTA_IMG_NEW) {
+            s_otadata[active].ota_state = SIM_OTA_IMG_PENDING_VERIFY;
+            s_otadata[active].crc       = sim_otadata_crc(&s_otadata[active]);
+        }
+        s_running_slot = boot_idx;
+    } else {
+        /* Both invalid/empty: fall back to ota_0; initialize seq=1 VALID if both unformatted */
+        s_running_slot = 0;
+        if ((s_otadata[0].ota_seq == UINT32_MAX || s_otadata[0].crc != sim_otadata_crc(&s_otadata[0])) &&
+            (s_otadata[1].ota_seq == UINT32_MAX || s_otadata[1].crc != sim_otadata_crc(&s_otadata[1]))) {
+            sim_otadata_init_default_locked();
         }
     }
 
@@ -2699,6 +2920,9 @@ static void simulate_boot_locked(void)
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = false;
+    s_pending_boot_slot   = -1;
+    s_has_pending_txn     = false;
+    memset(&s_pending_txn, 0, sizeof(s_pending_txn));
     s_reboot_scheduled    = false;
     atomic_store(&s_cancel_requested, false);
 
@@ -2730,7 +2954,10 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
                 !s_boot_media_mount_failed;
 
     if (pass) {
-        s_slots[s_running_slot].state = SIM_SLOT_VALID;
+        if (!sim_otadata_mark_valid_locked()) {
+            pthread_mutex_unlock(&s_mu);
+            return false;
+        }
         s_status.pending_verify = false;
         if (orb_platform_fs_is_ready()) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
@@ -2741,20 +2968,54 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
         return true;
     }
 
-    /* Fail -> mark invalid, roll back to previous slot & simulate reboot */
-    s_slots[s_running_slot].state = SIM_SLOT_ABORTED;
-    int prev = 1 - s_running_slot;
-    if (s_slots[prev].state == SIM_SLOT_VALID) {
-        s_boot_slot = prev;
-        s_running_slot = prev;
+    /* Fail -> mark INVALID in otadata and reboot via real two-sector bootloader logic */
+    if (sim_otadata_mark_invalid_rollback_locked()) {
+        atomic_fetch_add(&s_reboot_count, 1u);
+        simulate_boot_locked();
     }
-    atomic_fetch_add(&s_reboot_count, 1u);
-    (void)apply_pending_assets_locked();
-    refresh_status_from_slots_locked();
-    s_status.reboot_required = false;
-    s_status.state = ORB_OTA_STATE_IDLE;
     pthread_mutex_unlock(&s_mu);
     return false;
+}
+
+static bool commit_ready_reboot_locked(void)
+{
+    if (!can_reboot_locked()) {
+        return false;
+    }
+    if (s_has_pending_txn) {
+        if (!txn_save_and_verify(&s_pending_txn)) {
+            return false;
+        }
+    } else {
+        if (!clear_txn_kv_checked()) {
+            return false;
+        }
+    }
+
+    if (s_pending_boot_slot >= 0) {
+        /* Fault injection: power cut AFTER ota_txn COMMITTED written, BEFORE otadata slot switch */
+        if (consume_fault(SIM_OTA_FAULT_POWER_CUT_BEFORE_SLOT_SWITCH)) {
+            s_owner               = ORB_OTA_OWNER_NONE;
+            s_txn_handle          = ORB_OTA_TXN_HANDLE_INVALID;
+            s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
+            s_pending_boot_slot   = -1;
+            s_has_pending_txn     = false;
+            memset(&s_pending_txn, 0, sizeof(s_pending_txn));
+            s_ready_boot_switched = false;
+            s_ready_has_assets    = false;
+            s_status.reboot_required = false;
+            set_status_locked(ORB_OTA_STATE_ERROR, 0, "模拟断电", "模拟断电（切换启动分区前）");
+            return false;
+        }
+        if (!sim_otadata_set_boot_partition_locked(s_pending_boot_slot)) {
+            if (s_has_pending_txn) {
+                (void)clear_txn_kv_checked();
+            }
+            return false;
+        }
+        s_ready_boot_switched = true;
+    }
+    return true;
 }
 
 static void *sim_reboot_thread(void *arg)
@@ -2794,7 +3055,7 @@ bool orb_ota_commit_reboot(uint32_t delay_ms)
 {
     if (!s_inited) orb_ota_init();
     pthread_mutex_lock(&s_mu);
-    if (!can_reboot_locked()) {
+    if (!commit_ready_reboot_locked()) {
         pthread_mutex_unlock(&s_mu);
         return false;
     }
@@ -2854,10 +3115,14 @@ void sim_ota_test_reset(const char *initial_version,
     s_manual_handle       = ORB_OTA_TXN_HANDLE_INVALID;
     s_ready_boot_switched = false;
     s_ready_has_assets    = false;
+    s_pending_boot_slot   = -1;
+    s_has_pending_txn     = false;
+    memset(&s_pending_txn, 0, sizeof(s_pending_txn));
     s_online_running      = false;
     s_reboot_scheduled    = false;
     atomic_store(&s_cancel_requested, false);
     s_fault = SIM_OTA_FAULT_NONE;
+    s_otadata_write_fail  = false;
     s_boot_assets_apply_failed = false;
     s_boot_media_mount_failed  = false;
     s_sim_txn_proto_ver        = ORB_OTA_TXN_PROTOCOL_VERSION;
@@ -2865,16 +3130,16 @@ void sim_ota_test_reset(const char *initial_version,
     memset(&s_last_manifest, 0, sizeof(s_last_manifest));
 
     s_running_slot = 0;
-    s_boot_slot    = 0;
+    sim_otadata_init_default_locked();
     s_slots[0].label = "ota_0";
-    s_slots[0].state = SIM_SLOT_VALID;
+    s_slots[0].has_image = true;
     snprintf(s_slots[0].version, sizeof(s_slots[0].version), "%s",
              (initial_version && initial_version[0]) ? initial_version : ORB_APP_VERSION);
     s_slots[0].sha256[0] = '\0';
     s_slots[0].size = 0;
 
     s_slots[1].label = "ota_1";
-    s_slots[1].state = SIM_SLOT_EMPTY;
+    s_slots[1].has_image = false;
     s_slots[1].version[0] = '\0';
     s_slots[1].sha256[0] = '\0';
     s_slots[1].size = 0;
@@ -2946,4 +3211,52 @@ void sim_ota_test_simulate_boot(void)
     simulate_boot_locked();
     pthread_mutex_unlock(&s_mu);
     atomic_fetch_add(&s_reboot_count, 1u);
+}
+
+bool sim_ota_test_commit_without_reboot(void)
+{
+    if (!s_inited) orb_ota_init();
+    pthread_mutex_lock(&s_mu);
+    bool ok = commit_ready_reboot_locked();
+    if (ok) {
+        s_owner            = ORB_OTA_OWNER_REBOOTING;
+        s_reboot_scheduled = true;
+    }
+    pthread_mutex_unlock(&s_mu);
+    return ok;
+}
+
+bool sim_ota_test_force_early_boot_switch(void)
+{
+    if (!s_inited) orb_ota_init();
+    pthread_mutex_lock(&s_mu);
+    bool ok = commit_ready_reboot_locked();
+    /* Deliberately remain in READY_REBOOT so tests can exercise defensive cancel/reset revert */
+    pthread_mutex_unlock(&s_mu);
+    return ok;
+}
+
+void sim_ota_test_set_otadata_write_fail(bool fail)
+{
+    pthread_mutex_lock(&s_mu);
+    s_otadata_write_fail = fail;
+    pthread_mutex_unlock(&s_mu);
+}
+
+void sim_ota_test_get_otadata(sim_ota_otadata_entry_t out_two[2], int *out_boot_slot)
+{
+    pthread_mutex_lock(&s_mu);
+    sim_otadata_ensure_inited_locked();
+    if (out_two) {
+        for (int i = 0; i < 2; i++) {
+            out_two[i].ota_seq   = s_otadata[i].ota_seq;
+            out_two[i].ota_state = s_otadata[i].ota_state;
+            out_two[i].crc_valid = (s_otadata[i].ota_seq != UINT32_MAX &&
+                                    s_otadata[i].crc == sim_otadata_crc(&s_otadata[i]));
+        }
+    }
+    if (out_boot_slot) {
+        *out_boot_slot = sim_otadata_get_boot_slot_locked();
+    }
+    pthread_mutex_unlock(&s_mu);
 }

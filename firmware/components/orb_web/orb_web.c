@@ -1280,15 +1280,17 @@ static esp_err_t handle_api_ota_reboot_post(httpd_req_t *req)
         return send_json_error(req, "409 Conflict", "ota_not_ready",
                                "升级尚未全部完成，暂不可重启", false);
     }
-    if (!consume_reboot_or_main_token(req)) {
-        orb_reset_writer_leave();
-        return send_json_error(req, "401 Unauthorized", "unauthorized", "重启令牌无效", true);
-    }
     if (!orb_ota_commit_reboot(500)) {
+        bool still_ready = orb_ota_can_reboot();
         orb_reset_writer_leave();
+        if (still_ready) {
+            return send_json_error(req, "500 Internal Server Error", "ota_commit_failed",
+                                   "切换启动分区或提交事务失败，请重试或取消", false);
+        }
         return send_json_error(req, "409 Conflict", "ota_not_ready",
                                "升级状态已变更，暂不可重启", false);
     }
+    (void)consume_reboot_or_main_token(req);
     orb_reset_writer_leave();
 
     cJSON *ok = cJSON_CreateObject();
