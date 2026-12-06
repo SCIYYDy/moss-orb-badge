@@ -5,6 +5,7 @@
 #include "moss/orb_moss.h"
 #include "moss/orb_moss_face.h"
 #include "moss/orb_moss_fake.h"
+#include "moss/orb_moss_subtitle.h"
 #include <math.h>
 #include <string.h>
 
@@ -185,18 +186,20 @@ static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
                          uint32_t hold_ms, uint8_t max_opa)
 {
     if (!slot || !slot->lbl) return;
-    if (!text || text[0] == '\0') {
+    char clean[sizeof(slot->text)];
+    size_t clean_len = orb_moss_sanitize_subtitle(text, clean, sizeof(clean));
+    if (clean_len == 0) {
         slot->has_text = false;
+        slot->text[0] = '\0';
         slot->cur_opa = 0;
         lv_obj_set_style_text_opa(slot->lbl, 0, 0);
         lv_label_set_text(slot->lbl, "");
         return;
     }
 
-    bool changed = (strncmp(slot->text, text, sizeof(slot->text) - 1) != 0);
+    bool changed = (strncmp(slot->text, clean, sizeof(slot->text) - 1) != 0);
     if (changed) {
-        strncpy(slot->text, text, sizeof(slot->text) - 1);
-        slot->text[sizeof(slot->text) - 1] = '\0';
+        memcpy(slot->text, clean, clean_len + 1U);
         lv_label_set_text(slot->lbl, slot->text);
     }
 

@@ -350,3 +350,6 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# R2: link display-layer subtitle emoji filter into MOSS emotion/subtitle unit test
+target_sources(test_moss_emotion_rules PRIVATE ../ui/apps/moss/orb_moss_subtitle.c)

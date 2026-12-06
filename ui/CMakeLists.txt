@@ -30,6 +30,7 @@ set(ORB_UI_SRCS
     "orb_power.c"
     "sys/orb_sys_setup.c"
     "apps/orb_app_settings.c"
+    "apps/moss/orb_moss_subtitle.c"
 )
 
 if(ESP_PLATFORM)
