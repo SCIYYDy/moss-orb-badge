@@ -2,11 +2,16 @@
 #include "orb_platform_fs.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef ESP_PLATFORM
+extern bool orb_platform_fs_sim_resolve_path(const char *vpath, char *out, size_t out_cap);
+#endif
 
 /* ============================================================================
  * Little-Endian Helpers
@@ -1388,4 +1393,52 @@ orb_media_err_t orb_media_update_current_meta(const orb_media_meta_t *new_meta)
         return ORB_MEDIA_ERR_IO;
     }
     return ORB_MEDIA_OK;
+}
+
+bool orb_media_wipe_all(void)
+{
+    if (!orb_platform_fs_init()) {
+        return false;
+    }
+
+    bool ok = true;
+    ok &= orb_platform_fs_remove(ORB_MEDIA_CURRENT_PATH);
+    ok &= orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+    ok &= orb_platform_fs_remove("/media/current.bak");
+
+    char dir_path[512];
+#ifdef ESP_PLATFORM
+    snprintf(dir_path, sizeof(dir_path), "%s", ORB_MEDIA_MOUNT_POINT);
+#else
+    if (!orb_platform_fs_sim_resolve_path(ORB_MEDIA_MOUNT_POINT, dir_path, sizeof(dir_path))) {
+        return false;
+    }
+#endif
+
+    DIR *dp = opendir(dir_path);
+    if (!dp) {
+        return false;
+    }
+
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        const char *name = ent->d_name;
+        size_t nlen = strlen(name);
+        bool is_orbm = (nlen > 5 && strcmp(name + nlen - 5, ".orbm") == 0);
+        bool is_bak  = (nlen > 9 && strcmp(name + nlen - 9, ".orbm.bak") == 0);
+        if (is_orbm || is_bak) {
+            char vpath[300];
+            snprintf(vpath, sizeof(vpath), "%s/%s", ORB_MEDIA_MOUNT_POINT, name);
+            if (!orb_platform_fs_remove(vpath)) {
+                ok = false;
+            }
+        }
+    }
+    closedir(dp);
+
+    if (orb_platform_fs_exists(ORB_MEDIA_CURRENT_PATH) ||
+        orb_platform_fs_exists(ORB_MEDIA_INCOMING_PATH)) {
+        ok = false;
+    }
+    return ok;
 }

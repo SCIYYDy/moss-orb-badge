@@ -61,6 +61,25 @@ void orb_settings_on_key_result(bool ok, const char *detail);
 /** Query currently displayed page inside Settings (returns LIST when inactive). */
 orb_settings_page_t orb_settings_current_page(void);
 
+typedef struct {
+    bool     ok;
+    bool     api_key_ok;
+    bool     wifi_ok;
+    bool     media_ok;
+    bool     notes_ok;
+    bool     ota_ok;
+    bool     kv_ok;
+    uint32_t failed_mask;
+    char     error_summary[96];
+} orb_factory_reset_result_t;
+
+/**
+ * Execute factory reset with meeting persistence write barrier, module-exported
+ * cleanup APIs, and full error aggregation. Does NOT trigger reboot itself; the
+ * caller inspects `ok` before showing reset confirmation or requesting reboot.
+ */
+bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result);
+
 #ifdef __cplusplus
 }
 #endif

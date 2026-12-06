@@ -254,6 +254,14 @@ orb_media_err_t orb_media_save_current_single(const orb_media_meta_t *meta,
  */
 orb_media_err_t orb_media_update_current_meta(const orb_media_meta_t *new_meta);
 
+/**
+ * Factory-reset cleanup API for Electronic Frame media storage:
+ * Removes `/media/current.orbm`, `/media/incoming.orbm`, `/media/current.bak`,
+ * and any remaining `*.orbm` files under `/media`.
+ * Returns true iff `/media` is accessible and all matching files are removed.
+ */
+bool orb_media_wipe_all(void);
+
 #ifdef __cplusplus
 }
 #endif

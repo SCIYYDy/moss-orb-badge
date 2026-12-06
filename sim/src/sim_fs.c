@@ -1,5 +1,6 @@
 #include "orb_platform_fs.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,8 +13,12 @@ struct orb_fs_file {
     bool  writable;
 };
 
-static bool s_ready = false;
-static char s_root[512] = "";
+static bool     s_ready       = false;
+static bool     s_available   = true;
+static uint64_t s_quota_bytes = 0; /* 0 = default 6.5 MiB simulated media partition */
+static char     s_root[512]   = "";
+
+#define SIM_FS_DEFAULT_QUOTA (6500ULL * 1024ULL)
 
 static void mkdir_p(const char *dir)
 {
@@ -67,6 +72,57 @@ void orb_platform_fs_sim_set_root(const char *host_dir)
     }
 }
 
+void sim_fs_set_available(bool available)
+{
+    s_available = available;
+    if (!available) {
+        s_ready = false;
+    }
+}
+
+void sim_fs_set_quota(uint64_t total_bytes)
+{
+    s_quota_bytes = total_bytes;
+}
+
+static uint64_t sum_dir_bytes(const char *dir_path, int depth)
+{
+    if (!dir_path || depth > 3) return 0;
+    DIR *dp = opendir(dir_path);
+    if (!dp) return 0;
+    uint64_t total = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char full[768];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            total += sum_dir_bytes(full, depth + 1);
+        } else if (S_ISREG(st.st_mode) && st.st_size > 0) {
+            total += (uint64_t)st.st_size;
+        }
+    }
+    closedir(dp);
+    return total;
+}
+
+bool sim_fs_get_space(uint64_t *out_total, uint64_t *out_free)
+{
+    if (!orb_platform_fs_init()) {
+        if (out_total) *out_total = 0;
+        if (out_free) *out_free = 0;
+        return false;
+    }
+    uint64_t total = (s_quota_bytes > 0) ? s_quota_bytes : SIM_FS_DEFAULT_QUOTA;
+    uint64_t used = sum_dir_bytes(s_root, 0);
+    uint64_t free_b = (used >= total) ? 0 : (total - used);
+    if (out_total) *out_total = total;
+    if (out_free) *out_free = free_b;
+    return true;
+}
+
 static bool map_path(const char *vpath, char *out, size_t out_cap)
 {
     if (!vpath || !out || out_cap == 0) return false;
@@ -99,6 +155,10 @@ bool orb_platform_fs_sim_resolve_path(const char *vpath, char *out, size_t out_c
 
 bool orb_platform_fs_init(void)
 {
+    if (!s_available) {
+        s_ready = false;
+        return false;
+    }
     if (s_ready) return true;
     resolve_default_root();
     mkdir_p(s_root);
@@ -108,6 +168,7 @@ bool orb_platform_fs_init(void)
 
 static bool ensure_ready(void)
 {
+    if (!s_available) return false;
     return s_ready || orb_platform_fs_init();
 }
 
@@ -155,7 +216,18 @@ size_t orb_platform_fs_read(orb_fs_file_t *f, void *buf, size_t len)
 
 size_t orb_platform_fs_write(orb_fs_file_t *f, const void *buf, size_t len)
 {
-    if (!f || !f->fp || !buf || len == 0) return 0;
+    if (!f || !f->fp || !buf || len == 0 || !s_available) return 0;
+    if (s_quota_bytes > 0) {
+        fflush(f->fp);
+        uint64_t used = sum_dir_bytes(s_root, 0);
+        if (used + (uint64_t)len > s_quota_bytes) {
+            errno = ENOSPC;
+            return 0;
+        }
+        size_t w = fwrite(buf, 1, len, f->fp);
+        fflush(f->fp);
+        return w;
+    }
     return fwrite(buf, 1, len, f->fp);
 }
 
