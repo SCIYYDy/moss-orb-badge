@@ -1563,6 +1563,7 @@ static int stream_begin_locked(orb_ota_txn_handle_t handle,
         }
         s_st.required_media_bytes = need_b;
 
+        const uint64_t write_min_b = (uint64_t)total_size + 4096ULL;
         if (free_b >= need_b) {
             s_st.stage_fp = orb_platform_fs_open(SIM_OTA_STAGE_TMP, "wb");
             if (!s_st.stage_fp) {
@@ -1570,10 +1571,12 @@ static int stream_begin_locked(orb_ota_txn_handle_t handle,
                 return ORB_OTA_ERR_SPACE;
             }
         } else {
+            /* Never delete meeting notes before the new staged file is committed on disk */
             size_t notes_bytes = 0;
-            (void)orb_meeting_notes_total_bytes(NULL, &notes_bytes);
-            if (free_b + (uint64_t)notes_bytes < need_b) {
-                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库");
+            if (free_b < write_min_b ||
+                !orb_meeting_notes_total_bytes(NULL, &notes_bytes) ||
+                free_b + (uint64_t)notes_bytes < need_b) {
+                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库与纪要");
                 return ORB_OTA_ERR_SPACE;
             }
             s_st.verify_buf = (uint8_t *)malloc(total_size);
@@ -1845,9 +1848,8 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
     }
     if (free_check) free(check_buf);
 
-    /* Blocker 2: Never permanently delete meeting notes before the new staged assets file
-     * is written, fsync'd, and atomically renamed into place (Two-Tier recoverable reclaim). */
-    orb_notes_reclaim_txn_t *reclaim_txn = NULL;
+    /* R10 Blocker 1: NEVER delete meeting notes before the new staged assets file
+     * is written, fsync'd, and atomically renamed into place (no RAM-only snapshot reclaim). */
     const bool was_verify_buf_mode = s_st.verify_buf_mode;
     const size_t staged_bytes = s_st.received;
     const uint64_t required_media_b = s_st.required_media_bytes;
@@ -1858,6 +1860,14 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             stream_cleanup_locked();
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "/media 持久暂存不可用，已保留原字库与纪要");
+            set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
+            return ORB_OTA_ERR_SPACE;
+        }
+        const uint64_t write_min_b = (uint64_t)staged_bytes + 4096ULL;
+        if (free_b < write_min_b) {
+            stream_cleanup_locked();
+            release_manual_owner_locked(handle);
+            set_err(err_buf, err_sz, "/media 剩余空间不足，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
             return ORB_OTA_ERR_SPACE;
         }
@@ -1873,32 +1883,9 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             }
         }
 
-        const uint64_t write_min_b = (uint64_t)staged_bytes + 4096ULL;
-        if (free_b < write_min_b) {
-            size_t need_now = (size_t)(write_min_b - free_b);
-            reclaim_txn = orb_notes_reclaim_txn_begin(need_now, NULL, NULL);
-            if (!reclaim_txn) {
-                stream_cleanup_locked();
-                release_manual_owner_locked(handle);
-                set_err(err_buf, err_sz, "无法安全留出暂存空间，已保留原字库与纪要");
-                set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
-                return ORB_OTA_ERR_SPACE;
-            }
-            (void)sim_fs_get_space(&total_b, &free_b);
-            if (free_b < (uint64_t)staged_bytes) {
-                stream_cleanup_locked();
-                (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
-                release_manual_owner_locked(handle);
-                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库与纪要");
-                set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
-                return ORB_OTA_ERR_SPACE;
-            }
-        }
-
         orb_fs_file_t *fp = orb_platform_fs_open(SIM_OTA_STAGE_TMP, "wb");
         if (!fp) {
             stream_cleanup_locked();
-            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "创建暂存字库文件失败，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
@@ -1920,7 +1907,6 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         bool closed = orb_platform_fs_close(fp);
         if (!wok || !closed) {
             stream_cleanup_locked();
-            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "写入 /media 暂存字库失败，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
@@ -1935,7 +1921,6 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
 
     if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
         stream_cleanup_locked();
-        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
         return ORB_OTA_ERR_BUSY;
@@ -1943,16 +1928,13 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
 
     if (!orb_platform_fs_rename(SIM_OTA_STAGE_TMP, ORB_OTA_ASSETS_STAGE_PATH)) {
         stream_cleanup_locked();
-        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "提交暂存字库文件失败，已保留原字库与纪要");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
         return ORB_OTA_ERR_IO;
     }
 
-    /* Commit succeeded: finalize deferred note eviction and enforce post-commit headroom */
-    orb_notes_reclaim_txn_commit(reclaim_txn);
-    reclaim_txn = NULL;
+    /* Commit succeeded: enforce post-commit headroom only AFTER new file is safely committed */
     if (was_verify_buf_mode) {
         uint64_t total_b = 0, free_b = 0;
         uint64_t post_free_need = (required_media_b > (uint64_t)staged_bytes)

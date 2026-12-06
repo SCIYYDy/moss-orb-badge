@@ -1974,6 +1974,7 @@ static int stream_begin_locked(orb_ota_txn_handle_t owner_handle,
         }
         s_stream.required_media_bytes = need_b;
 
+        const uint64_t write_min_b = (uint64_t)total_size + 4096ULL;
         if (free_b >= need_b) {
             /* Plenty of persistent space -> stream directly to /media/.ota_assets.tmp */
             s_stream.stage_fp = orb_platform_fs_open(OTA_ASSETS_STAGE_TMP, "wb");
@@ -1982,15 +1983,19 @@ static int stream_begin_locked(orb_ota_txn_handle_t owner_handle,
                 return ORB_OTA_ERR_SPACE;
             }
         } else {
-            /* Tight space: check if reclaiming notes can even satisfy need_b WITHOUT deleting yet */
+            /* Never delete meeting notes before the new staged file is committed on disk.
+             * Require free_b >= write_min_b so staging fits without pre-deleting notes,
+             * AND free_b + notes_bytes >= need_b so post-commit margin can be restored. */
             size_t notes_bytes = 0;
-            (void)orb_meeting_notes_total_bytes(NULL, &notes_bytes);
-            if (free_b + (uint64_t)notes_bytes < need_b) {
-                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库");
+            if (free_b < write_min_b ||
+                !orb_meeting_notes_total_bytes(NULL, &notes_bytes) ||
+                free_b + (uint64_t)notes_bytes < need_b) {
+                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库与纪要");
                 return ORB_OTA_ERR_SPACE;
             }
-            /* Buffer in PSRAM purely for full SHA-256 + ORBA verification BEFORE trimming notes;
-             * once verified, we re-check reclaimable total and persist to /media (NEVER direct flash). */
+            /* Buffer in PSRAM purely for full SHA-256 + ORBA verification BEFORE touching /media;
+             * once verified, write & commit without deleting notes, then trim oldest notes ONLY
+             * after rename succeeds to restore post-commit reserve margin. */
             s_stream.verify_buf = (uint8_t *)orb_net_malloc(total_size);
             if (!s_stream.verify_buf) {
                 set_err(err_buf, err_sz, "/media 空间不足且校验缓冲不足，已保留原字库");
@@ -1998,7 +2003,7 @@ static int stream_begin_locked(orb_ota_txn_handle_t owner_handle,
             }
             s_stream.verify_cap = total_size;
             s_stream.verify_buf_mode = true;
-            ESP_LOGI(TAG, "Tight /media space (%llu/%llu B): pre-verifying assets in PSRAM before note reclaim",
+            ESP_LOGI(TAG, "Tight /media space (%llu/%llu B): pre-verifying assets in PSRAM before post-commit note reclaim",
                      (unsigned long long)free_b, (unsigned long long)need_b);
         }
     } else {
@@ -2288,14 +2293,10 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         return ver_mismatch ? ORB_OTA_ERR_VERSION_MATCH : ORB_OTA_ERR_ASSETS_CRC;
     }
 
-    /* Blocker 2: Never permanently delete meeting notes before the new staged assets file
-     * is written, fsync'd, and atomically renamed into place!
-     *   - Tier 1 (free_b >= received + 4 KiB): write & rename with ZERO notes touched;
-     *     reclaim post-commit reserve margin only after rename succeeds.
-     *   - Tier 2 (free_b < received + 4 KiB): snapshot the minimal oldest notes into PSRAM
-     *     first via orb_notes_reclaim_txn_begin() (if snapshotting fails, return SPACE with
-     *     0 notes deleted), then write & rename; restore exact notes on ANY failure. */
-    orb_notes_reclaim_txn_t *reclaim_txn = NULL;
+    /* R10 Blocker 1: NEVER delete meeting notes before the new staged assets file
+     * is written, fsync'd, and atomically renamed into place (no RAM-only snapshot reclaim).
+     * If free_b < staged_bytes + 4 KiB, return ORB_OTA_ERR_SPACE immediately with 0 notes
+     * touched; reclaim post-commit reserve margin ONLY after rename succeeds. */
     const bool was_verify_buf_mode = s_stream.verify_buf_mode;
     const size_t staged_bytes = s_stream.received;
     const uint64_t required_media_b = s_stream.required_media_bytes;
@@ -2306,6 +2307,14 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             stream_cleanup_locked();
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "/media 持久暂存不可用，已保留原字库与纪要");
+            set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
+            return ORB_OTA_ERR_SPACE;
+        }
+        const uint64_t write_min_b = (uint64_t)staged_bytes + 4096ULL;
+        if (free_b < write_min_b) {
+            stream_cleanup_locked();
+            release_manual_owner_locked(handle);
+            set_err(err_buf, err_sz, "/media 剩余空间不足，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
             return ORB_OTA_ERR_SPACE;
         }
@@ -2321,35 +2330,9 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             }
         }
 
-        const uint64_t write_min_b = (uint64_t)staged_bytes + 4096ULL;
-        if (free_b < write_min_b) {
-            size_t need_now = (size_t)(write_min_b - free_b);
-            size_t reclaimed = 0, evicted = 0;
-            reclaim_txn = orb_notes_reclaim_txn_begin(need_now, &reclaimed, &evicted);
-            if (!reclaim_txn) {
-                stream_cleanup_locked();
-                release_manual_owner_locked(handle);
-                set_err(err_buf, err_sz, "无法安全留出暂存空间，已保留原字库与纪要");
-                set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
-                return ORB_OTA_ERR_SPACE;
-            }
-            ESP_LOGI(TAG, "Snapshotted & deferred-evicted %zu B (%zu notes) for verified assets staging",
-                     reclaimed, evicted);
-            (void)esp_vfs_fat_info(ORB_MEDIA_MOUNT_POINT, &total_b, &free_b);
-            if (free_b < (uint64_t)staged_bytes) {
-                stream_cleanup_locked();
-                (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
-                release_manual_owner_locked(handle);
-                set_err(err_buf, err_sz, "/media 持久暂存空间不足，已保留原字库与纪要");
-                set_status_locked(ORB_OTA_STATE_ERROR, 0, "空间不足", err_buf);
-                return ORB_OTA_ERR_SPACE;
-            }
-        }
-
         orb_fs_file_t *fp = orb_platform_fs_open(OTA_ASSETS_STAGE_TMP, "wb");
         if (!fp) {
             stream_cleanup_locked();
-            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "创建暂存字库文件失败，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
@@ -2371,7 +2354,6 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         bool closed = orb_platform_fs_close(fp);
         if (!wok || !closed) {
             stream_cleanup_locked();
-            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             release_manual_owner_locked(handle);
             set_err(err_buf, err_sz, "写入 /media 暂存字库失败，已保留原字库与纪要");
             set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
@@ -2386,7 +2368,6 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
 
     if (atomic_load(&s_cancel_requested) || orb_reset_barrier_active()) {
         stream_cleanup_locked();
-        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "OTA 已被取消或设备正在重置");
         return ORB_OTA_ERR_BUSY;
@@ -2395,16 +2376,13 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
     /* Promote temp -> persistent stage file (fsync'd before rename) */
     if (!orb_platform_fs_rename(OTA_ASSETS_STAGE_TMP, ORB_OTA_ASSETS_STAGE_PATH)) {
         stream_cleanup_locked();
-        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         release_manual_owner_locked(handle);
         set_err(err_buf, err_sz, "提交暂存字库文件失败，已保留原字库与纪要");
         set_status_locked(ORB_OTA_STATE_ERROR, 0, "写入失败", err_buf);
         return ORB_OTA_ERR_IO;
     }
 
-    /* Commit succeeded: finalize deferred note eviction and enforce post-commit headroom */
-    orb_notes_reclaim_txn_commit(reclaim_txn);
-    reclaim_txn = NULL;
+    /* Commit succeeded: enforce post-commit headroom only AFTER new file is safely committed */
     if (was_verify_buf_mode) {
         uint64_t total_b = 0, free_b = 0;
         uint64_t post_free_need = (required_media_b > (uint64_t)staged_bytes)

@@ -1356,7 +1356,6 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     orb_fs_file_t *fp = NULL;
     uint8_t *rx_buf = NULL;
     uint8_t *mem_buf = NULL;
-    orb_notes_reclaim_txn_t *reclaim_txn = NULL;
     bool writer_entered = false;
     bool need_post_margin_reclaim = false;
     char incoming_path[ORB_WEB_PATH_MAX];
@@ -1508,8 +1507,17 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         }
         fp = NULL;
     } else {
-        /* Case B: free space is tight -> NEVER delete meeting notes unless entire ORBM
-         * fits in PSRAM and passes complete header + index + trailing CRC32 verification! */
+        /* Case B: free space is tight (< need_b).
+         * R10 Blocker 1: NEVER delete meeting notes before the new ORBM is committed
+         * on disk. If current free space cannot hold the new file + 4 KiB without
+         * deleting notes first, fail immediately with HTTP 507 (0 notes touched). */
+        const uint64_t write_min_b = (uint64_t)total_len + 4096ULL;
+        if (free_b < write_min_b) {
+            ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
+                                  "剩余空间不足，已保留会议纪要，请清理空间或缩小文件后重试",
+                                  true);
+            goto cleanup;
+        }
         if (total_len <= ORB_WEB_MEDIA_MEM_PREVERIFY_MAX) {
             mem_buf = (uint8_t *)orb_net_malloc(total_len);
         }
@@ -1546,13 +1554,16 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         }
         writer_entered = true;
 
-        /* Blocker 2: Re-verify reclaimable total BEFORE touching any note.
-         * Tier 1 (free_b >= total_len + 4 KiB): write & rename with ZERO notes touched.
-         * Tier 2 (free_b < total_len + 4 KiB): snapshot minimal oldest notes in PSRAM first;
-         * if snapshotting fails, return 507 with 0 notes deleted; restore on ANY write/rename fail. */
+        /* Re-verify space BEFORE touching disk: still require free_b >= total_len + 4 KiB
+         * so incoming.orbm is written and atomically committed with ZERO notes deleted. */
         if (!query_media_space(s_web.media_dir, &total_b, &free_b) || total_b == 0) {
             ret = send_json_error(req, "507 Insufficient Storage", "fs_unavailable",
                                   "板端媒体存储不可用", true);
+            goto cleanup;
+        }
+        if (free_b < write_min_b) {
+            ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
+                                  "剩余空间不足，已保留会议纪要", true);
             goto cleanup;
         }
         if (need_b > free_b) {
@@ -1564,25 +1575,6 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
                 goto cleanup;
             }
             need_post_margin_reclaim = true;
-        }
-        const uint64_t write_min_b = (uint64_t)total_len + 4096ULL;
-        if (free_b < write_min_b) {
-            size_t deleted = 0, freed = 0;
-            reclaim_txn = orb_notes_reclaim_txn_begin((size_t)(write_min_b - free_b),
-                                                      &freed, &deleted);
-            if (!reclaim_txn) {
-                ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
-                                      "无法安全留出暂存空间，已保留会议纪要", true);
-                goto cleanup;
-            }
-            ESP_LOGI(TAG, "Snapshotted & deferred-evicted %zu B (%zu notes) after ORBM verification",
-                     freed, deleted);
-            (void)query_media_space(s_web.media_dir, &total_b, &free_b);
-            if ((uint64_t)total_len > free_b) {
-                ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
-                                      "板端剩余存储空间不足，已保留会议纪要", true);
-                goto cleanup;
-            }
         }
 
         fp = orb_platform_fs_open(incoming_path, "wb");
@@ -1634,9 +1626,7 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         goto cleanup;
     }
 
-    /* Commit succeeded: finalize deferred eviction and reclaim post-commit margin only now */
-    orb_notes_reclaim_txn_commit(reclaim_txn);
-    reclaim_txn = NULL;
+    /* Commit succeeded: reclaim post-commit reserve margin ONLY after swap succeeds */
     if (need_post_margin_reclaim &&
         query_media_space(s_web.media_dir, &total_b, &free_b) &&
         free_b < ORB_WEB_MEDIA_MARGIN_BYTES) {
@@ -1676,11 +1666,6 @@ cleanup:
     if (fp) {
         orb_platform_fs_close(fp);
         orb_platform_fs_remove(incoming_path);
-    }
-    if (reclaim_txn) {
-        orb_platform_fs_remove(incoming_path);
-        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
-        reclaim_txn = NULL;
     }
     if (writer_entered) orb_reset_writer_leave();
     orb_net_free(mem_buf);

@@ -16,9 +16,11 @@ extern "C" {
  *   - Keep at most ORB_NOTES_MAX_COUNT (20) most recent Markdown notes AND
  *     at most ORB_NOTES_MAX_TOTAL_BYTES (1 MiB), whichever limit is hit first.
  *   - Evict oldest files first (sorted by mtime ascending, filename ascending).
- *   - Before writing Electronic Frame media (`/media/incoming.orbm`), if free
- *     space on `/media` is insufficient, evict oldest meeting notes first to
- *     reclaim space before failing with ENOSPC / HTTP 413.
+ *   - Never delete meeting notes BEFORE a new Electronic Frame ORBM or staged
+ *     OTA assets file has been written, fsync'd, and atomically committed. If
+ *     `/media` free space cannot hold the new file without deleting notes
+ *     first, fail immediately with HTTP 507 / ORB_OTA_ERR_SPACE; trim oldest
+ *     notes ONLY after commit succeeds to restore post-commit reserve margin.
  *
  * Implementation lives in `ui/apps/meeting/orb_meeting_live.c`.
  */
@@ -59,37 +61,6 @@ size_t orb_meeting_notes_reclaim_bytes(size_t bytes_needed, size_t *out_deleted_
  * without deleting any files. Returns false if `/media` is unavailable.
  */
 bool orb_meeting_notes_total_bytes(size_t *out_count, size_t *out_total_bytes);
-
-/**
- * Opaque handle for a recoverable note-reclaim transaction.
- *
- * Used when `/media` does not have enough free space to write a verified new
- * file (assets staging or Frame ORBM) without freeing oldest notes first:
- *   1. `orb_notes_reclaim_txn_begin()` snapshots the minimal oldest `.md` notes
- *      needed to reach `bytes_needed` into PSRAM BEFORE deleting any file. If
- *      reclaimable bytes are insufficient or PSRAM snapshot allocation/read fails,
- *      it deletes ZERO notes and returns NULL (caller returns HTTP 507 /
- *      ORB_OTA_ERR_SPACE).
- *   2. Only after every selected note is safely snapshotted does it unlink those
- *      files to free `/media` space; if an unlink fails mid-way, already-unlinked
- *      notes are immediately restored and NULL is returned.
- *   3. Once the new file's open/write/close/fsync/rename succeeds, call
- *      `orb_notes_reclaim_txn_commit()` to release the snapshots.
- *   4. On ANY disk-write/rename failure, remove the partial temp file and call
- *      `orb_notes_reclaim_txn_rollback()` to restore every evicted note's exact
- *      bytes and mtime (skipped if factory-reset barrier is active).
- *
- * Implemented in `ui/sys/orb_sys_setup.c`.
- */
-typedef struct orb_notes_reclaim_txn orb_notes_reclaim_txn_t;
-
-orb_notes_reclaim_txn_t *orb_notes_reclaim_txn_begin(size_t bytes_needed,
-                                                     size_t *out_reclaimed_bytes,
-                                                     size_t *out_evicted_count);
-
-void orb_notes_reclaim_txn_commit(orb_notes_reclaim_txn_t *txn);
-
-bool orb_notes_reclaim_txn_rollback(orb_notes_reclaim_txn_t *txn);
 
 /**
  * Factory-reset cleanup API for Meeting Notes:
@@ -137,14 +108,6 @@ bool orb_meeting_live_test_dispatch_summary(uint32_t persist_epoch,
                                             const char *title,
                                             const char *md_data,
                                             size_t md_len);
-
-/**
- * Simulator-only: cap max PSRAM bytes that orb_notes_reclaim_txn_begin() may
- * snapshot (0 = default ORB_NOTES_MAX_TOTAL_BYTES). Forces deterministic 507
- * / ORB_OTA_ERR_SPACE refusal without deleting any notes when staging space
- * cannot be safely reserved.
- */
-void sim_notes_test_set_snapshot_cap(size_t max_bytes);
 #endif
 
 #ifdef __cplusplus
