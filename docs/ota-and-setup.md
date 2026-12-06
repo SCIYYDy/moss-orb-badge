@@ -50,11 +50,11 @@
 5. **提示音**：`开启` / `关闭`，沿用 `orb_feedback_is_muted()` / `orb_feedback_set_muted()`（KV 键名 `fb_mute`）。
 6. **固件升级**：列表显示当前 `git describe` 版本号；二级页展示版本与运行分区槽位，提供 **「检查更新」**（异步拉取 `manifest.json` 并在发现新版时提供「立即升级」）和 **「网页上传固件」**（展示 `/setup?token=<一次性>` 二维码），两种途径写入时均触发全局 OTA 圆环进度屏。
 7. **恢复出厂**（移交他人前清理个人数据）：**长按 2 秒环形进度确认**，调用 `orb_settings_execute_factory_reset()` 依次执行并校验结果：
-   - **先开启会议持久化写入屏障并递增失效代次**（`orb_meeting_persist_barrier_begin()`），拒收所有旧会议任务的落盘消息与 KV 更新，消除 800 ms 重启窗口内旧纪要复活竞态；
-   - 断开 MOSS / Meeting / Frame 活跃云连接；
-   - 通过各模块导出的清理 API 擦除并校验：API Key（`orb_net_clear_api_key()`）、Wi-Fi（`orb_net_clear_wifi()`）、电子挂画（`orb_media_wipe_all()`）、会议纪要与 `mtg_last_*` KV（`orb_meeting_notes_wipe_all()`）、OTA 事务/暂存/备份文件与 `ota_manifest`/`ota_txn_*`/`ota_as_*` KV（`orb_ota_factory_reset()`）；
-   - 擦除并复核剩余应用与系统 KV（`pwr_off_s`、`pwr_bright`、`fb_mute`、`hg_min`、`snake_best`、`moss_duplex_tip`）并恢复运行默认值；
-   - **汇总全部清理结果通过后**才显示「已重置，正在重启...」并触发重启；若任一步骤失败则释放屏障、显示失败模块汇总（`重置失败: ...`）、不重启并允许长按重试。
+   - **先同时闭锁三类写入屏障并递增重置代次**：`orb_reset_barrier_begin()`（冻结全部 Web 变更入口并递增代次）、`orb_meeting_persist_barrier_begin()`（冻结会议纪要持久化）与 `orb_media_write_barrier_begin()`（冻结 `/media` ORBM 写入）；
+   - 断开 MOSS / Meeting / Frame 活跃云连接，并等待在途 OTA worker（`orb_ota_quiesce_for_reset()`）、Web 写入者（`orb_reset_barrier_wait_quiesce()`）及 `/media` 写入者（`orb_media_write_barrier_wait_quiesce()`）安全停止或取消后再开始擦除；已通过令牌验证但在途等待外部请求的 Web 请求（如等待 `/v1/models` 返回后再落盘的 `/api/setup/key`）在提交前校验代次，旧代次一律返回 `503` 拒写；
+   - 通过各模块导出的清理 API 与区分 `ORB_KV_NOT_FOUND` / `ORB_KV_ERR_IO` 的 `orb_platform_kv_*_ex()` 接口擦除并复核：API Key（`orb_net_clear_api_key()` + `"moss_api_key"` 核验 `NOT_FOUND`）、Wi-Fi（`orb_net_clear_wifi()`）、电子挂画（`orb_media_wipe_all()`）、会议纪要与 6 个 `mtg_last_*` KV（`orb_meeting_notes_wipe_all()` + 核验 `NOT_FOUND`）、OTA 事务/暂存/备份文件与 `ota_manifest`/`ota_txn`/旧 `ota_txn_*` KV（`orb_ota_factory_reset()`）；
+   - 擦除并复核剩余应用与系统 KV（`pwr_off_s`、`pwr_bright`、`fb_mute`、`hg_min`、`snake_best`、`moss_duplex_tip`），任何 KV I/O 读/删错误均明确计入失败汇总而非误判为空；
+   - **汇总全部清理结果通过后**才显示「已重置，正在重启...」并触发重启；若任一步骤失败则释放三个冻结标志（代次保持递增）、显示失败模块汇总（`重置失败: ...`）、不重启并允许长按重试。
 
 ### 1.4 网页 `/setup` 接口规范
 
@@ -63,13 +63,14 @@
 | 路径 | 方法 | 鉴权 | 说明 |
 |---|---|---|---|
 | `/setup` | `GET` | 仅局域网来源 | 设置与 OTA 单页应用；自动读取 `?token=<once>`；自动摘要与可选手动核对框分离并绑定当前文件（防换文件沿用旧 SHA） |
-| `/api/setup/status` | `GET` | 仅局域网来源 | Wi-Fi SSID、IP、`has_api_key`、后 4 位 `api_key_masked`、固件/字库版本与槽位 |
-| `/api/setup/key` | `POST` | 局域网 + 一次性 `X-Orb-Token` | 严格 JSON 校验（超限 413 / 超时 408 / 畸形 400）；调用 `orb_setup_validate_api_key()`（非计费 `GET /v1/models`）；成功写 NVS、轮换 token 并统一通知二维码刷新；**失败返回 422/502、实时通知屏幕且不消耗 token** |
-| `/api/ota/status` | `GET` | 仅局域网来源 | OTA 状态、进度、版本、槽位、回滚待确认标志（不泄露 `reboot_token`） |
-| `/api/ota` | `POST` | 局域网 + 一次性 `X-Orb-Token` | **强制要求 64 位十六进制 `X-Orb-Sha256`**（缺失/非法返回 400）；流式写 `app` 或 `assets`（带总时限与空闲超时），空间不足返回 507，成功轮换 token 并通知二维码刷新，返回一次性 `reboot_token` |
-| `/api/ota/check` | `POST` | 局域网（自定义地址须 `X-Orb-Token`） | 默认/已配置地址支持局域网无令牌检查；**自定义不同 `manifest_url` 必须携带有效令牌且仅允许合规 HTTPS + 有界重定向（≤5 跳）**；JSON 超限返回 413、畸形/非对象返回 400（绝不回落默认操作） |
-| `/api/ota/apply` | `POST` | 局域网 + 一次性 `X-Orb-Token` | 严格 JSON 与协议校验；启动后台在线组合升级任务（同一事务），轮换主令牌时**立即走统一回调 `on_token_rotated` 刷新屏端二维码**，返回一次性 `reboot_token` |
-| `/api/ota/reboot` | `POST` | 局域网 + `reboot_token` | **先验 `orb_ota_can_reboot()`（整笔事务完成且就绪）**，未完成返回 `409 Conflict` 且不消耗令牌；就绪后消费令牌并延迟重启 |
+| `/api/setup/status` | `GET` | 仅局域网来源 | Wi-Fi SSID、IP、`has_api_key`、后 4 位 `api_key_masked`、固件/字库版本、`ota_protocol_version`（当前 `2`）与槽位 |
+| `/api/setup/key` | `POST` | 局域网 + 一次性 `X-Orb-Token` | 严格 JSON 校验（超限 413 / 超时 408 / 畸形 400 / 重置中 503）；调用 `orb_setup_validate_api_key()`（非计费 `GET /v1/models`）；提交前校验重置代次，旧代次返回 `503` 不写 NVS；成功写 NVS、轮换 token 并统一通知二维码刷新；**失败返回 422/502、实时通知屏幕且不消耗 token** |
+| `/api/ota/status` | `GET` | 仅局域网来源 | OTA 状态、进度、版本、槽位、`ota_protocol_version`、回滚待确认标志（不泄露 `reboot_token`） |
+| `/api/ota` | `POST` | 局域网 + 一次性 `X-Orb-Token` | **强制要求 64 位十六进制 `X-Orb-Sha256`**（缺失/非法返回 400）；经统一事务句柄 `orb_ota_stream_*_ex` 流式写 `app` 或 `assets`（带总时限、空闲超时与每片重置检测），并发/待重启锁定返回 `409`，空间不足返回 `507`，重置中返回 `503`，成功轮换 token 并返回一次性 `reboot_token` |
+| `/api/ota/check` | `POST` | 局域网（自定义地址须 `X-Orb-Token`） | 默认/已配置地址支持局域网无令牌检查；**自定义不同 `manifest_url` 必须携带有效令牌且仅允许合规 HTTPS（配置上限 240 B）+ 有界重定向（≤5 跳，单跳 `Location` 上限 2 KiB 放 PSRAM）**；返回含 `ota_protocol_version`；JSON 超限返回 413、畸形/非对象返回 400 |
+| `/api/ota/apply` | `POST` | 局域网 + 一次性 `X-Orb-Token` | 严格 JSON 与协议校验；获取统一 `ONLINE` 独占句柄启动后台在线组合升级任务，轮换主令牌时**立即走统一回调 `on_token_rotated` 刷新屏端二维码**，返回一次性 `reboot_token` |
+| `/api/ota/reboot` | `POST` | 局域网 + `reboot_token` | **先验 `orb_ota_can_reboot()` 并经 `orb_ota_commit_reboot()` 原子切换为 `REBOOTING`**，未完成返回 `409 Conflict` 且不消耗令牌；重置中返回 `503` |
+| `/api/ota/cancel` | `POST` | 局域网 + `reboot_token` 或主令牌 | 显式安全取消 `READY_REBOOT` 事务（调用 `orb_ota_cancel_pending()` 回退启动槽、清事务 blob 与暂存文件、释放所有权回 `NONE`），无待重启事务时返回 `409` |
 
 - **统一令牌轮换通知**：所有会轮换主令牌的路径（`/api/media`、`/api/setup/key`、`/api/ota`、`/api/ota/apply`、消费主令牌的 `/api/ota/reboot` 及 `orb_web_rotate_token()`）均通过 `on_token_rotated` 回调统一触发 `main.c` 刷新屏端二维码，避免在线升级启动后下载失败导致屏端二维码残留过期令牌。
 
@@ -113,30 +114,37 @@
 - 在 [firmware/sdkconfig.defaults](../firmware/sdkconfig.defaults) 开启 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y`。
 - **HAL / 显示 / 触控初始化失败也进入回滚重启**：`firmware/main/main.c` 中当 `orb_hal_init() != ESP_OK` 时，立即调用 `orb_ota_init()` 检查是否处于 `PENDING_VERIFY`，若是则以 `display_ok = false` 调用 `orb_ota_run_boot_self_test()` 触发回滚重启，不再静默返回导致坏启动卡死。
 - **LVGL 自检探针静态生命周期**：自检探针信号量改用静态 `StaticSemaphore_t`（永不 `vSemaphoreDelete`）+ 原子代次/武装标志（`gen`/`armed`）+ 超时后在 LVGL 锁内尽力 `lv_async_call_cancel()`，彻底消除 3 秒超时后晚到回调对已释放句柄 `xSemaphoreGive` 的 UAF 风险。
-- 处于 `ESP_OTA_IMG_PENDING_VERIFY` 的新固件开机完成初始化后，由 `orb_ota_run_boot_self_test()` 检查 7 项条件：开机字库事务应用无失败、显示初始化、UI 初始化、字库就绪、`orb_net_init()` 通过、LVGL 任务 3 秒异步探针存活、内部堆空闲 `>= 32 KiB`。全部通过才调用 `esp_ota_mark_app_valid_cancel_rollback()` 并清理字库回滚备份 `/media/.ota_assets_bak.bin`，否则立即回滚重启。
+- 处于 `ESP_OTA_IMG_PENDING_VERIFY` 的新固件开机完成初始化后，由 `orb_ota_run_boot_self_test()` 检查 8 项条件：开机字库事务应用无失败（`!s_boot_assets_apply_failed`）、`/media` 挂载无失败（`!s_boot_media_mount_failed`）、显示初始化、UI 初始化、字库就绪、`orb_net_init()` 通过、LVGL 任务 3 秒异步探针存活、内部堆空闲 `>= 32 KiB`。全部通过才调用 `esp_ota_mark_app_valid_cancel_rollback()` 并清理字库回滚备份 `/media/.ota_assets_bak.bin`，否则立即回滚重启。
 - **刻意不要求当前 Wi-Fi 路由器在线**，防止用户在无网环境或换路由器开机导致合法新固件被误回滚。
 
-### 3.2 两种升级途径与 `manifest.json`
+### 3.2 两种升级途径、`manifest.json` 与长重定向策略
 
 1. **网页上传（`POST /api/ota`）**：通过「设置 → 固件升级 → 网页上传固件」扫码打开 `/setup`，前端纯 JS 计算 SHA-256（与可选手动核对框分离并按文件序号 `fileSeq` 绑定，哈希就绪前禁用提交按钮），**强制携带 `X-Orb-Sha256`**；4 KB 流式写入目标 OTA 槽位（带总时限 180 s / 空闲 30 s 超时），首包校验 ESP32-S3 镜像头（`0xE9`、`chip_id=0x0009`、`esp_app_desc_t`），末包复核全量 SHA-256 后设置启动分区，返回一次性 `reboot_token` 提示重启；屏幕与网页同步刷新进度。
-2. **在线检查（`POST /api/ota/check` + `POST /api/ota/apply`）**：从可配置 URL（默认 `https://github.com/SCIYYDy/moss-orb-badge/releases/latest/download/manifest.json`，持久化于 NVS `ota_manifest`）读取清单；固件侧严格限制 `https://`（模拟器允许回环测试）并采用手动有界重定向循环（`disable_auto_redirect = true`，最多 5 跳，阻断 HTTPS→HTTP 降级与非合规协议）。
-3. **生成与校验脚本**：[tools/release/make_manifest.py](../tools/release/make_manifest.py) 自动解析 `orb_badge.bin` 的 `esp_app_desc_t.version`（`git describe`）与 `assets.bin` 的 ORBA v1 头/CRC32，本地生成并 `--verify` `manifest.json`（**不发布 GitHub Release**）。
+2. **在线检查（`POST /api/ota/check` + `POST /api/ota/apply`）**：从可配置 URL（默认 `https://github.com/SCIYYDy/moss-orb-badge/releases/latest/download/manifest.json`，持久化于 NVS `ota_manifest`，配置上限 `ORB_OTA_CONFIG_URL_MAX = 240 B`）读取清单；固件侧严格限制 `https://`（模拟器允许回环测试）并采用手动有界重定向循环（`disable_auto_redirect = true`，最多 5 跳，逐跳校验 HTTPS 并阻断 HTTPS→HTTP 降级）。针对 GitHub Releases / AWS S3 签名跳转 URL 往往超过 340 字符的实际场景，重定向 `Location` 独立采用 **`ORB_OTA_REDIRECT_URL_MAX = 2048 B`（分配在 PSRAM，`buffer_size_tx = 3072`）并显式检测截断**（超限立即拒绝）。
+3. **打包与发布脚本**：
+   - [tools/fonts/pack_assets.py](../tools/fonts/pack_assets.py) 支持 `--resource-version N`（默认 `1`），保持 ORBA 头偏移 4 固定为容器格式版本 `1`，并在包内写入受头 CRC32 保护的 `"orb_assets_meta.json"`（`{"format_version":1,"resource_version":N}`）；
+   - [tools/release/make_manifest.py](../tools/release/make_manifest.py) 自动解析 `orb_badge.bin` 的 `esp_app_desc_t.version`（`git describe`）与 `assets.bin` 的 `orb_assets_meta.json`，在清单顶层输出 `ota_protocol_version`（默认 `2`），在 `assets` 下分别输出 `format_version` 与 `resource_version`（并将 `resource_version` 与 `--min-assets-version` 对比，不再用容器格式版本冒充资源版本），本地生成并 `--verify` `manifest.json`（**不发布 GitHub Release**）。
 
-### 3.3 组合 OTA 原子事务、`assets` 防断电与回滚恢复、ORBA 版本分离
+### 3.3 统一 OTA 所有权、原子持久恢复与协议版本门控（R5 加固）
 
-- **组合 OTA 同一事务（阻塞 3）**：
-  1. 在线同时升级 `assets` + `app` 时，`assets` 采用 `defer_commit = true` 暂存到 `/media/.ota_assets.bin`，**绝不在 `app` 完成前写 NVS 事务提交标记或发布 `READY_REBOOT` / `reboot_required`**；若 `app` 下载失败或中途断电，清理暂存文件，旧 app 与旧字库完全不受影响，`/api/ota/reboot` 亦受 `orb_ota_can_reboot()` 门控返回 `409`。
-  2. 仅当 `assets` 与 `app` **均校验通过**后，将目标槽位、上一槽位、`app` SHA-256/长度、`assets` SHA-256/资源版本/CRC32 打包写入 NVS（`ota_txn_*`，键名 ≤12 字符）并置 `TXN_COMMITTED`，随后才调用 `esp_ota_set_boot_partition()` 并开放 `READY_REBOOT`。
-  3. **按槽应用与旧版恢复路径**：重启早期在 `mount_font_assets()` 之前，`orb_ota_apply_pending_assets_on_boot()` 核对当前运行槽位与运行镜像 SHA-256：
-     - 若命中目标槽位（新槽）：先将当前 `assets` 分区备份到 `/media/.ota_assets_bak.bin`（记录备份 SHA/大小/版本），写 `TXN_APPLYING`，再刷入已验暂存包并整区回读校验 CRC32+SHA-256，置 `TXN_APPLIED_PEND_OK`；仅当新固件自检全部通过时才删除备份与事务。
-     - 若因自检失败或刷写中途断电被 Bootloader 回滚回旧槽位（`running_slot != txn.slot` 且事务处于 `APPLYING` / `APPLIED_PEND_OK`）：启动流程自动使用 `/media/.ota_assets_bak.bin` 恢复旧版 `assets` 分区并复核完整性（若恢复中途再次断电，下次上电继续重试恢复直至完整）。
+- **统一 OTA 独占所有权（R5 阻塞 1）**：
+  - 在线（`ONLINE`）、手工流式（`MANUAL`）、待重启（`READY_REBOOT`）、重启中（`REBOOTING`）与恢复出厂（`RESETTING`）共用单一 `orb_ota_owner_t` 状态机与单调非零 `orb_ota_txn_handle_t` 句柄，句柄贯穿 `orb_ota_stream_{begin,write,end,abort}_ex()` 全生命周期。
+  - 在线 worker 启动时拿到 `ONLINE` 独占句柄，在字库暂存（`defer_commit = true`）与 app 下载之间的空隙**绝不释放所有权**；此期间任何手工字库/固件上传均返回 `ORB_OTA_ERR_BUSY`（HTTP `409`）。
+  - 事务提交后所有权锁定在 `READY_REBOOT`，拒绝所有新 OTA 直到调用 `orb_ota_commit_reboot()` 重启，或经 `orb_ota_cancel_pending()` / `POST /api/ota/cancel` 显式安全回退启动槽并清暂存与事务；`orb_ota_factory_reset()` 与 `orb_ota_request_reboot()` 走同一所有权协调路径，重置前先通知并等待在线 worker 退出。
+- **单 blob 原子持久事务与非破坏性 `/media` 挂载（R5 阻塞 2）**：
+  - 所有事务状态与备份摘要合并为一个 168 字节自校验结构 `ota_txn_record_t`（含魔数 `OTXN`、协议版本、状态、`target_slot`/`prev_slot`、`app_sha`/`assets_sha`/`bak_sha` 与 IEEE CRC32），通过 `txn_save_and_verify()` 以单条 NVS blob `"ota_txn"` 落盘并**立即回读 `memcmp` 校验**。
+  - `firmware/main/main.c` 开机先无条件调用 `orb_ota_apply_pending_assets_on_boot()`：先读 NVS `"ota_txn"`，再调用 `orb_platform_fs_init_with_policy(allow_format)`——默认 `format_if_mount_failed = false`，**仅当 NVS 无 I/O 错误且无待处理/恢复事务时才允许自动格式化**，杜绝唯一回滚备份 `/media/.ota_assets_bak.bin` 在挂载异常时被格式化销毁。
+  - 擦除 `assets` Flash 前，将旧字库备份摘要与 `APPLYING` 状态合并为**一次** `txn_save_and_verify()` 提交；若写/提交/回读任一失败则立即中止并**不触碰 Flash**；`/media` 挂载失败或持久写失败均会置位失败标志并传入 `orb_ota_run_boot_self_test()`，确保 `PENDING_VERIFY` 新固件不会被误确认。
+- **跨旧固件回滚约束：OTA 事务协议版本 v2 门控（R5 阻塞 3 设计取舍）**：
+  - **现实前提**：当前硬件尚未到货，**没有任何外部设备运行过历史提交 `d57c370`**，所有实板的首次安装均通过 USB 烧录当前最新固件。因此无需在板端维护跨历史 NVS 键格局的复杂迁移路径，采用低成本协议版本门控即可彻底防止不兼容组合升级。
+  - **协议约束**：当前运行固件与 `manifest.json` 均上报 `ota_protocol_version = 2`（`/api/setup/status`、`/api/ota/status`、`/api/ota/check`、`/api/info` 均有暴露）。**只有当前运行固件的 OTA 事务协议版本 `>= 2` 时才允许组合 OTA（`app + assets`）**；协议版本 `< 2` 的固件只允许 `app-only` 升级——若清单要求 `min_assets_version > cur.assets_version` 则直接返回 `ORB_OTA_ERR_VERSION_MATCH` 拒绝，若字库为可选项则自动降级为 `app-only`（不修改 `assets` 分区）。
 - **ORBA 容器格式版本与资源版本分离**：
   - ORBA 头偏移 4 固定为容器格式版本 `ORB_ORBA_FORMAT_VERSION = 1`（与零拷贝加载器 `orb_fonts.c` 严格匹配）。
-  - 字库资源版本（`resource_version`）由可选 CRC32 保护元数据条目 `"orb_assets_meta.json"`（`{"format_version":1,"resource_version":N}`）携带，兼容旧版 4 条目 ORBA v1 包（默认资源版本 `1`）。升级时将清单声明的 `format_version`、`resource_version`/`version`、`min_assets_version`、CRC32 与实际包内容交叉校验，杜绝“清谎报版本”或不支持的格式版本进入写入。
-- **无持久暂存空间时不原地擦写 `assets`（阻塞 4 设计取舍）**：
-  - **已选方案 A（保留原字库并返回空间错误 `ORB_OTA_ERR_SPACE` / HTTP `507`）**，彻底移除原 PSRAM 原地擦写正在 `mmap` 的 `assets` 分区代码。
-  - **不选方案 B（新增第二个 2 MB `assets_1` 分区）的理由**：当前 16 MB Flash 分区表仅余 384 KiB 未分配空间，新增 2 MiB `assets_1` 必须将 `media`（FATFS）从 6.5 MiB 压缩至 4.5 MiB（-31%），直接挤压电子挂画多帧 ORBM 与会议纪要容量，且会破坏现有设备分区表兼容性（无法通过在线 OTA 无损迁移分区表）。
-  - **低空间零误删会议纪要**：`/media` 空间紧张但 `free + notes` 足够时，先在 PSRAM 预校验完整包（头 + 帧表/条目 + CRC32 + SHA-256），确认可提交后再精确回收所需最旧纪要并写盘；无效/超限/中断上传删 **0** 份纪要。
+  - 字库资源版本（`resource_version`）由可选 CRC32 保护元数据条目 `"orb_assets_meta.json"`（`{"format_version":1,"resource_version":N}`）携带，兼容旧版 4 条目 ORBA v1 包（默认资源版本 `1`）。升级时将清单声明的 `format_version`、`resource_version`/`version`、`min_assets_version`、CRC32 与实际包内容交叉校验。
+- **无持久暂存空间时不原地擦写 `assets` & 回收前复核**：
+  - **已选方案 A（保留原字库并返回空间错误 `ORB_OTA_ERR_SPACE` / HTTP `507`）**，彻底移除原地擦写 `mmap` 字库路径。
+  - **不选方案 B（新增第二个 2 MB `assets_1` 分区）的理由**：当前 16 MB Flash 分区表仅余 384 KiB 未分配空间，新增 2 MiB `assets_1` 必须将 `media`（FATFS）从 6.5 MiB 压缩至 4.5 MiB（-31%），直接挤压电子挂画与会议纪要容量，且会破坏分区表兼容性。
+  - **低空间零误删会议纪要**：`/media` 空间紧张时，无论是 `POST /api/media` 还是 `assets` OTA，均要求在 PSRAM 内完整预校验整个包并**在回收前再次确认 `free + notes >= required`** 才允许回收最旧纪要；若大文件（> 3 MiB 或 PSRAM 不足）无法预先完整校验或回收总量不足，直接返回 `507` / `ORB_OTA_ERR_SPACE` 且删 **0** 份纪要；回收后落盘失败亦清理临时文件、释放 OTA 锁并保持原字库完整。
 
 ### 3.4 模拟器与实板 OTA 差异
 
@@ -160,21 +168,22 @@
 
 ## 5. 固件体积与 DIRAM 变化（`idf.py size`）
 
-对比 `p2pre` 终验基线（commit `d57c370`，ESP-IDF v5.5.5，目标 `esp32s3`；当前分支已 rebase 到最新 `p2pre` `c4646c2`，合入 R2/R3/R4 + R1 全部修复）：
+对比 `p2pre` 第二轮基线（`80142b8`，ESP-IDF v5.5.5，目标 `esp32s3`；当前分支已 rebase 到最新 `p2pre` `1d5267f`，合入 R6 + R7 + R5 全部修复）：
 
-| 指标 | 终验基线 `p2pre` (`d57c370`) | R1 最终构建（含 `p2pre c4646c2`） | 变化量 | 说明 |
-|---|---:|---:|---:|---|
-| `orb_badge.bin` | `2,716,896 B` (`0x2974e0`) | `2,745,856 B` (`0x29e600`) | `+28,960 B` (+28.3 KiB) | 3.5 MiB 分区剩余 `0xe1a00` (**25% / 924.2 KiB 空闲**) |
-| Total image size | `2,716,767 B` | `2,745,739 B` | `+28,972 B` | 含 R2+R3+R4+R1 全部修复 |
-| **DIRAM Used** | **`168,871 B` (49.41%)** | **`169,879 B` (49.71%)** | **`+1,008 B`** | 剩余 **`171,881 B`** / `341,760 B`（仍低于 50%） |
-| ├ DIRAM `.text` | — | `117,971 B` (34.52%) | — | |
-| ├ DIRAM `.data` | — | `33,248 B` (9.73%) | — | |
-| ├ DIRAM `.bss` | — | `17,632 B` (5.16%) | — | 含静态 LVGL 探针 `StaticSemaphore_t` |
-| └ DIRAM `.vectors` | `1,028 B` | `1,028 B` (0.30%) | `0 B` | |
-| Flash Code (`.text`) | — | `2,108,836 B` | — | |
-| Flash Data | — | `564,612 B` | — | 含更新后的 `setup.html.gz`（9,239 B） |
+| 指标 | 第二轮基线 `p2pre` (`80142b8`) | 纯 R5（基于 `80142b8`） | R5 最终构建（rebase `p2pre 1d5267f`） | 较 `80142b8` 变化 | 说明 |
+|---|---:|---:|---:|---:|---|
+| `orb_badge.bin` | `2,745,856 B` (`0x29e600`) | `2,756,160 B` (`0x2a0e40`) | `2,759,392 B` (`0x2a1ae0`) | `+13,536 B` (+13.2 KiB; 纯 R5 `+10,304 B`) | 3.5 MiB 分区剩余 `0xde520` (**25% / 910.6 KiB 空闲**) |
+| Total image size | `2,745,739 B` | `2,756,031 B` | `2,759,267 B` | `+13,528 B` | 含 R6+R7+R5 全部修复 |
+| **DIRAM Used** | **`169,879 B` (49.71%)** | **`170,103 B` (49.77%)** | **`170,103 B` (49.77%)** | **`+224 B`** | 剩余 **`171,657 B`** / `341,760 B`（仍低于 50%） |
+| ├ DIRAM `.text` | `117,971 B` (34.52%) | `117,971 B` (34.52%) | `117,971 B` (34.52%) | `0 B` | |
+| ├ DIRAM `.data` | `33,248 B` (9.73%) | `33,264 B` (9.73%) | `33,264 B` (9.73%) | `+16 B` | |
+| ├ DIRAM `.bss` | `17,632 B` (5.16%) | `17,840 B` (5.22%) | `17,840 B` (5.22%) | `+208 B` | 含静态 `orb_reset_barrier` / `orb_media` / `s_online_done_sem` 同步原语 |
+| └ DIRAM `.vectors` | `1,028 B` (0.30%) | `1,028 B` (0.30%) | `1,028 B` (0.30%) | `0 B` | |
+| Flash Code (`.text`) | `2,108,836 B` | `2,117,272 B` | `2,119,948 B` | `+11,112 B` | |
+| Flash Data | `564,612 B` | `566,548 B` | `567,108 B` | `+2,496 B` | |
+| `assets.bin` | `1,465,952 B` | `1,466,032 B` | `1,466,032 B` | `+80 B` | 含 `orb_assets_meta.json`（2 MiB 分区剩余 **30.1%**） |
 
-- **栈与控件核查**：`orb_ota_worker`（10 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；预校验大缓冲放 PSRAM（`orb_net_malloc`）；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
+- **栈与控件核查**：`orb_ota_worker`（8 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；2 KiB 重定向 URL 缓冲、HTTP TX 3 KiB 缓冲与预校验大缓冲放 PSRAM（`orb_net_malloc` / `>2048 B` 自动进 SPIRAM）；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
 
 ---
 
