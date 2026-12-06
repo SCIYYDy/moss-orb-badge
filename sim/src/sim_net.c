@@ -704,11 +704,19 @@ int orb_http_get_to_file(
 
 /* ---- WebSocket Client via libwebsockets ---- */
 
+#define SIM_WS_TX_MAX_ITEMS          48U
+#define SIM_WS_TX_CTRL_RESERVE_ITEMS 16U
+#define SIM_WS_TX_AUDIO_MAX_ITEMS    (SIM_WS_TX_MAX_ITEMS - SIM_WS_TX_CTRL_RESERVE_ITEMS)
+#define SIM_WS_TX_MAX_BYTES          (96U * 1024U)
+#define SIM_WS_TX_CTRL_RESERVE_BYTES (24U * 1024U)
+#define SIM_WS_TX_AUDIO_MAX_BYTES    (SIM_WS_TX_MAX_BYTES - SIM_WS_TX_CTRL_RESERVE_BYTES)
+
 typedef struct ws_tx_node {
     struct ws_tx_node *next;
     uint8_t           *buf;   /* LWS_PRE + payload */
     size_t             len;
     bool               binary;
+    orb_ws_tx_class_t  tx_class;
 } ws_tx_node_t;
 
 typedef struct {
@@ -722,6 +730,7 @@ struct orb_ws {
     pthread_t           thread;
     bool                thread_started;
     pthread_mutex_t     mu;
+    pthread_mutex_t     ctx_mu;
 
     char           host[256];
     char           path[1024];
@@ -731,10 +740,12 @@ struct orb_ws {
     size_t         header_count;
     uint32_t       connect_timeout_ms;
 
-    orb_ws_event_cb_t on_event;
-    void             *user_data;
+    orb_ws_event_cb_t     on_event;
+    orb_ws_tx_result_cb_t on_tx_result;
+    void                 *user_data;
 
     bool     connected;
+    bool     closing;
     bool     closed_notified;
     bool     stop_requested;
     bool     destroy_requested;
@@ -745,9 +756,14 @@ struct orb_ws {
     uint16_t last_close_code;
     char     last_close_reason[128];
 
-    /* TX queue protected by mu */
-    ws_tx_node_t *tx_head;
-    ws_tx_node_t *tx_tail;
+    /* Bounded TX FIFO protected by mu (with reserved CONTROL quota) */
+    ws_tx_node_t     *tx_head;
+    ws_tx_node_t     *tx_tail;
+    size_t            tx_count;
+    size_t            tx_audio_count;
+    size_t            tx_bytes;
+    size_t            tx_audio_bytes;
+    orb_ws_tx_stats_t tx_stats;
 
     /* RX reassembly buffer (accessed only from LWS service thread) */
     uint8_t *rx_buf;
@@ -794,16 +810,49 @@ static bool parse_ws_url(const char *url, bool *use_ssl, char *host, size_t host
     return true;
 }
 
-static void ws_free_tx_queue(orb_ws_t *ws)
+static ws_tx_node_t *ws_detach_tx_queue_locked(orb_ws_t *ws)
 {
-    ws_tx_node_t *n = ws->tx_head;
+    ws_tx_node_t *head = ws->tx_head;
+    ws->tx_head = ws->tx_tail = NULL;
+    ws->tx_count = 0;
+    ws->tx_audio_count = 0;
+    ws->tx_bytes = 0;
+    ws->tx_audio_bytes = 0;
+    for (ws_tx_node_t *n = head; n != NULL; n = n->next) {
+        ws->tx_stats.dropped_on_close++;
+    }
+    return head;
+}
+
+static void ws_free_detached_tx_queue(orb_ws_t *ws, ws_tx_node_t *n,
+                                      orb_ws_tx_result_cb_t tx_cb, void *ud)
+{
     while (n) {
         ws_tx_node_t *next = n->next;
+        if (tx_cb) {
+            orb_ws_tx_result_t res = {
+                .tx_class = n->tx_class,
+                .binary = n->binary,
+                .len = n->len,
+                .outcome = ORB_WS_TX_OUTCOME_DROPPED,
+                .err_code = ORB_NET_ERR_CLOSED,
+            };
+            tx_cb(ws, &res, ud);
+        }
         free(n->buf);
         free(n);
         n = next;
     }
-    ws->tx_head = ws->tx_tail = NULL;
+}
+
+static void ws_cancel_service_safe(orb_ws_t *ws)
+{
+    if (!ws) return;
+    pthread_mutex_lock(&ws->ctx_mu);
+    if (ws->ctx) {
+        lws_cancel_service(ws->ctx);
+    }
+    pthread_mutex_unlock(&ws->ctx_mu);
 }
 
 static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
@@ -850,7 +899,19 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
 
         case LWS_CALLBACK_CLIENT_WRITEABLE: {
             pthread_mutex_lock(&ws->mu);
-            if (ws->close_requested) {
+            ws_tx_node_t *node = ws->tx_head;
+            if (node) {
+                ws->tx_head = node->next;
+                if (!ws->tx_head) ws->tx_tail = NULL;
+                if (ws->tx_count > 0) ws->tx_count--;
+                if (ws->tx_bytes >= node->len) ws->tx_bytes -= node->len;
+                else ws->tx_bytes = 0;
+                if (node->tx_class == ORB_WS_TX_AUDIO) {
+                    if (ws->tx_audio_count > 0) ws->tx_audio_count--;
+                    if (ws->tx_audio_bytes >= node->len) ws->tx_audio_bytes -= node->len;
+                    else ws->tx_audio_bytes = 0;
+                }
+            } else if (ws->close_requested) {
                 uint16_t code = ws->req_close_code ? ws->req_close_code : 1000;
                 char rsn[128];
                 snprintf(rsn, sizeof(rsn), "%s", ws->req_close_reason);
@@ -862,20 +923,40 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
                                  (unsigned char *)rsn, strlen(rsn));
                 return -1;
             }
-            ws_tx_node_t *node = ws->tx_head;
-            if (node) {
-                ws->tx_head = node->next;
-                if (!ws->tx_head) ws->tx_tail = NULL;
-            }
             bool more = (ws->tx_head != NULL || ws->close_requested);
             pthread_mutex_unlock(&ws->mu);
 
             if (node) {
                 enum lws_write_protocol proto = node->binary ? LWS_WRITE_BINARY : LWS_WRITE_TEXT;
                 int wrote = lws_write(wsi, node->buf + LWS_PRE, node->len, proto);
+                bool ok = (wrote >= 0);
+
+                pthread_mutex_lock(&ws->mu);
+                if (ok) {
+                    if (node->tx_class == ORB_WS_TX_AUDIO) ws->tx_stats.sent_audio++;
+                    else ws->tx_stats.sent_control++;
+                } else {
+                    if (node->tx_class == ORB_WS_TX_AUDIO) ws->tx_stats.failed_audio++;
+                    else ws->tx_stats.failed_control++;
+                }
+                orb_ws_tx_result_cb_t tx_cb = ws->destroy_requested ? NULL : ws->on_tx_result;
+                void *ud = ws->user_data;
+                pthread_mutex_unlock(&ws->mu);
+
+                if (tx_cb) {
+                    orb_ws_tx_result_t res = {
+                        .tx_class = node->tx_class,
+                        .binary = node->binary,
+                        .len = node->len,
+                        .outcome = ok ? ORB_WS_TX_OUTCOME_SENT : ORB_WS_TX_OUTCOME_FAILED,
+                        .err_code = ok ? ORB_NET_OK : ORB_NET_ERR_IO,
+                    };
+                    tx_cb(ws, &res, ud);
+                }
+
                 free(node->buf);
                 free(node);
-                if (wrote < 0) {
+                if (!ok) {
                     return -1;
                 }
             }
@@ -1016,16 +1097,24 @@ static void sim_ws_notify_closed_once(orb_ws_t *ws, uint16_t code, const char *r
     if (!ws) return;
     pthread_mutex_lock(&ws->mu);
     ws->connected = false;
+    ws->closing = false;
     ws->wsi = NULL;
     bool notify = !ws->closed_notified && !ws->destroy_requested;
     if (notify) {
         ws->closed_notified = true;
     }
+    ws_tx_node_t *dropped = ws_detach_tx_queue_locked(ws);
+    orb_ws_tx_result_cb_t tx_cb = ws->destroy_requested ? NULL : ws->on_tx_result;
+    void *ud = ws->user_data;
     uint16_t final_code = code ? code : (ws->last_close_code ? ws->last_close_code : 1006);
     char rsn[128];
     snprintf(rsn, sizeof(rsn), "%s",
              (reason && reason[0]) ? reason : ws->last_close_reason);
     pthread_mutex_unlock(&ws->mu);
+
+    if (dropped) {
+        ws_free_detached_tx_queue(ws, dropped, tx_cb, ud);
+    }
 
     if (notify && ws->on_event) {
         orb_ws_event_t c = {
@@ -1058,8 +1147,11 @@ static void *ws_thread_main(void *arg)
     info.options = LWS_SERVER_OPTION_DO_SSL_GLOBAL_INIT;
     info.user = ws;
 
-    ws->ctx = lws_create_context(&info);
-    if (!ws->ctx) {
+    struct lws_context *ctx = lws_create_context(&info);
+    pthread_mutex_lock(&ws->ctx_mu);
+    ws->ctx = ctx;
+    pthread_mutex_unlock(&ws->ctx_mu);
+    if (!ctx) {
         if (ws->on_event) {
             orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_IO, .err_msg = "lws_create_context failed"};
             ws->on_event(ws, &e, ws->user_data);
@@ -1070,7 +1162,7 @@ static void *ws_thread_main(void *arg)
 
     struct lws_client_connect_info ccinfo;
     memset(&ccinfo, 0, sizeof(ccinfo));
-    ccinfo.context = ws->ctx;
+    ccinfo.context = ctx;
     ccinfo.address = ws->host;
     ccinfo.port = ws->port;
     ccinfo.path = ws->path;
@@ -1081,8 +1173,10 @@ static void *ws_thread_main(void *arg)
 
     ws->wsi = lws_client_connect_via_info(&ccinfo);
     if (!ws->wsi) {
-        lws_context_destroy(ws->ctx);
+        pthread_mutex_lock(&ws->ctx_mu);
         ws->ctx = NULL;
+        pthread_mutex_unlock(&ws->ctx_mu);
+        lws_context_destroy(ctx);
         if (ws->on_event) {
             orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_IO, .err_msg = "lws_client_connect failed"};
             ws->on_event(ws, &e, ws->user_data);
@@ -1112,13 +1206,15 @@ static void *ws_thread_main(void *arg)
         if (need_write) {
             lws_callback_on_writable(w);
         }
-        if (lws_service(ws->ctx, 20) < 0) {
+        if (lws_service(ctx, 20) < 0) {
             break;
         }
     }
 
-    lws_context_destroy(ws->ctx);
+    pthread_mutex_lock(&ws->ctx_mu);
     ws->ctx = NULL;
+    pthread_mutex_unlock(&ws->ctx_mu);
+    lws_context_destroy(ctx);
     sim_ws_notify_closed_once(ws, 0, NULL);
     return NULL;
 }
@@ -1138,12 +1234,15 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     }
 
     pthread_mutex_init(&ws->mu, NULL);
+    pthread_mutex_init(&ws->ctx_mu, NULL);
     ws->on_event = cfg->on_event;
+    ws->on_tx_result = cfg->on_tx_result;
     ws->user_data = cfg->user_data;
     ws->connect_timeout_ms = cfg->connect_timeout_ms ? cfg->connect_timeout_ms : SIM_DEFAULT_TIMEOUT;
     ws->rx_cap = cfg->rx_buf_size ? cfg->rx_buf_size : SIM_DEFAULT_RX_BUF;
     ws->rx_buf = (uint8_t *)orb_net_malloc(ws->rx_cap);
     if (!ws->rx_buf) {
+        pthread_mutex_destroy(&ws->ctx_mu);
         pthread_mutex_destroy(&ws->mu);
         free(ws);
         return NULL;
@@ -1180,9 +1279,10 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     return ws;
 }
 
-static int ws_enqueue_frame(orb_ws_t *ws, const uint8_t *data, size_t len, bool binary)
+static int ws_enqueue_frame(orb_ws_t *ws, const uint8_t *data, size_t len,
+                            bool binary, orb_ws_tx_class_t tx_class)
 {
-    if (!ws) return ORB_NET_ERR_INVALID;
+    if (!ws || (!data && len > 0)) return ORB_NET_ERR_INVALID;
     ws_tx_node_t *node = (ws_tx_node_t *)calloc(1, sizeof(ws_tx_node_t));
     if (!node) return ORB_NET_ERR_NOMEM;
     node->buf = (uint8_t *)malloc(LWS_PRE + len + 1);
@@ -1195,53 +1295,96 @@ static int ws_enqueue_frame(orb_ws_t *ws, const uint8_t *data, size_t len, bool 
     }
     node->len = len;
     node->binary = binary;
+    node->tx_class = tx_class;
 
+    int rc = ORB_NET_OK;
     pthread_mutex_lock(&ws->mu);
-    if (!ws->connected || ws->stop_requested) {
-        pthread_mutex_unlock(&ws->mu);
-        free(node->buf);
-        free(node);
-        return ORB_NET_ERR_CLOSED;
-    }
-    if (ws->tx_tail) {
-        ws->tx_tail->next = node;
+    if (!ws->connected || ws->closing || ws->stop_requested || ws->destroy_requested || ws->close_requested) {
+        ws->tx_stats.rejected_closed++;
+        rc = ORB_NET_ERR_CLOSED;
+    } else if (tx_class == ORB_WS_TX_AUDIO) {
+        if (ws->tx_count >= SIM_WS_TX_MAX_ITEMS ||
+            ws->tx_audio_count >= SIM_WS_TX_AUDIO_MAX_ITEMS ||
+            ws->tx_audio_bytes + len > SIM_WS_TX_AUDIO_MAX_BYTES ||
+            ws->tx_bytes + len > SIM_WS_TX_MAX_BYTES) {
+            ws->tx_stats.rejected_queue_full++;
+            rc = ORB_NET_ERR_QUEUE_FULL;
+        }
     } else {
-        ws->tx_head = node;
+        if (ws->tx_count >= SIM_WS_TX_MAX_ITEMS ||
+            ws->tx_bytes + len > SIM_WS_TX_MAX_BYTES) {
+            ws->tx_stats.rejected_queue_full++;
+            rc = ORB_NET_ERR_QUEUE_FULL;
+        }
     }
-    ws->tx_tail = node;
-    struct lws_context *ctx = ws->ctx;
+
+    if (rc == ORB_NET_OK) {
+        if (ws->tx_tail) {
+            ws->tx_tail->next = node;
+        } else {
+            ws->tx_head = node;
+        }
+        ws->tx_tail = node;
+        ws->tx_count++;
+        ws->tx_bytes += len;
+        if (tx_class == ORB_WS_TX_AUDIO) {
+            ws->tx_audio_count++;
+            ws->tx_audio_bytes += len;
+            ws->tx_stats.enqueued_audio++;
+        } else {
+            ws->tx_stats.enqueued_control++;
+        }
+    }
     pthread_mutex_unlock(&ws->mu);
 
-    if (ctx) {
-        lws_cancel_service(ctx);
+    if (rc != ORB_NET_OK) {
+        free(node->buf);
+        free(node);
+        return rc;
     }
+
+    ws_cancel_service_safe(ws);
     return ORB_NET_OK;
+}
+
+int orb_ws_send_text_ex(orb_ws_t *ws, const char *text, size_t len, orb_ws_tx_class_t tx_class)
+{
+    if (!text) return ORB_NET_ERR_INVALID;
+    return ws_enqueue_frame(ws, (const uint8_t *)text, len, false, tx_class);
+}
+
+int orb_ws_send_binary_ex(orb_ws_t *ws, const uint8_t *data, size_t len, orb_ws_tx_class_t tx_class)
+{
+    if (!data && len > 0) return ORB_NET_ERR_INVALID;
+    return ws_enqueue_frame(ws, data, len, true, tx_class);
 }
 
 int orb_ws_send_text(orb_ws_t *ws, const char *text, size_t len)
 {
     if (!text) return ORB_NET_ERR_INVALID;
-    return ws_enqueue_frame(ws, (const uint8_t *)text, len, false);
+    return ws_enqueue_frame(ws, (const uint8_t *)text, len, false, ORB_WS_TX_CONTROL);
 }
 
 int orb_ws_send_binary(orb_ws_t *ws, const uint8_t *data, size_t len)
 {
-    return ws_enqueue_frame(ws, data, len, true);
+    return ws_enqueue_frame(ws, data, len, true, ORB_WS_TX_AUDIO);
 }
 
 int orb_ws_close(orb_ws_t *ws, uint16_t close_code, const char *reason)
 {
     if (!ws) return ORB_NET_ERR_INVALID;
     pthread_mutex_lock(&ws->mu);
+    if (ws->closing || ws->stop_requested || ws->destroy_requested) {
+        pthread_mutex_unlock(&ws->mu);
+        return ORB_NET_ERR_CLOSED;
+    }
+    ws->closing = true;
     ws->close_requested = true;
     ws->req_close_code = close_code ? close_code : 1000;
     snprintf(ws->req_close_reason, sizeof(ws->req_close_reason), "%s", reason ? reason : "");
-    struct lws_context *ctx = ws->ctx;
     pthread_mutex_unlock(&ws->mu);
 
-    if (ctx) {
-        lws_cancel_service(ctx);
-    }
+    ws_cancel_service_safe(ws);
     return ORB_NET_OK;
 }
 
@@ -1250,19 +1393,18 @@ void orb_ws_destroy(orb_ws_t *ws)
     if (!ws) return;
     pthread_mutex_lock(&ws->mu);
     ws->destroy_requested = true;
+    ws->closing = true;
     ws->stop_requested = true;
-    struct lws_context *ctx = ws->ctx;
     pthread_mutex_unlock(&ws->mu);
 
-    if (ctx) {
-        lws_cancel_service(ctx);
-    }
+    ws_cancel_service_safe(ws);
     if (ws->thread_started) {
         pthread_join(ws->thread, NULL);
         ws->thread_started = false;
     }
 
-    ws_free_tx_queue(ws);
+    ws_tx_node_t *rem = ws_detach_tx_queue_locked(ws);
+    ws_free_detached_tx_queue(ws, rem, NULL, NULL);
     if (ws->rx_buf) orb_net_free(ws->rx_buf);
     if (ws->headers) {
         for (size_t i = 0; i < ws->header_count; i++) {
@@ -1271,6 +1413,7 @@ void orb_ws_destroy(orb_ws_t *ws)
         }
         free(ws->headers);
     }
+    pthread_mutex_destroy(&ws->ctx_mu);
     pthread_mutex_destroy(&ws->mu);
     free(ws);
 }
@@ -1293,6 +1436,16 @@ uint16_t orb_ws_last_close_code(const orb_ws_t *ws)
     uint16_t code = m->last_close_code;
     pthread_mutex_unlock(&m->mu);
     return code;
+}
+
+bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out)
+{
+    if (!ws || !out) return false;
+    orb_ws_t *m = (orb_ws_t *)ws;
+    pthread_mutex_lock(&m->mu);
+    *out = m->tx_stats;
+    pthread_mutex_unlock(&m->mu);
+    return true;
 }
 
 /* ---- PNG -> Baseline 4:2:0 JPEG Transcoder (libpng + libjpeg-turbo) ---- */

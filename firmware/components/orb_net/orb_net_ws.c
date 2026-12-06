@@ -1,3 +1,6 @@
+#ifdef ORB_NET_WS_HOST_TEST
+#include "orb_net_ws_host_test.h"
+#else
 #include "orb_platform_net.h"
 
 #include "esp_crt_bundle.h"
@@ -6,6 +9,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,39 +17,47 @@
 
 static const char *TAG = "orb_net_ws";
 
-#define ORB_WS_DEFAULT_RX_BUF       (64U * 1024U)
-#define ORB_WS_TX_MAX_ITEMS         48U
-#define ORB_WS_TX_BIN_MAX_ITEMS     32U  /* Reserve 16 slots exclusively for TEXT control frames */
-#define ORB_WS_TX_MAX_BYTES         (96U * 1024U)
-#define ORB_WS_TX_SEND_TIMEOUT_MS   2000U
-#define ORB_WS_TX_CLOSE_TIMEOUT_MS  1000U
-#define ORB_WS_TX_TASK_STACK        5120U /* Internal SRAM: send errors may dispatch callbacks */
-#define ORB_WS_TX_TASK_PRIO         5
-#define ORB_WS_TX_TASK_CORE         0
+#define ORB_WS_DEFAULT_RX_BUF        (64U * 1024U)
+#define ORB_WS_TX_MAX_ITEMS          48U
+#define ORB_WS_TX_CTRL_RESERVE_ITEMS 16U
+#define ORB_WS_TX_AUDIO_MAX_ITEMS    (ORB_WS_TX_MAX_ITEMS - ORB_WS_TX_CTRL_RESERVE_ITEMS) /* 32 */
+#define ORB_WS_TX_MAX_BYTES          (96U * 1024U)
+#define ORB_WS_TX_CTRL_RESERVE_BYTES (24U * 1024U)
+#define ORB_WS_TX_AUDIO_MAX_BYTES    (ORB_WS_TX_MAX_BYTES - ORB_WS_TX_CTRL_RESERVE_BYTES) /* 72 KiB */
+#define ORB_WS_TX_SEND_TIMEOUT_MS    2000U
+/* Give SDK close handshake (>= 1s poll_read + close wait) clean headroom before forced stop */
+#define ORB_WS_TX_CLOSE_TIMEOUT_MS   2000U
+#define ORB_WS_TX_TASK_STACK         5120U /* Internal SRAM: send errors may dispatch callbacks */
+#define ORB_WS_TX_TASK_PRIO          5
+#define ORB_WS_TX_TASK_CORE          0
 
 typedef struct orb_ws_tx_node {
     struct orb_ws_tx_node *next;
     uint8_t               *data;
     size_t                 len;
     bool                   binary;
+    orb_ws_tx_class_t      tx_class;
 } orb_ws_tx_node_t;
 
 struct orb_ws {
     esp_websocket_client_handle_t client;
 
     /* Strict lock hierarchy: q_mu is ALWAYS a leaf lock and is NEVER held
-     * across esp_websocket_client_* calls. RX callbacks only enqueue into q_mu;
-     * the dedicated tx_task pops under q_mu, unlocks q_mu, then calls
-     * esp_websocket_client_send_* (eliminating client->lock <-> tx_mu inversion). */
+     * across esp_websocket_client_* calls or user callbacks. RX callbacks only
+     * enqueue into q_mu; the dedicated tx_task pops under q_mu, unlocks q_mu,
+     * then calls esp_websocket_client_send_* (eliminating client->lock <-> tx_mu
+     * inversion). */
     SemaphoreHandle_t q_mu;
     SemaphoreHandle_t tx_sem;
     SemaphoreHandle_t tx_done;
     TaskHandle_t      tx_task;
 
-    orb_ws_event_cb_t on_event;
-    void             *user_data;
+    orb_ws_event_cb_t     on_event;
+    orb_ws_tx_result_cb_t on_tx_result;
+    void                 *user_data;
 
     bool     connected;
+    bool     closing;
     bool     closed;
     bool     closed_notified;
     bool     destroying;
@@ -58,12 +70,14 @@ struct orb_ws {
     char     last_close_reason[128];
     char     notify_close_reason[128];
 
-    /* Bounded FIFO TX queue (protected by q_mu) */
+    /* Bounded FIFO TX queue (protected by q_mu) with reserved CONTROL quota */
     orb_ws_tx_node_t *tx_head;
     orb_ws_tx_node_t *tx_tail;
     size_t            tx_count;
-    size_t            tx_bin_count;
+    size_t            tx_audio_count;
     size_t            tx_bytes;
+    size_t            tx_audio_bytes;
+    orb_ws_tx_stats_t tx_stats;
 
     /* PSRAM frame reassembly buffer (accessed only on WS RX event handler) */
     uint8_t *rx_buf;
@@ -72,19 +86,77 @@ struct orb_ws {
     uint8_t  rx_opcode;
 };
 
-static void ws_flush_tx_queue_locked(orb_ws_t *ws)
+static orb_ws_tx_node_t *ws_detach_tx_queue_locked(orb_ws_t *ws)
 {
-    orb_ws_tx_node_t *n = ws->tx_head;
+    orb_ws_tx_node_t *head = ws->tx_head;
     ws->tx_head = NULL;
     ws->tx_tail = NULL;
     ws->tx_count = 0;
-    ws->tx_bin_count = 0;
+    ws->tx_audio_count = 0;
     ws->tx_bytes = 0;
-    while (n) {
-        orb_ws_tx_node_t *next = n->next;
-        orb_net_free(n->data);
-        orb_net_free(n);
-        n = next;
+    ws->tx_audio_bytes = 0;
+    for (orb_ws_tx_node_t *n = head; n != NULL; n = n->next) {
+        ws->tx_stats.dropped_on_close++;
+    }
+    return head;
+}
+
+static void ws_free_detached_nodes(orb_ws_t *ws, orb_ws_tx_node_t *head,
+                                   orb_ws_tx_result_cb_t tx_cb, void *ud)
+{
+    while (head) {
+        orb_ws_tx_node_t *next = head->next;
+        if (tx_cb) {
+            orb_ws_tx_result_t res;
+            res.tx_class = head->tx_class;
+            res.binary = head->binary;
+            res.len = head->len;
+            res.outcome = ORB_WS_TX_OUTCOME_DROPPED;
+            res.err_code = ORB_NET_ERR_CLOSED;
+            tx_cb(ws, &res, ud);
+        }
+        orb_net_free(head->data);
+        orb_net_free(head);
+        head = next;
+    }
+}
+
+static void ws_report_node_result(orb_ws_t *ws, const orb_ws_tx_node_t *node,
+                                  orb_ws_tx_outcome_t outcome, int err_code)
+{
+    orb_ws_tx_result_cb_t tx_cb = NULL;
+    void *ud = NULL;
+
+    xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+    if (outcome == ORB_WS_TX_OUTCOME_SENT) {
+        if (node->tx_class == ORB_WS_TX_AUDIO) {
+            ws->tx_stats.sent_audio++;
+        } else {
+            ws->tx_stats.sent_control++;
+        }
+    } else if (outcome == ORB_WS_TX_OUTCOME_FAILED) {
+        if (node->tx_class == ORB_WS_TX_AUDIO) {
+            ws->tx_stats.failed_audio++;
+        } else {
+            ws->tx_stats.failed_control++;
+        }
+    } else {
+        ws->tx_stats.dropped_on_close++;
+    }
+    if (!ws->destroying) {
+        tx_cb = ws->on_tx_result;
+        ud = ws->user_data;
+    }
+    xSemaphoreGive(ws->q_mu);
+
+    if (tx_cb) {
+        orb_ws_tx_result_t res;
+        res.tx_class = node->tx_class;
+        res.binary = node->binary;
+        res.len = node->len;
+        res.outcome = outcome;
+        res.err_code = err_code;
+        tx_cb(ws, &res, ud);
     }
 }
 
@@ -97,24 +169,33 @@ static void ws_tx_task_fn(void *arg)
 
         while (true) {
             orb_ws_tx_node_t *node = NULL;
+            orb_ws_tx_node_t *dropped = NULL;
+            orb_ws_tx_result_cb_t drop_cb = NULL;
+            void *drop_ud = NULL;
             bool do_close = false;
             bool do_exit = false;
             uint16_t close_code = 1000;
 
             xSemaphoreTake(ws->q_mu, portMAX_DELAY);
             if (ws->destroying) {
-                ws_flush_tx_queue_locked(ws);
+                dropped = ws_detach_tx_queue_locked(ws);
                 do_exit = true;
             } else if (ws->closed) {
-                ws_flush_tx_queue_locked(ws);
+                dropped = ws_detach_tx_queue_locked(ws);
+                drop_cb = ws->on_tx_result;
+                drop_ud = ws->user_data;
             } else if (ws->tx_head) {
                 node = ws->tx_head;
                 ws->tx_head = node->next;
                 if (!ws->tx_head) ws->tx_tail = NULL;
                 if (ws->tx_count > 0) ws->tx_count--;
-                if (node->binary && ws->tx_bin_count > 0) ws->tx_bin_count--;
                 if (ws->tx_bytes >= node->len) ws->tx_bytes -= node->len;
                 else ws->tx_bytes = 0;
+                if (node->tx_class == ORB_WS_TX_AUDIO) {
+                    if (ws->tx_audio_count > 0) ws->tx_audio_count--;
+                    if (ws->tx_audio_bytes >= node->len) ws->tx_audio_bytes -= node->len;
+                    else ws->tx_audio_bytes = 0;
+                }
             } else if (ws->close_req) {
                 do_close = true;
                 ws->close_req = false;
@@ -125,11 +206,18 @@ static void ws_tx_task_fn(void *arg)
             bool conn = ws->connected && !ws->closed && !ws->destroying;
             xSemaphoreGive(ws->q_mu);
 
+            if (dropped) {
+                ws_free_detached_nodes(ws, dropped, do_exit ? NULL : drop_cb, drop_ud);
+            }
+
             if (do_exit) {
                 goto exit_task;
             }
 
             if (node) {
+                orb_ws_tx_outcome_t outcome = ORB_WS_TX_OUTCOME_DROPPED;
+                int err_code = ORB_NET_ERR_CLOSED;
+
                 if (client && conn && esp_websocket_client_is_connected(client)) {
                     int r;
                     if (node->binary) {
@@ -142,11 +230,18 @@ static void ws_tx_task_fn(void *arg)
                             pdMS_TO_TICKS(ORB_WS_TX_SEND_TIMEOUT_MS));
                     }
                     if (r < 0) {
-                        ESP_LOGW(TAG, "WS TX %s (%u B) failed (r=%d)",
+                        outcome = ORB_WS_TX_OUTCOME_FAILED;
+                        err_code = ORB_NET_ERR_IO;
+                        ESP_LOGW(TAG, "WS TX %s/%s (%u B) failed (r=%d)",
+                                 node->tx_class == ORB_WS_TX_AUDIO ? "audio" : "ctrl",
                                  node->binary ? "bin" : "text",
                                  (unsigned)node->len, r);
+                    } else {
+                        outcome = ORB_WS_TX_OUTCOME_SENT;
+                        err_code = ORB_NET_OK;
                     }
                 }
+                ws_report_node_result(ws, node, outcome, err_code);
                 orb_net_free(node->data);
                 orb_net_free(node);
                 continue;
@@ -154,12 +249,16 @@ static void ws_tx_task_fn(void *arg)
 
             if (do_close) {
                 if (client && esp_websocket_client_is_connected(client)) {
-                    esp_websocket_client_close_with_code(
+                    esp_err_t cerr = esp_websocket_client_close_with_code(
                         client,
                         (int)close_code,
                         ws->tx_close_reason,
                         (int)strlen(ws->tx_close_reason),
                         pdMS_TO_TICKS(ORB_WS_TX_CLOSE_TIMEOUT_MS));
+                    if (cerr != ESP_OK) {
+                        ESP_LOGW(TAG, "WS close_with_code(%u) returned %d",
+                                 (unsigned)close_code, (int)cerr);
+                    }
                 }
                 continue;
             }
@@ -168,11 +267,13 @@ static void ws_tx_task_fn(void *arg)
         }
     }
 
-exit_task:
-    if (ws->tx_done) {
-        xSemaphoreGive(ws->tx_done);
+exit_task: {
+        SemaphoreHandle_t done = ws->tx_done;
+        if (done) {
+            xSemaphoreGive(done);
+        }
+        vTaskDelete(NULL);
     }
-    vTaskDelete(NULL);
 }
 
 static void ws_event_handler(void *handler_args, esp_event_base_t base,
@@ -189,6 +290,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
             bool destroying = ws->destroying;
             if (!destroying) {
                 ws->connected = true;
+                ws->closing = false;
                 ws->closed = false;
                 ws->closed_notified = false;
             }
@@ -224,6 +326,11 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
             }
             /* Ignore ping/pong control frames */
             if (op == 0x09 || op == 0x0A) break;
+
+            xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+            bool drop_early = ws->destroying || ws->closed;
+            xSemaphoreGive(ws->q_mu);
+            if (drop_early) break;
 
             if (op == 0x01 || op == 0x02) {
                 if (data->payload_offset == 0) {
@@ -296,6 +403,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
 
             xSemaphoreTake(ws->q_mu, portMAX_DELAY);
             ws->connected = false;
+            ws->closing = false;
             ws->closed = true;
             if (!ws->closed_notified && !ws->destroying) {
                 ws->closed_notified = true;
@@ -346,13 +454,14 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     orb_ws_t *ws = (orb_ws_t *)orb_net_calloc(1, sizeof(orb_ws_t));
     if (!ws) return NULL;
 
-    ws->q_mu    = xSemaphoreCreateMutex();
-    ws->tx_sem  = xSemaphoreCreateBinary();
-    ws->tx_done = xSemaphoreCreateBinary();
-    ws->on_event = cfg->on_event;
-    ws->user_data = cfg->user_data;
-    ws->rx_cap = cfg->rx_buf_size ? cfg->rx_buf_size : ORB_WS_DEFAULT_RX_BUF;
-    ws->rx_buf = (uint8_t *)orb_net_malloc(ws->rx_cap);
+    ws->q_mu         = xSemaphoreCreateMutex();
+    ws->tx_sem       = xSemaphoreCreateBinary();
+    ws->tx_done      = xSemaphoreCreateBinary();
+    ws->on_event     = cfg->on_event;
+    ws->on_tx_result = cfg->on_tx_result;
+    ws->user_data    = cfg->user_data;
+    ws->rx_cap       = cfg->rx_buf_size ? cfg->rx_buf_size : ORB_WS_DEFAULT_RX_BUF;
+    ws->rx_buf       = (uint8_t *)orb_net_malloc(ws->rx_cap);
     if (!ws->q_mu || !ws->tx_sem || !ws->tx_done || !ws->rx_buf) {
         orb_ws_destroy(ws);
         return NULL;
@@ -419,7 +528,8 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     return ws;
 }
 
-static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len, bool binary)
+static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len,
+                         bool binary, orb_ws_tx_class_t tx_class)
 {
     if (!ws || !ws->client || !ws->q_mu || (!data && len > 0)) return ORB_NET_ERR_INVALID;
 
@@ -436,16 +546,30 @@ static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len, bool bin
     }
     node->len = len;
     node->binary = binary;
+    node->tx_class = tx_class;
 
     int rc = ORB_NET_OK;
     xSemaphoreTake(ws->q_mu, portMAX_DELAY);
-    if (!ws->connected || ws->closed || ws->destroying || ws->close_req) {
+    if (!ws->connected || ws->closed || ws->closing || ws->destroying || ws->close_req) {
+        ws->tx_stats.rejected_closed++;
         rc = ORB_NET_ERR_CLOSED;
-    } else if (ws->tx_count >= ORB_WS_TX_MAX_ITEMS ||
-               (binary && ws->tx_bin_count >= ORB_WS_TX_BIN_MAX_ITEMS) ||
-               (ws->tx_bytes + len > ORB_WS_TX_MAX_BYTES && binary)) {
-        rc = ORB_NET_ERR_TIMEOUT;
+    } else if (tx_class == ORB_WS_TX_AUDIO) {
+        if (ws->tx_count >= ORB_WS_TX_MAX_ITEMS ||
+            ws->tx_audio_count >= ORB_WS_TX_AUDIO_MAX_ITEMS ||
+            ws->tx_audio_bytes + len > ORB_WS_TX_AUDIO_MAX_BYTES ||
+            ws->tx_bytes + len > ORB_WS_TX_MAX_BYTES) {
+            ws->tx_stats.rejected_queue_full++;
+            rc = ORB_NET_ERR_QUEUE_FULL;
+        }
     } else {
+        if (ws->tx_count >= ORB_WS_TX_MAX_ITEMS ||
+            ws->tx_bytes + len > ORB_WS_TX_MAX_BYTES) {
+            ws->tx_stats.rejected_queue_full++;
+            rc = ORB_NET_ERR_QUEUE_FULL;
+        }
+    }
+
+    if (rc == ORB_NET_OK) {
         if (ws->tx_tail) {
             ws->tx_tail->next = node;
         } else {
@@ -453,8 +577,14 @@ static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len, bool bin
         }
         ws->tx_tail = node;
         ws->tx_count++;
-        if (binary) ws->tx_bin_count++;
         ws->tx_bytes += len;
+        if (tx_class == ORB_WS_TX_AUDIO) {
+            ws->tx_audio_count++;
+            ws->tx_audio_bytes += len;
+            ws->tx_stats.enqueued_audio++;
+        } else {
+            ws->tx_stats.enqueued_control++;
+        }
     }
     xSemaphoreGive(ws->q_mu);
 
@@ -470,16 +600,28 @@ static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len, bool bin
     return ORB_NET_OK;
 }
 
+int orb_ws_send_text_ex(orb_ws_t *ws, const char *text, size_t len, orb_ws_tx_class_t tx_class)
+{
+    if (!text) return ORB_NET_ERR_INVALID;
+    return ws_enqueue_tx(ws, (const uint8_t *)text, len, false, tx_class);
+}
+
+int orb_ws_send_binary_ex(orb_ws_t *ws, const uint8_t *data, size_t len, orb_ws_tx_class_t tx_class)
+{
+    if (!data && len > 0) return ORB_NET_ERR_INVALID;
+    return ws_enqueue_tx(ws, data, len, true, tx_class);
+}
+
 int orb_ws_send_text(orb_ws_t *ws, const char *text, size_t len)
 {
     if (!text) return ORB_NET_ERR_INVALID;
-    return ws_enqueue_tx(ws, (const uint8_t *)text, len, false);
+    return ws_enqueue_tx(ws, (const uint8_t *)text, len, false, ORB_WS_TX_CONTROL);
 }
 
 int orb_ws_send_binary(orb_ws_t *ws, const uint8_t *data, size_t len)
 {
     if (!data && len > 0) return ORB_NET_ERR_INVALID;
-    return ws_enqueue_tx(ws, data, len, true);
+    return ws_enqueue_tx(ws, data, len, true, ORB_WS_TX_AUDIO);
 }
 
 int orb_ws_close(orb_ws_t *ws, uint16_t close_code, const char *reason)
@@ -487,11 +629,12 @@ int orb_ws_close(orb_ws_t *ws, uint16_t close_code, const char *reason)
     if (!ws || !ws->client || !ws->q_mu) return ORB_NET_ERR_INVALID;
 
     xSemaphoreTake(ws->q_mu, portMAX_DELAY);
-    if (ws->closed || ws->destroying) {
+    if (ws->closed || ws->closing || ws->destroying) {
         xSemaphoreGive(ws->q_mu);
         return ORB_NET_ERR_CLOSED;
     }
     uint16_t code = close_code ? close_code : 1000;
+    ws->closing = true;
     ws->close_req = true;
     ws->req_close_code = code;
     snprintf(ws->req_close_reason, sizeof(ws->req_close_reason), "%s", reason ? reason : "");
@@ -509,9 +652,15 @@ void orb_ws_destroy(orb_ws_t *ws)
 {
     if (!ws) return;
 
+    /* Strict teardown order (even under >1s slow-network close / STOPPED wait):
+     * 1. Mark destroying and wake TX task so no new callbacks or enqueues occur.
+     * 2. Join TX task completely (portMAX_DELAY) before touching ws->client.
+     * 3. Stop and destroy SDK client (joins websocket_task so ws_event_handler ends).
+     * 4. Flush remaining TX queue, delete sync primitives, and free memory. */
     if (ws->q_mu) {
         xSemaphoreTake(ws->q_mu, portMAX_DELAY);
         ws->destroying = true;
+        ws->closing = true;
         ws->closed = true;
         ws->connected = false;
         xSemaphoreGive(ws->q_mu);
@@ -534,8 +683,9 @@ void orb_ws_destroy(orb_ws_t *ws)
 
     if (ws->q_mu) {
         xSemaphoreTake(ws->q_mu, portMAX_DELAY);
-        ws_flush_tx_queue_locked(ws);
+        orb_ws_tx_node_t *rem = ws_detach_tx_queue_locked(ws);
         xSemaphoreGive(ws->q_mu);
+        ws_free_detached_nodes(ws, rem, NULL, NULL);
         vSemaphoreDelete(ws->q_mu);
         ws->q_mu = NULL;
     }
@@ -567,4 +717,13 @@ uint16_t orb_ws_last_close_code(const orb_ws_t *ws)
     uint16_t code = ws->last_close_code;
     xSemaphoreGive(ws->q_mu);
     return code;
+}
+
+bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out)
+{
+    if (!ws || !out || !ws->q_mu) return false;
+    xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+    *out = ws->tx_stats;
+    xSemaphoreGive(ws->q_mu);
+    return true;
 }

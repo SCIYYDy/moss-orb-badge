@@ -30,6 +30,7 @@ extern "C" {
 #define ORB_NET_ERR_CLOSED      -6
 #define ORB_NET_ERR_ABORTED     -7
 #define ORB_NET_ERR_UNSUPPORTED -8
+#define ORB_NET_ERR_QUEUE_FULL  -9 /**< Async TX FIFO full (backpressure; caller may retry) */
 
 /* ---- PSRAM-Aware Memory & Time Helpers ---- */
 
@@ -248,6 +249,39 @@ typedef struct {
 
 typedef void (*orb_ws_event_cb_t)(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_data);
 
+typedef enum {
+    ORB_WS_TX_CONTROL = 0, /**< Protocol control/ACK/stop frame (reserved FIFO quota) */
+    ORB_WS_TX_AUDIO   = 1, /**< Realtime audio uplink (binary PCM or Base64 JSON text) */
+} orb_ws_tx_class_t;
+
+typedef enum {
+    ORB_WS_TX_OUTCOME_SENT = 0, /**< Written out to underlying WebSocket transport */
+    ORB_WS_TX_OUTCOME_FAILED,   /**< Underlying transport write failed */
+    ORB_WS_TX_OUTCOME_DROPPED,  /**< Dropped from FIFO because socket closed/destroyed */
+} orb_ws_tx_outcome_t;
+
+typedef struct {
+    orb_ws_tx_class_t   tx_class;
+    bool                binary;
+    size_t              len;
+    orb_ws_tx_outcome_t outcome;
+    int                 err_code; /**< ORB_NET_OK on SENT, else negative ORB_NET_ERR_* */
+} orb_ws_tx_result_t;
+
+typedef void (*orb_ws_tx_result_cb_t)(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *user_data);
+
+typedef struct {
+    uint32_t enqueued_control;
+    uint32_t enqueued_audio;
+    uint32_t rejected_queue_full;
+    uint32_t rejected_closed;
+    uint32_t sent_control;
+    uint32_t sent_audio;
+    uint32_t failed_control;
+    uint32_t failed_audio;
+    uint32_t dropped_on_close;
+} orb_ws_tx_stats_t;
+
 typedef struct {
     const char              *url;                /**< ws:// or wss:// URL */
     const orb_http_header_t *headers;            /**< Custom handshake headers (e.g. Authorization) */
@@ -256,6 +290,7 @@ typedef struct {
     size_t                   rx_buf_size;        /**< Max reassembled message size; default 65536 if 0 */
     orb_ws_event_cb_t        on_event;           /**< Invoked from WS network task/thread */
     void                    *user_data;
+    orb_ws_tx_result_cb_t    on_tx_result;       /**< Optional: invoked from TX task after write/drop */
 } orb_ws_config_t;
 
 /**
@@ -264,11 +299,31 @@ typedef struct {
  */
 orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg);
 
-/** Send a UTF-8 text frame (thread-safe). Returns ORB_NET_OK on success. */
+/**
+ * Send a UTF-8 text frame (thread-safe, defaults to ORB_WS_TX_CONTROL).
+ * Returns ORB_NET_OK (enqueued), ORB_NET_ERR_QUEUE_FULL (backpressure),
+ * ORB_NET_ERR_CLOSED (closing/closed), or another negative error code.
+ */
 int orb_ws_send_text(orb_ws_t *ws, const char *text, size_t len);
 
-/** Send a binary frame (thread-safe). Returns ORB_NET_OK on success. */
+/**
+ * Send a UTF-8 text frame with explicit queue traffic class (thread-safe).
+ * Use ORB_WS_TX_AUDIO for Base64 text audio frames (e.g. realtime ASR) so they
+ * cannot consume the FIFO quota reserved for ORB_WS_TX_CONTROL frames.
+ */
+int orb_ws_send_text_ex(orb_ws_t *ws, const char *text, size_t len,
+                        orb_ws_tx_class_t tx_class);
+
+/**
+ * Send a binary frame (thread-safe, defaults to ORB_WS_TX_AUDIO).
+ * Returns ORB_NET_OK (enqueued), ORB_NET_ERR_QUEUE_FULL (backpressure),
+ * ORB_NET_ERR_CLOSED (closing/closed), or another negative error code.
+ */
 int orb_ws_send_binary(orb_ws_t *ws, const uint8_t *data, size_t len);
+
+/** Send a binary frame with explicit queue traffic class (thread-safe). */
+int orb_ws_send_binary_ex(orb_ws_t *ws, const uint8_t *data, size_t len,
+                          orb_ws_tx_class_t tx_class);
 
 /** Initiate graceful RFC 6455 close handshake with close_code (e.g. 1000). */
 int orb_ws_close(orb_ws_t *ws, uint16_t close_code, const char *reason);
@@ -281,6 +336,9 @@ bool orb_ws_is_connected(const orb_ws_t *ws);
 
 /** Return last observed RFC 6455 close code (0 if none yet). */
 uint16_t orb_ws_last_close_code(const orb_ws_t *ws);
+
+/** Snapshot asynchronous TX enqueue / wire-write / drop counters. */
+bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out);
 
 /* ---- Image Transcode Helper (PNG -> Baseline 4:2:0 JPEG in PSRAM) ---- */
 
