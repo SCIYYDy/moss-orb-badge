@@ -1356,7 +1356,9 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     orb_fs_file_t *fp = NULL;
     uint8_t *rx_buf = NULL;
     uint8_t *mem_buf = NULL;
+    orb_notes_reclaim_txn_t *reclaim_txn = NULL;
     bool writer_entered = false;
+    bool need_post_margin_reclaim = false;
     char incoming_path[ORB_WEB_PATH_MAX];
     char current_path[ORB_WEB_PATH_MAX];
     snprintf(incoming_path, sizeof(incoming_path), "%s/incoming.orbm", s_web.media_dir);
@@ -1544,7 +1546,10 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         }
         writer_entered = true;
 
-        /* Re-verify free + reclaimable notes total right before deleting ANY note */
+        /* Blocker 2: Re-verify reclaimable total BEFORE touching any note.
+         * Tier 1 (free_b >= total_len + 4 KiB): write & rename with ZERO notes touched.
+         * Tier 2 (free_b < total_len + 4 KiB): snapshot minimal oldest notes in PSRAM first;
+         * if snapshotting fails, return 507 with 0 notes deleted; restore on ANY write/rename fail. */
         if (!query_media_space(s_web.media_dir, &total_b, &free_b) || total_b == 0) {
             ret = send_json_error(req, "507 Insufficient Storage", "fs_unavailable",
                                   "板端媒体存储不可用", true);
@@ -1558,17 +1563,26 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
                                       "可回收空间不足，已保留会议纪要", true);
                 goto cleanup;
             }
-            size_t deleted = 0;
-            size_t freed = orb_meeting_notes_reclaim_bytes((size_t)(need_b - free_b), &deleted);
-            if (deleted > 0) {
-                ESP_LOGI(TAG, "Reclaimed %zu B (%zu notes) after ORBM full verification", freed, deleted);
-                (void)query_media_space(s_web.media_dir, &total_b, &free_b);
-            }
+            need_post_margin_reclaim = true;
         }
-        if ((uint64_t)total_len > free_b) {
-            ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
-                                  "板端剩余存储空间不足", true);
-            goto cleanup;
+        const uint64_t write_min_b = (uint64_t)total_len + 4096ULL;
+        if (free_b < write_min_b) {
+            size_t deleted = 0, freed = 0;
+            reclaim_txn = orb_notes_reclaim_txn_begin((size_t)(write_min_b - free_b),
+                                                      &freed, &deleted);
+            if (!reclaim_txn) {
+                ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
+                                      "无法安全留出暂存空间，已保留会议纪要", true);
+                goto cleanup;
+            }
+            ESP_LOGI(TAG, "Snapshotted & deferred-evicted %zu B (%zu notes) after ORBM verification",
+                     freed, deleted);
+            (void)query_media_space(s_web.media_dir, &total_b, &free_b);
+            if ((uint64_t)total_len > free_b) {
+                ret = send_json_error(req, "507 Insufficient Storage", "insufficient_space",
+                                      "板端剩余存储空间不足，已保留会议纪要", true);
+                goto cleanup;
+            }
         }
 
         fp = orb_platform_fs_open(incoming_path, "wb");
@@ -1620,6 +1634,20 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
         goto cleanup;
     }
 
+    /* Commit succeeded: finalize deferred eviction and reclaim post-commit margin only now */
+    orb_notes_reclaim_txn_commit(reclaim_txn);
+    reclaim_txn = NULL;
+    if (need_post_margin_reclaim &&
+        query_media_space(s_web.media_dir, &total_b, &free_b) &&
+        free_b < ORB_WEB_MEDIA_MARGIN_BYTES) {
+        size_t deleted = 0;
+        size_t freed = orb_meeting_notes_reclaim_bytes(
+            (size_t)(ORB_WEB_MEDIA_MARGIN_BYTES - free_b), &deleted);
+        if (deleted > 0) {
+            ESP_LOGI(TAG, "Post-commit margin reclaim freed %zu B (%zu notes)", freed, deleted);
+        }
+    }
+
     rotate_token_if_one_time();
     orb_reset_writer_leave();
     writer_entered = false;
@@ -1645,7 +1673,15 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     if (has_summary) orb_media_close(&summary);
 
 cleanup:
-    if (fp) orb_platform_fs_close(fp);
+    if (fp) {
+        orb_platform_fs_close(fp);
+        orb_platform_fs_remove(incoming_path);
+    }
+    if (reclaim_txn) {
+        orb_platform_fs_remove(incoming_path);
+        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
+        reclaim_txn = NULL;
+    }
     if (writer_entered) orb_reset_writer_leave();
     orb_net_free(mem_buf);
     orb_net_free(rx_buf);

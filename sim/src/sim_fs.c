@@ -12,14 +12,19 @@
 struct orb_fs_file {
     FILE *fp;
     bool  writable;
+    char  vpath[256];
 };
 
-static bool     s_ready             = false;
-static bool     s_available         = true;
-static bool     s_last_allow_format = false;
-static bool     s_write_fail        = false;
-static uint64_t s_quota_bytes       = 0; /* 0 = default 6.5 MiB simulated media partition */
-static char     s_root[512]         = "";
+static bool              s_ready             = false;
+static bool              s_available         = true;
+static bool              s_last_allow_format = false;
+static bool              s_write_fail        = false;
+static sim_fs_fault_op_t s_op_fault          = SIM_FS_FAULT_NONE;
+static char              s_op_fault_substr[128] = "";
+static int               s_op_fault_skip     = 0;
+static int               s_op_fault_remain   = 0;
+static uint64_t          s_quota_bytes       = 0; /* 0 = default 6.5 MiB simulated media partition */
+static char              s_root[512]         = "";
 
 #define SIM_FS_DEFAULT_QUOTA (6500ULL * 1024ULL)
 
@@ -96,6 +101,35 @@ bool sim_fs_get_last_allow_format(void)
 void sim_fs_set_write_fail(bool fail)
 {
     s_write_fail = fail;
+}
+
+void sim_fs_set_op_fault(sim_fs_fault_op_t op, const char *vpath_substr,
+                         int skip_hits, int fail_count)
+{
+    s_op_fault = op;
+    if (vpath_substr && vpath_substr[0] != '\0') {
+        snprintf(s_op_fault_substr, sizeof(s_op_fault_substr), "%s", vpath_substr);
+    } else {
+        s_op_fault_substr[0] = '\0';
+    }
+    s_op_fault_skip   = skip_hits > 0 ? skip_hits : 0;
+    s_op_fault_remain = fail_count;
+}
+
+static bool consume_op_fault(sim_fs_fault_op_t op, const char *vpath)
+{
+    if (s_op_fault != op || s_op_fault_remain == 0) return false;
+    if (s_op_fault_substr[0] != '\0') {
+        if (!vpath || strstr(vpath, s_op_fault_substr) == NULL) return false;
+    }
+    if (s_op_fault_skip > 0) {
+        s_op_fault_skip--;
+        return false;
+    }
+    if (s_op_fault_remain > 0) {
+        s_op_fault_remain--;
+    }
+    return true;
 }
 
 static uint64_t sum_dir_bytes(const char *dir_path, int depth)
@@ -205,6 +239,10 @@ orb_fs_file_t *orb_platform_fs_open(const char *path, const char *mode)
 
     /* Ensure parent directory exists for write modes */
     bool writable = (strchr(mode, 'w') != NULL || strchr(mode, 'a') != NULL || strchr(mode, '+') != NULL);
+    if (writable && consume_op_fault(SIM_FS_FAULT_OPEN, path)) {
+        errno = EIO;
+        return NULL;
+    }
     if (writable) {
         char *slash = strrchr(host, '/');
         if (slash && slash != host) {
@@ -224,6 +262,7 @@ orb_fs_file_t *orb_platform_fs_open(const char *path, const char *mode)
     }
     f->fp = fp;
     f->writable = writable;
+    snprintf(f->vpath, sizeof(f->vpath), "%s", path);
     return f;
 }
 
@@ -239,6 +278,16 @@ size_t orb_platform_fs_write(orb_fs_file_t *f, const void *buf, size_t len)
     if (s_write_fail) {
         errno = EIO;
         return 0;
+    }
+    if (consume_op_fault(SIM_FS_FAULT_SHORT_WRITE, f->vpath)) {
+        size_t partial = (len > 1u) ? (len / 2u) : 0u;
+        size_t wrote = 0;
+        if (partial > 0) {
+            wrote = fwrite(buf, 1, partial, f->fp);
+            fflush(f->fp);
+        }
+        errno = EIO;
+        return wrote < len ? wrote : 0u;
     }
     if (s_quota_bytes > 0) {
         fflush(f->fp);
@@ -287,6 +336,7 @@ bool orb_platform_fs_close(orb_fs_file_t *f)
 {
     if (!f) return true;
     bool ok = true;
+    bool inj_fail = (f->writable && consume_op_fault(SIM_FS_FAULT_CLOSE_FSYNC, f->vpath));
     if (f->fp) {
         if (f->writable) {
             if (fflush(f->fp) != 0) ok = false;
@@ -297,6 +347,10 @@ bool orb_platform_fs_close(orb_fs_file_t *f)
         f->fp = NULL;
     }
     free(f);
+    if (inj_fail) {
+        errno = EIO;
+        ok = false;
+    }
     return ok;
 }
 
@@ -332,6 +386,11 @@ bool orb_platform_fs_remove(const char *path)
 bool orb_platform_fs_rename(const char *old_path, const char *new_path)
 {
     if (!old_path || !new_path || !ensure_ready()) return false;
+    if (consume_op_fault(SIM_FS_FAULT_RENAME, old_path) ||
+        consume_op_fault(SIM_FS_FAULT_RENAME, new_path)) {
+        errno = EIO;
+        return false;
+    }
     char src[768], dst[768];
     if (!map_path(old_path, src, sizeof(src))) return false;
     if (!map_path(new_path, dst, sizeof(dst))) return false;

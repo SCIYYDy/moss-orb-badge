@@ -2254,6 +2254,7 @@ static void test_r5_important3_large_upload_and_assets_reclaim_safety(void)
     sim_fs_set_write_fail(false);
     CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_NONE);
     CHECK(!orb_platform_fs_exists("/media/.ota_assets.tmp"));
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 2u && nbytes == 80u * 1024u);
     uint32_t fmt = 0, res = 0, crc = 0;
     CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
 
@@ -2718,6 +2719,223 @@ static void test_r8_blocker1_cancel_otadata_two_sector_and_powercut(void)
     printf("[PASS] test_r8_blocker1_cancel_otadata_two_sector_and_powercut\n");
 }
 
+/* ---- R8 Blocker 2: Verified Assets & Frame ORBM Write/Rename Failures Preserve Meeting Notes ---- */
+
+static void create_tagged_note(const char *name, size_t size_bytes, time_t mtime, uint8_t tag)
+{
+    char vp[128];
+    snprintf(vp, sizeof(vp), "/media/notes/%s", name);
+    orb_fs_file_t *f = orb_platform_fs_open(vp, "wb");
+    CHECK(f != NULL);
+    uint8_t *buf = (uint8_t *)malloc(size_bytes);
+    CHECK(buf != NULL);
+    for (size_t i = 0; i < size_bytes; i++) {
+        buf[i] = (uint8_t)(tag ^ (uint8_t)(i & 0x7Fu));
+    }
+    CHECK(orb_platform_fs_write(f, buf, size_bytes) == size_bytes);
+    CHECK(orb_platform_fs_close(f));
+    free(buf);
+
+    char host[512];
+    CHECK(orb_platform_fs_sim_resolve_path(vp, host, sizeof(host)));
+    struct utimbuf tb = { .actime = mtime, .modtime = mtime };
+    CHECK(utime(host, &tb) == 0);
+}
+
+static void check_tagged_note(const char *name, size_t size_bytes, time_t expect_mtime, uint8_t tag)
+{
+    char vp[128], host[512];
+    snprintf(vp, sizeof(vp), "/media/notes/%s", name);
+    size_t sz = 0;
+    CHECK(orb_platform_fs_size(vp, &sz) && sz == size_bytes);
+    orb_fs_file_t *f = orb_platform_fs_open(vp, "rb");
+    CHECK(f != NULL);
+    uint8_t *buf = (uint8_t *)malloc(size_bytes);
+    CHECK(buf != NULL);
+    CHECK(orb_platform_fs_read(f, buf, size_bytes) == size_bytes);
+    CHECK(orb_platform_fs_close(f));
+    for (size_t i = 0; i < size_bytes; i++) {
+        if (buf[i] != (uint8_t)(tag ^ (uint8_t)(i & 0x7Fu))) {
+            free(buf);
+            CHECK(false);
+        }
+    }
+    free(buf);
+    CHECK(orb_platform_fs_sim_resolve_path(vp, host, sizeof(host)));
+    struct stat st;
+    CHECK(stat(host, &st) == 0 && st.st_mtime == expect_mtime);
+}
+
+static void test_r8_blocker2_write_failures_preserve_notes(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_write_fail(false);
+    sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+    sim_notes_test_set_snapshot_cap(0);
+    sim_web_test_set_preverify_cap(0);
+    orb_reset_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_media_write_barrier_end();
+
+    static const sim_fs_fault_op_t kFaultOps[4] = {
+        SIM_FS_FAULT_OPEN,
+        SIM_FS_FAULT_SHORT_WRITE,
+        SIM_FS_FAULT_CLOSE_FSYNC,
+        SIM_FS_FAULT_RENAME,
+    };
+
+    size_t v1_len = 0, as48_len = 0, as72_len = 0;
+    uint32_t v1_crc = 0, as48_crc = 0, as72_crc = 0;
+    uint8_t *v1_as = make_fake_orba_assets_ex(1u, 1u, true, 1024u, 0x11u, &v1_len, &v1_crc);
+    /* ~49.4 KiB assets pack (4 x 12 KiB) */
+    uint8_t *as48 = make_fake_orba_assets_ex(1u, 2u, true, 12u * 1024u, 0x33u, &as48_len, &as48_crc);
+    /* ~74 KiB assets pack (4 x 18 KiB) */
+    uint8_t *as72 = make_fake_orba_assets_ex(1u, 2u, true, 18u * 1024u, 0x44u, &as72_len, &as72_crc);
+    char as48_sha[65], as72_sha[65];
+    test_sha256_hex(as48, as48_len, as48_sha);
+    test_sha256_hex(as72, as72_len, as72_sha);
+
+    CHECK(sim_web_start(0, false, NULL, NULL));
+    uint16_t port = sim_web_get_port();
+    char tok[32] = "", hdrs[256], resp[2048];
+    sim_web_get_token(tok, sizeof(tok));
+
+    /* A. Assets OTA under Tier 2 (free 48 KiB < ~49.4 KiB payload; reclaimable total 128 KiB >= ~113.4 KiB):
+     *    Inject OPEN, SHORT_WRITE, CLOSE_FSYNC, RENAME failures -> ALL 2 notes & exact bytes MUST survive! */
+    sim_ota_test_reset("v1.0.0-r8b2", v1_as, v1_len);
+    CHECK(orb_media_wipe_all());
+    CHECK(orb_meeting_notes_wipe_all());
+    sim_fs_set_quota(0);
+    create_tagged_note("20261206-b2a1.md", 40u * 1024u, 1765010001, 0xA1u);
+    create_tagged_note("20261206-b2a2.md", 40u * 1024u, 1765010002, 0xA2u);
+    sim_fs_set_quota(128u * 1024u);
+
+    for (int i = 0; i < 4; i++) {
+        orb_ota_txn_handle_t h = ORB_OTA_TXN_HANDLE_INVALID;
+        char err[96] = "", ver[32] = "", sha[65] = "";
+        CHECK(orb_ota_stream_begin_ex(ORB_OTA_TARGET_ASSETS, as48_len, as48_sha, NULL,
+                                      &h, err, sizeof(err)) == ORB_OTA_OK);
+        CHECK(orb_ota_stream_write_ex(h, as48, as48_len, err, sizeof(err)) == ORB_OTA_OK);
+
+        int skip = (kFaultOps[i] == SIM_FS_FAULT_SHORT_WRITE) ? 2 : 0;
+        sim_fs_set_op_fault(kFaultOps[i], ".ota_assets", skip, 1);
+        CHECK(orb_ota_stream_end_ex(h, ver, sizeof(ver), sha, sizeof(sha),
+                                    err, sizeof(err)) == ORB_OTA_ERR_IO);
+        sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+
+        CHECK(orb_ota_get_owner() == ORB_OTA_OWNER_NONE);
+        CHECK(!orb_platform_fs_exists("/media/.ota_assets.tmp"));
+        CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+        size_t ncnt = 0, nbytes = 0;
+        CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 2u && nbytes == 80u * 1024u);
+        check_tagged_note("20261206-b2a1.md", 40u * 1024u, 1765010001, 0xA1u);
+        check_tagged_note("20261206-b2a2.md", 40u * 1024u, 1765010002, 0xA2u);
+    }
+
+    /* A2. Tier 2 snapshot cap exceeded (cannot safely reserve staging space) -> HTTP 507, 0 notes deleted! */
+    sim_notes_test_set_snapshot_cap(16u * 1024u);
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: assets\r\nX-Orb-Sha256: %s\r\n",
+             tok, as48_sha);
+    int st = http_raw_request(port, "POST", "/api/ota", hdrs, as48, as48_len, resp, sizeof(resp));
+    CHECK(st == 507 && strstr(resp, "insufficient_space") != NULL);
+    sim_notes_test_set_snapshot_cap(0);
+    size_t ncnt = 0, nbytes = 0;
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 2u && nbytes == 80u * 1024u);
+    check_tagged_note("20261206-b2a1.md", 40u * 1024u, 1765010001, 0xA1u);
+    check_tagged_note("20261206-b2a2.md", 40u * 1024u, 1765010002, 0xA2u);
+
+    /* B. Assets OTA under Tier 1 (free 120 KiB >= ~74 KiB + 4 KiB, < need ~138 KiB):
+     *    Inject OPEN, SHORT_WRITE, CLOSE_FSYNC, RENAME -> 0 notes ever touched! */
+    sim_fs_set_quota(200u * 1024u);
+    for (int i = 0; i < 4; i++) {
+        orb_ota_txn_handle_t h = ORB_OTA_TXN_HANDLE_INVALID;
+        char err[96] = "", ver[32] = "", sha[65] = "";
+        CHECK(orb_ota_stream_begin_ex(ORB_OTA_TARGET_ASSETS, as72_len, as72_sha, NULL,
+                                      &h, err, sizeof(err)) == ORB_OTA_OK);
+        CHECK(orb_ota_stream_write_ex(h, as72, as72_len, err, sizeof(err)) == ORB_OTA_OK);
+
+        int skip = (kFaultOps[i] == SIM_FS_FAULT_SHORT_WRITE) ? 2 : 0;
+        sim_fs_set_op_fault(kFaultOps[i], ".ota_assets", skip, 1);
+        CHECK(orb_ota_stream_end_ex(h, ver, sizeof(ver), sha, sizeof(sha),
+                                    err, sizeof(err)) == ORB_OTA_ERR_IO);
+        sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+
+        CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 2u && nbytes == 80u * 1024u);
+        check_tagged_note("20261206-b2a1.md", 40u * 1024u, 1765010001, 0xA1u);
+        check_tagged_note("20261206-b2a2.md", 40u * 1024u, 1765010002, 0xA2u);
+    }
+
+    /* Clean Assets OTA succeeds once faults cleared -> reclaims oldest note after commit */
+    st = http_raw_request(port, "POST", "/api/ota", hdrs, as48, as48_len, resp, sizeof(resp));
+    CHECK(st == 200 && orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    CHECK(orb_ota_cancel_pending());
+
+    /* C. Frame ORBM under Tier 2 (3 x 40 KiB notes = 120 KiB, quota = 160 KiB -> free = 40 KiB < 60 KiB payload):
+     *    Inject OPEN, SHORT_WRITE, CLOSE_FSYNC, RENAME -> ALL 3 notes & exact bytes MUST survive! */
+    sim_fs_set_quota(0);
+    CHECK(orb_media_wipe_all());
+    CHECK(orb_meeting_notes_wipe_all());
+    create_tagged_note("20261206-b2m1.md", 40u * 1024u, 1765020001, 0xB1u);
+    create_tagged_note("20261206-b2m2.md", 40u * 1024u, 1765020002, 0xB2u);
+    create_tagged_note("20261206-b2m3.md", 40u * 1024u, 1765020003, 0xB3u);
+    sim_fs_set_quota(160u * 1024u);
+
+    size_t orbm60_len = 0;
+    uint8_t *orbm60 = make_fake_orbm_bytes(60u * 1024u, 0x55u, &orbm60_len);
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\n", tok);
+
+    for (int i = 0; i < 4; i++) {
+        int skip = (kFaultOps[i] == SIM_FS_FAULT_SHORT_WRITE) ? 2 : 0;
+        sim_fs_set_op_fault(kFaultOps[i], "incoming.orbm", skip, 1);
+        st = http_raw_request(port, "POST", "/api/media", hdrs, orbm60, orbm60_len, resp, sizeof(resp));
+        sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+
+        CHECK(st == 500);
+        CHECK(!orb_platform_fs_exists(ORB_MEDIA_INCOMING_PATH));
+        CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 3u && nbytes == 120u * 1024u);
+        check_tagged_note("20261206-b2m1.md", 40u * 1024u, 1765020001, 0xB1u);
+        check_tagged_note("20261206-b2m2.md", 40u * 1024u, 1765020002, 0xB2u);
+        check_tagged_note("20261206-b2m3.md", 40u * 1024u, 1765020003, 0xB3u);
+    }
+
+    /* C2. Frame ORBM Tier 2 snapshot cap exceeded -> HTTP 507, 0 notes deleted! */
+    sim_notes_test_set_snapshot_cap(16u * 1024u);
+    st = http_raw_request(port, "POST", "/api/media", hdrs, orbm60, orbm60_len, resp, sizeof(resp));
+    sim_notes_test_set_snapshot_cap(0);
+    CHECK(st == 507 && strstr(resp, "insufficient_space") != NULL);
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 3u && nbytes == 120u * 1024u);
+
+    /* D. Frame ORBM under Tier 1 (free 80 KiB >= 60 KiB + 4 KiB, < need 92 KiB):
+     *    Inject OPEN, SHORT_WRITE, CLOSE_FSYNC, RENAME -> ALL 3 notes survive untouched! */
+    sim_fs_set_quota(200u * 1024u);
+    for (int i = 0; i < 4; i++) {
+        int skip = (kFaultOps[i] == SIM_FS_FAULT_SHORT_WRITE) ? 2 : 0;
+        sim_fs_set_op_fault(kFaultOps[i], "incoming.orbm", skip, 1);
+        st = http_raw_request(port, "POST", "/api/media", hdrs, orbm60, orbm60_len, resp, sizeof(resp));
+        sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+
+        CHECK(st == 500);
+        CHECK(!orb_platform_fs_exists(ORB_MEDIA_INCOMING_PATH));
+        CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 3u && nbytes == 120u * 1024u);
+    }
+
+    /* Clean Frame ORBM upload under tight Tier 2 quota succeeds -> reclaims oldest notes AFTER commit */
+    sim_fs_set_quota(160u * 1024u);
+    st = http_raw_request(port, "POST", "/api/media", hdrs, orbm60, orbm60_len, resp, sizeof(resp));
+    CHECK(st == 200 && orb_platform_fs_exists(ORB_MEDIA_CURRENT_PATH));
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, &nbytes) && ncnt == 1u);
+    check_tagged_note("20261206-b2m3.md", 40u * 1024u, 1765020003, 0xB3u); /* Newest note kept! */
+
+    sim_fs_set_quota(0);
+    CHECK(orb_media_wipe_all());
+    CHECK(orb_meeting_notes_wipe_all());
+    sim_web_stop();
+    free(v1_as); free(as48); free(as72); free(orbm60);
+
+    s_passed++;
+    printf("[PASS] test_r8_blocker2_write_failures_preserve_notes\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -2757,6 +2975,7 @@ int main(void)
     test_r5_important4_factory_reset_freezes_web_and_ota();
     test_r5_important5_kv_io_error_vs_not_found();
     test_r8_blocker1_cancel_otadata_two_sector_and_powercut();
+    test_r8_blocker2_write_failures_preserve_notes();
 
     orb_net_deinit();
     sim_platform_shutdown();

@@ -1425,6 +1425,8 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
     }
 
     bool writer_entered = false;
+    bool need_post_margin_reclaim = false;
+    orb_notes_reclaim_txn_t *reclaim_txn = NULL;
     if (free_b >= need_b) {
         /* Plenty of free space -> stream directly under tracked writer guard */
         if (!orb_reset_writer_try_enter(req_epoch)) {
@@ -1553,7 +1555,7 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         }
         writer_entered = true;
 
-        /* Re-verify free + reclaimable notes total right before deleting ANY note */
+        /* Blocker 2: Two-Tier recoverable reclaim before writing incoming.orbm */
         if (!sim_fs_get_space(&total_b, &free_b) || total_b == 0) {
             free(mem_buf);
             orb_reset_writer_leave();
@@ -1572,31 +1574,58 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
                                 "可回收空间不足，已保留会议纪要");
                 return;
             }
-            (void)orb_meeting_notes_reclaim_bytes((size_t)(need_b - free_b), NULL);
-            (void)sim_fs_get_space(&total_b, &free_b);
+            need_post_margin_reclaim = true;
         }
-        if ((uint64_t)content_len > free_b) {
-            free(mem_buf);
-            orb_reset_writer_leave();
-            atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, "507 Insufficient Storage", "insufficient_space", "板端剩余存储空间不足");
-            return;
+        const uint64_t write_min_b = (uint64_t)content_len + 4096ULL;
+        if (free_b < write_min_b) {
+            reclaim_txn = orb_notes_reclaim_txn_begin((size_t)(write_min_b - free_b), NULL, NULL);
+            if (!reclaim_txn) {
+                free(mem_buf);
+                orb_reset_writer_leave();
+                atomic_store(&s_sw.uploading, false);
+                send_json_error(fd, "507 Insufficient Storage", "insufficient_space",
+                                "无法安全留出暂存空间，已保留会议纪要");
+                return;
+            }
+            (void)sim_fs_get_space(&total_b, &free_b);
+            if ((uint64_t)content_len > free_b) {
+                free(mem_buf);
+                (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
+                orb_reset_writer_leave();
+                atomic_store(&s_sw.uploading, false);
+                send_json_error(fd, "507 Insufficient Storage", "insufficient_space",
+                                "板端剩余存储空间不足，已保留会议纪要");
+                return;
+            }
         }
 
         orb_fs_file_t *fp = orb_platform_fs_open(ORB_MEDIA_INCOMING_PATH, "wb");
         if (!fp) {
             free(mem_buf);
+            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, "500 Internal Server Error", "fs_open_failed", "无法写入媒体文件");
             return;
         }
-        bool io_ok = (orb_platform_fs_write(fp, mem_buf, content_len) == content_len);
-        int werr = io_ok ? 0 : errno;
+        size_t off = 0;
+        bool io_ok = true;
+        int werr = 0;
+        while (off < content_len) {
+            size_t chunk = content_len - off;
+            if (chunk > SIM_WEB_IO_BUF_SIZE) chunk = SIM_WEB_IO_BUF_SIZE;
+            if (orb_platform_fs_write(fp, mem_buf + off, chunk) != chunk) {
+                io_ok = false;
+                werr = errno;
+                break;
+            }
+            off += chunk;
+        }
         bool closed = orb_platform_fs_close(fp);
         free(mem_buf);
         if (!io_ok || !closed) {
             orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+            (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
             orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, werr == ENOSPC ? "507 Insufficient Storage" : "500 Internal Server Error",
@@ -1608,6 +1637,7 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
 
     if (orb_reset_barrier_active() || orb_reset_barrier_epoch() != req_epoch) {
         orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         if (writer_entered) orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_reset_in_progress(fd);
@@ -1617,6 +1647,7 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
     orb_media_err_t verr = orb_media_verify_file(ORB_MEDIA_INCOMING_PATH);
     if (verr != ORB_MEDIA_OK) {
         orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         if (writer_entered) orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_orbm", "ORBM 校验失败");
@@ -1625,10 +1656,20 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
 
     if (!orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH, ORB_MEDIA_CURRENT_PATH, NULL, NULL)) {
         orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        (void)orb_notes_reclaim_txn_rollback(reclaim_txn);
         if (writer_entered) orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "500 Internal Server Error", "rename_failed", "替换挂画文件失败");
         return;
+    }
+
+    /* Commit succeeded: finalize deferred eviction and enforce post-commit headroom */
+    orb_notes_reclaim_txn_commit(reclaim_txn);
+    reclaim_txn = NULL;
+    if (need_post_margin_reclaim &&
+        sim_fs_get_space(&total_b, &free_b) &&
+        free_b < SIM_WEB_MEDIA_MARGIN_BYTES) {
+        (void)orb_meeting_notes_reclaim_bytes((size_t)(SIM_WEB_MEDIA_MARGIN_BYTES - free_b), NULL);
     }
 
     rotate_token_if_one_time();

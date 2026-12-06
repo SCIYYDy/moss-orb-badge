@@ -284,6 +284,23 @@ void sim_fs_set_quota(uint64_t total_bytes); /* 0 = default 6.5 MiB */
 bool sim_fs_get_space(uint64_t *out_total, uint64_t *out_free);
 bool sim_fs_get_last_allow_format(void);
 void sim_fs_set_write_fail(bool fail);
+
+typedef enum {
+    SIM_FS_FAULT_NONE = 0,
+    SIM_FS_FAULT_OPEN,        /* orb_platform_fs_open() in write mode returns NULL (EIO) */
+    SIM_FS_FAULT_SHORT_WRITE, /* orb_platform_fs_write() writes partial bytes & sets EIO */
+    SIM_FS_FAULT_CLOSE_FSYNC, /* orb_platform_fs_close() on writable file returns false (EIO) */
+    SIM_FS_FAULT_RENAME,      /* orb_platform_fs_rename() returns false (EIO) */
+} sim_fs_fault_op_t;
+
+/**
+ * Inject targeted filesystem operation failure in simulator.
+ *   - `vpath_substr`: virtual path substring filter (NULL = any path).
+ *   - `skip_hits`: matching calls to allow before failing (0 = fail immediately).
+ *   - `fail_count`: how many matching calls fail (-1 = persistent, 0 = disabled).
+ */
+void sim_fs_set_op_fault(sim_fs_fault_op_t op, const char *vpath_substr,
+                         int skip_hits, int fail_count);
 void sim_web_test_set_preverify_cap(size_t max_bytes); /* 0 = default 3 MiB */
 #endif
 
