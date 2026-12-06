@@ -35,7 +35,11 @@ typedef struct {
     uint32_t chunks_played;
     bool     audio_done;
     bool     stopped;
+    bool     stopped_sent;
+    bool     stopped_pending;
+    uint32_t stopped_played_ms;
     bool     completed_sent;
+    bool     completed_pending;
 } live_run_t;
 
 typedef struct {
@@ -243,7 +247,8 @@ static live_run_t *find_or_create_run(svc_live_t *live, const char *run_id, cons
         /* Evict completed/stopped run first, else slot 0 */
         slot = 0;
         for (int i = 0; i < LIVE_MAX_RUNS; i++) {
-            if (live->runs[i].completed_sent || live->runs[i].stopped) {
+            if ((live->runs[i].completed_sent || live->runs[i].stopped) &&
+                !live->runs[i].completed_pending && !live->runs[i].stopped_pending) {
                 slot = i;
                 break;
             }
@@ -447,12 +452,40 @@ static int send_media_configure(svc_live_t *live)
 static int send_playback_completed(svc_live_t *live, const char *run_id, const char *turn_id)
 {
     cJSON *root = cJSON_CreateObject();
+    if (!root) return ORB_NET_ERR_NOMEM;
     cJSON_AddStringToObject(root, "action", "playback.completed");
     cJSON_AddStringToObject(root, "run_id", run_id);
     cJSON_AddStringToObject(root, "turn_id", turn_id);
     int rc = send_cjson(live, root);
     cJSON_Delete(root);
     return rc;
+}
+
+static int try_send_playback_completed(svc_live_t *live, const char *run_id, const char *turn_id)
+{
+    int rc = send_playback_completed(live, run_id, turn_id);
+    if (rc != ORB_NET_OK) {
+        return rc;
+    }
+
+    bool to_ready = false;
+    live_lock(live);
+    if (live->ws) {
+        live_run_t *r = find_or_create_run(live, run_id, turn_id);
+        if (r && !r->stopped && !r->completed_sent) {
+            r->completed_sent = true;
+            r->completed_pending = false;
+            if (live->state == SVC_LIVE_STATE_SPEAKING) {
+                to_ready = true;
+            }
+        }
+    }
+    live_unlock(live);
+
+    if (to_ready) {
+        set_state(live, SVC_LIVE_STATE_READY);
+    }
+    return ORB_NET_OK;
 }
 
 static void handle_text_event(svc_live_t *live, const char *json_str, size_t len)
@@ -598,7 +631,6 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         bool emit_done = false;
-        bool to_ready = false;
         char done_rid[80] = {0};
         char done_tid[32] = {0};
         void (*cb)(const char *, const char *, void *) = NULL;
@@ -609,23 +641,17 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             r->audio_done = true;
             if (!r->stopped && !r->completed_sent &&
                 (r->chunks_received == 0 || r->chunks_played >= r->chunks_received)) {
-                r->completed_sent = true;
+                r->completed_pending = true;
                 emit_done = true;
                 snprintf(done_rid, sizeof(done_rid), "%s", r->run_id);
                 snprintf(done_tid, sizeof(done_tid), "%s", r->turn_id);
-                if (live->state == SVC_LIVE_STATE_SPEAKING) {
-                    to_ready = true;
-                }
             }
         }
         cb = live->cbs.on_audio_done;
         ud = live->user_data;
         live_unlock(live);
         if (emit_done) {
-            send_playback_completed(live, done_rid, done_tid);
-            if (to_ready) {
-                set_state(live, SVC_LIVE_STATE_READY);
-            }
+            (void)try_send_playback_completed(live, done_rid, done_tid);
         }
         if (cb) {
             cb(rid, tid, ud);
@@ -653,7 +679,18 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             played_ms = cb(rid, tid, rsn, ud);
         }
         if (played_ms >= 0 && rid[0]) {
-            svc_live_playback_stopped(live, rid, tid, (uint32_t)played_ms);
+            int src = svc_live_playback_stopped(live, rid, tid, (uint32_t)played_ms);
+            if (src == ORB_NET_ERR_QUEUE_FULL || src == ORB_NET_ERR_TIMEOUT || src == ORB_NET_ERR_NOMEM) {
+                live_lock(live);
+                if (live->ws) {
+                    live_run_t *r2 = find_or_create_run(live, rid, tid);
+                    if (r2 && !r2->stopped_sent) {
+                        r2->stopped_pending = true;
+                        r2->stopped_played_ms = (uint32_t)played_ms;
+                    }
+                }
+                live_unlock(live);
+            }
         }
         if (svc_live_get_state(live) == SVC_LIVE_STATE_SPEAKING) {
             set_state(live, SVC_LIVE_STATE_READY);
@@ -1059,12 +1096,31 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
     return live;
 }
 
+static void live_ws_tx_result_cb(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *user_data)
+{
+    svc_live_t *live = (svc_live_t *)user_data;
+    if (!live || !res || res->outcome != ORB_WS_TX_OUTCOME_FAILED) return;
+    if (res->tx_class != ORB_WS_TX_CONTROL) return;
+
+    void (*err_cb)(const char *, const char *, void *) = NULL;
+    void *ud = NULL;
+    live_lock(live);
+    if (live->ws == ws) {
+        err_cb = live->cbs.on_error;
+        ud = live->user_data;
+    }
+    live_unlock(live);
+    if (err_cb) {
+        err_cb("ws_tx_failed", "websocket control write failed", ud);
+    }
+}
+
 static void live_close_and_destroy_ws(orb_ws_t *ws, bool graceful)
 {
     if (!ws) return;
     if (graceful && orb_ws_is_connected(ws)) {
         orb_ws_close(ws, 1000, "idle disconnect");
-        uint64_t wait_end = orb_net_now_ms() + 120;
+        uint64_t wait_end = orb_net_now_ms() + 250;
         while (orb_ws_is_connected(ws) && orb_net_now_ms() < wait_end) {
             orb_net_sleep_ms(10);
         }
@@ -1118,6 +1174,7 @@ static int live_open_ws(svc_live_t *live)
     wcfg.connect_timeout_ms = live->connect_timeout_ms;
     wcfg.rx_buf_size = 32 * 1024;
     wcfg.on_event = live_ws_event_cb;
+    wcfg.on_tx_result = live_ws_tx_result_cb;
     wcfg.user_data = live;
 
     set_state(live, SVC_LIVE_STATE_CONNECTING);
@@ -1183,10 +1240,54 @@ void svc_live_destroy(svc_live_t *live)
     orb_net_free(live);
 }
 
+static void poll_retry_pending_playback_acks(svc_live_t *live)
+{
+    for (int i = 0; i < LIVE_MAX_RUNS; i++) {
+        bool do_stop = false;
+        bool do_comp = false;
+        char rid[80] = {0};
+        char tid[32] = {0};
+        uint32_t played_ms = 0;
+
+        live_lock(live);
+        bool active = (live->ws != NULL &&
+                       (live->state == SVC_LIVE_STATE_READY || live->state == SVC_LIVE_STATE_SPEAKING));
+        if (active && live->runs[i].used) {
+            if (live->runs[i].stopped_pending && !live->runs[i].stopped_sent) {
+                do_stop = true;
+                played_ms = live->runs[i].stopped_played_ms;
+                snprintf(rid, sizeof(rid), "%s", live->runs[i].run_id);
+                snprintf(tid, sizeof(tid), "%s", live->runs[i].turn_id);
+            } else if (live->runs[i].completed_pending &&
+                       !live->runs[i].stopped && !live->runs[i].completed_sent) {
+                do_comp = true;
+                snprintf(rid, sizeof(rid), "%s", live->runs[i].run_id);
+                snprintf(tid, sizeof(tid), "%s", live->runs[i].turn_id);
+            }
+        }
+        live_unlock(live);
+
+        if (do_stop) {
+            int rc = svc_live_playback_stopped(live, rid, tid, played_ms);
+            if (rc == ORB_NET_ERR_QUEUE_FULL || rc == ORB_NET_ERR_CLOSED) {
+                return;
+            }
+        } else if (do_comp) {
+            int rc = try_send_playback_completed(live, rid, tid);
+            if (rc == ORB_NET_ERR_QUEUE_FULL || rc == ORB_NET_ERR_CLOSED) {
+                return;
+            }
+        }
+    }
+}
+
 void svc_live_poll(svc_live_t *live)
 {
     if (!live) return;
     uint64_t now = orb_net_now_ms();
+
+    /* 0. Retry any playback.stopped / playback.completed deferred by WS backpressure */
+    poll_retry_pending_playback_acks(live);
 
     /* 1. 10-second reply watchdog (guards post-barge-in silent server) */
     bool fire_wd = false;
@@ -1211,7 +1312,6 @@ void svc_live_poll(svc_live_t *live)
         live->ws && orb_ws_is_connected(live->ws) &&
         live->ping_interval_ms > 0 &&
         (now - live->last_ping_ms) >= live->ping_interval_ms) {
-        live->last_ping_ms = now;
         send_ping = true;
     }
 
@@ -1231,10 +1331,17 @@ void svc_live_poll(svc_live_t *live)
     }
     if (send_ping) {
         cJSON *ping = cJSON_CreateObject();
-        cJSON_AddStringToObject(ping, "action", "ping");
-        cJSON_AddNumberToObject(ping, "timestamp", (double)now);
-        send_cjson(live, ping);
-        cJSON_Delete(ping);
+        if (ping) {
+            cJSON_AddStringToObject(ping, "action", "ping");
+            cJSON_AddNumberToObject(ping, "timestamp", (double)now);
+            int prc = send_cjson(live, ping);
+            cJSON_Delete(ping);
+            if (prc == ORB_NET_OK) {
+                live_lock(live);
+                live->last_ping_ms = now;
+                live_unlock(live);
+            }
+        }
     }
     if (do_reconnect) {
         if (live_open_ws(live) != ORB_NET_OK) {
@@ -1308,6 +1415,7 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
     live_unlock(live);
 
     cJSON *msg = cJSON_CreateObject();
+    if (!msg) return ORB_NET_ERR_NOMEM;
     cJSON_AddStringToObject(msg, "action", "playback.chunk.completed");
     cJSON_AddStringToObject(msg, "run_id", rid_buf);
     cJSON_AddStringToObject(msg, "turn_id", tid_buf);
@@ -1315,29 +1423,29 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
     int rc = send_cjson(live, msg);
     cJSON_Delete(msg);
 
+    if (rc != ORB_NET_OK) {
+        /* Only advance chunks_played / completed_sent after WS enqueue succeeds */
+        return rc;
+    }
+
     bool emit_done = false;
-    bool to_ready = false;
     live_lock(live);
-    live_run_t *r = find_or_create_run(live, rid_buf, tid_buf);
-    if (r && !r->stopped) {
-        r->chunks_played++;
-        if (r->audio_done && !r->completed_sent && r->chunks_played >= r->chunks_received) {
-            r->completed_sent = true;
-            emit_done = true;
-            if (live->state == SVC_LIVE_STATE_SPEAKING) {
-                to_ready = true;
+    if (live->ws) {
+        live_run_t *r = find_or_create_run(live, rid_buf, tid_buf);
+        if (r && !r->stopped) {
+            r->chunks_played++;
+            if (r->audio_done && !r->completed_sent && r->chunks_played >= r->chunks_received) {
+                r->completed_pending = true;
+                emit_done = true;
             }
         }
     }
     live_unlock(live);
 
     if (emit_done) {
-        send_playback_completed(live, rid_buf, tid_buf);
-        if (to_ready) {
-            set_state(live, SVC_LIVE_STATE_READY);
-        }
+        (void)try_send_playback_completed(live, rid_buf, tid_buf);
     }
-    return rc;
+    return ORB_NET_OK;
 }
 
 int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
@@ -1361,16 +1469,32 @@ int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
     snprintf(rid_buf, sizeof(rid_buf), "%s", rid);
     snprintf(tid_buf, sizeof(tid_buf), "%s", tid ? tid : "");
     live_run_t *r = find_or_create_run(live, rid_buf, tid_buf);
-    if (r) r->stopped = true;
+    if (r) {
+        r->stopped = true;
+        r->completed_pending = false;
+    }
     live_unlock(live);
 
     cJSON *msg = cJSON_CreateObject();
+    if (!msg) return ORB_NET_ERR_NOMEM;
     cJSON_AddStringToObject(msg, "action", "playback.stopped");
     cJSON_AddStringToObject(msg, "run_id", rid_buf);
     cJSON_AddStringToObject(msg, "turn_id", tid_buf);
     cJSON_AddNumberToObject(msg, "played_audio_ms", (double)played_audio_ms);
     int rc = send_cjson(live, msg);
     cJSON_Delete(msg);
+
+    if (rc == ORB_NET_OK) {
+        live_lock(live);
+        if (live->ws) {
+            live_run_t *r2 = find_or_create_run(live, rid_buf, tid_buf);
+            if (r2) {
+                r2->stopped_sent = true;
+                r2->stopped_pending = false;
+            }
+        }
+        live_unlock(live);
+    }
     return rc;
 }
 

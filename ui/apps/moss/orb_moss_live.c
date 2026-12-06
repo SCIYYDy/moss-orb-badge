@@ -736,6 +736,26 @@ static bool uplink_pop_frame(uint8_t *dst_1280)
 
 /* ---- Bounded Playback ACK Queue & Zero-Stack-Bloat Flush Helper ---- */
 
+static bool ack_q_evict_chunk_locked(void)
+{
+    /* Prefer evicting the oldest CHUNK_COMPLETED so playback.stopped is never dropped */
+    for (uint32_t i = 0; i < s_ml.ack_count; i++) {
+        uint32_t idx = (s_ml.ack_head + i) % MOSS_ACK_Q_CAP;
+        if (s_ml.ack_q[idx].type == MOSS_ACK_CHUNK_COMPLETED) {
+            for (uint32_t j = i; j > 0; j--) {
+                uint32_t dst = (s_ml.ack_head + j) % MOSS_ACK_Q_CAP;
+                uint32_t src = (s_ml.ack_head + j - 1U) % MOSS_ACK_Q_CAP;
+                s_ml.ack_q[dst] = s_ml.ack_q[src];
+            }
+            s_ml.ack_head = (s_ml.ack_head + 1U) % MOSS_ACK_Q_CAP;
+            s_ml.ack_count--;
+            s_ml.ack_dropped++;
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool ack_q_push_locked(moss_ack_type_t type, uint32_t conn_gen,
                               const char *run_id, const char *turn_id,
                               const char *chunk_id, uint32_t played_ms,
@@ -744,18 +764,16 @@ static bool ack_q_push_locked(moss_ack_type_t type, uint32_t conn_gen,
     if (!s_ml.ack_q) return false;
 
     if (s_ml.ack_count >= MOSS_ACK_Q_CAP) {
-        if (type == MOSS_ACK_PLAYBACK_STOPPED) {
-            /* Always preserve playback.stopped by evicting the oldest queued entry */
-            s_ml.ack_head = (s_ml.ack_head + 1U) % MOSS_ACK_Q_CAP;
-            s_ml.ack_count--;
-            s_ml.ack_dropped++;
-        } else if (s_ml.ack_q[s_ml.ack_head].type == MOSS_ACK_CHUNK_COMPLETED) {
-            s_ml.ack_head = (s_ml.ack_head + 1U) % MOSS_ACK_Q_CAP;
-            s_ml.ack_count--;
-            s_ml.ack_dropped++;
-        } else {
-            s_ml.ack_dropped++;
-            return false;
+        if (!ack_q_evict_chunk_locked()) {
+            if (type == MOSS_ACK_PLAYBACK_STOPPED) {
+                /* All slots hold playback.stopped; evict oldest to preserve the latest stop */
+                s_ml.ack_head = (s_ml.ack_head + 1U) % MOSS_ACK_Q_CAP;
+                s_ml.ack_count--;
+                s_ml.ack_dropped++;
+            } else {
+                s_ml.ack_dropped++;
+                return false;
+            }
         }
     }
 
@@ -773,6 +791,36 @@ static bool ack_q_push_locked(moss_ack_type_t type, uint32_t conn_gen,
     s_ml.ack_tail = (s_ml.ack_tail + 1U) % MOSS_ACK_Q_CAP;
     s_ml.ack_count++;
     return true;
+}
+
+static bool ack_q_push_front_locked(const moss_ack_item_t *item)
+{
+    if (!s_ml.ack_q || !item) return false;
+
+    if (s_ml.ack_count >= MOSS_ACK_Q_CAP) {
+        if (!ack_q_evict_chunk_locked()) {
+            if (item->type == MOSS_ACK_PLAYBACK_STOPPED) {
+                s_ml.ack_tail = (s_ml.ack_tail + MOSS_ACK_Q_CAP - 1U) % MOSS_ACK_Q_CAP;
+                s_ml.ack_count--;
+                s_ml.ack_dropped++;
+            } else {
+                s_ml.ack_dropped++;
+                return false;
+            }
+        }
+    }
+
+    s_ml.ack_head = (s_ml.ack_head + MOSS_ACK_Q_CAP - 1U) % MOSS_ACK_Q_CAP;
+    s_ml.ack_q[s_ml.ack_head] = *item;
+    s_ml.ack_count++;
+    return true;
+}
+
+static bool is_ws_backpressure_rc(int rc)
+{
+    return (rc == ORB_NET_ERR_QUEUE_FULL ||
+            rc == ORB_NET_ERR_TIMEOUT ||
+            rc == ORB_NET_ERR_NOMEM);
 }
 
 static uint32_t flush_playback_and_enqueue_acks(const char *stop_run_id,
@@ -856,6 +904,7 @@ static void collect_completed_chunks_to_ack_q(void)
     uint32_t cgen = s_ml.conn_gen;
     for (uint32_t moved = 0; moved < MOSS_DOWNLINK_ACK_BURST; moved++) {
         if (!s_ml.chunk_q || s_ml.q_head == s_ml.q_tail) break;
+        if (s_ml.ack_count >= MOSS_ACK_Q_CAP) break; /* Apply backpressure to chunk_q instead of evicting ACKs */
         moss_play_chunk_t *head = &s_ml.chunk_q[s_ml.q_head];
         if (played < head->end_sample) break;
 
@@ -931,13 +980,41 @@ static void drain_ack_queue(void)
                               it->pre_stop ? " (pre-stop)" : "",
                               it->run_id, it->turn_id, it->chunk_id,
                               it->is_final_chunk ? " (+ playback.completed)" : "");
+                } else if (is_ws_backpressure_rc(rc)) {
+                    lock_play();
+                    if (it->conn_gen == s_ml.conn_gen) {
+                        (void)ack_q_push_front_locked(it);
+                    }
+                    unlock_play();
+                    MOSS_LOGW("t=+%ums playback.chunk.completed backpressure (rc=%d), requeued run=%.12s chunk=%s",
+                              session_rel_ms(), rc, it->run_id, it->chunk_id);
+                    break;
+                } else {
+                    MOSS_LOGW("t=+%ums playback.chunk.completed failed (rc=%d) run=%.12s chunk=%s",
+                              session_rel_ms(), rc, it->run_id, it->chunk_id);
+                    if (rc == ORB_NET_ERR_CLOSED) break;
                 }
             }
         } else if (it->type == MOSS_ACK_PLAYBACK_STOPPED) {
             if (it->run_id[0]) {
-                (void)svc_live_playback_stopped(s_ml.live, it->run_id, it->turn_id, it->played_ms);
-                MOSS_LOGI("t=+%ums playback.stopped (tx) run=%.12s turn=%s played_ms=%u",
-                          session_rel_ms(), it->run_id, it->turn_id, (unsigned)it->played_ms);
+                int rc = svc_live_playback_stopped(s_ml.live, it->run_id, it->turn_id, it->played_ms);
+                if (rc == ORB_NET_OK) {
+                    MOSS_LOGI("t=+%ums playback.stopped (tx) run=%.12s turn=%s played_ms=%u",
+                              session_rel_ms(), it->run_id, it->turn_id, (unsigned)it->played_ms);
+                } else if (is_ws_backpressure_rc(rc)) {
+                    lock_play();
+                    if (it->conn_gen == s_ml.conn_gen) {
+                        (void)ack_q_push_front_locked(it);
+                    }
+                    unlock_play();
+                    MOSS_LOGW("t=+%ums playback.stopped backpressure (rc=%d), requeued run=%.12s turn=%s",
+                              session_rel_ms(), rc, it->run_id, it->turn_id);
+                    break;
+                } else {
+                    MOSS_LOGW("t=+%ums playback.stopped failed (rc=%d) run=%.12s turn=%s",
+                              session_rel_ms(), rc, it->run_id, it->turn_id);
+                    if (rc == ORB_NET_ERR_CLOSED) break;
+                }
             }
         }
     }
@@ -2061,11 +2138,16 @@ static void worker_handle_user_interrupt(void)
     }
     unlock_cmd();
 
-    /* Transmit queued pre-stop chunk completions + playback.stopped immediately */
+    /* Transmit queued pre-stop chunk completions + playback.stopped immediately
+     * (any item hitting WS backpressure remains at the head of ack_q for retry). */
     drain_ack_queue();
 
-    MOSS_LOGI("t=+%ums user-tap interrupt -> playback.stopped run=%.12s turn=%s played_ms=%u",
-              session_rel_ms(), run_id, turn_id, (unsigned)played_ms);
+    lock_play();
+    uint32_t rem_acks = s_ml.ack_count;
+    unlock_play();
+    MOSS_LOGI("t=+%ums user-tap interrupt -> playback.stopped (%s) run=%.12s turn=%s played_ms=%u",
+              session_rel_ms(), rem_acks ? "queued_retry" : "sent",
+              run_id, turn_id, (unsigned)played_ms);
 
     post_ui_user_speaking(s_ml.active_gen, cgen, false);
     post_ui_level(s_ml.active_gen, cgen, orb_live_rms_to_level(orb_audio_mic_get_rms()), 0.0f);
@@ -2083,6 +2165,7 @@ static void drain_uplink_frames(bool muted)
             int rc = svc_live_send_pcm(s_ml.live, uplink_frame, MOSS_UPLINK_FRAME_BYTES);
             uplink_note_sent(lst, MOSS_UPLINK_FRAME_BYTES, rc == ORB_NET_OK);
             burst++;
+            if (rc != ORB_NET_OK) break;
         }
     } else {
         uplink_clear();

@@ -1147,6 +1147,136 @@ static void test_live_rejection_speech_stopped_after_playback_finished(void)
     mock_net_reset();
 }
 
+static void test_live_ws_backpressure_preserves_ack_state_and_playback_stopped(void)
+{
+    mock_net_reset();
+    live_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    obs.stop_return_played_ms = 90;
+
+    svc_live_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = false;
+    cfg.mic_enabled_on_open = true;
+    cfg.reply_watchdog_ms = 10000;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_audio_started = obs_on_audio_started;
+    cfg.cbs.on_audio_chunk = obs_on_audio_chunk;
+    cfg.cbs.on_audio_done = obs_on_audio_done;
+    cfg.cbs.on_audio_stop = obs_on_audio_stop;
+    cfg.cbs.on_error = obs_on_error;
+    cfg.user_data = &obs;
+
+    svc_live_t *live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+
+    const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-bp\"}}";
+    const char *s2 = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+
+    uint8_t dummy_pcm[3200];
+    memset(dummy_pcm, 0x44, sizeof(dummy_pcm));
+
+    /* A. playback.chunk.completed hits ORB_NET_ERR_QUEUE_FULL -> MUST NOT increment chunks_played
+     *    or prematurely emit playback.completed / transition to READY. */
+    mock_ws_clear_tx();
+    const char *as1 = "{\"action\":\"response.audio.started\",\"data\":{\"run_id\":\"run-bp-1\",\"turn_id\":\"1\",\"kind\":\"speech\"}}";
+    const char *ac1 = "{\"action\":\"response.audio.context\",\"data\":{\"run_id\":\"run-bp-1\",\"turn_id\":\"1\",\"chunk_id\":\"1\",\"duration_ms\":100}}";
+    const char *ac2 = "{\"action\":\"response.audio.context\",\"data\":{\"run_id\":\"run-bp-1\",\"turn_id\":\"1\",\"chunk_id\":\"2\",\"duration_ms\":100}}";
+    const char *ad1 = "{\"action\":\"response.audio.done\",\"data\":{\"run_id\":\"run-bp-1\",\"turn_id\":\"1\"}}";
+    mock_ws_emit_text(as1, strlen(as1));
+    mock_ws_emit_text(ac1, strlen(ac1));
+    mock_ws_emit_binary(dummy_pcm, sizeof(dummy_pcm));
+    mock_ws_emit_text(ac2, strlen(ac2));
+    mock_ws_emit_binary(dummy_pcm, sizeof(dummy_pcm));
+    mock_ws_emit_text(ad1, strlen(ad1));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    mock_ws_set_fail_on_substring("playback.chunk.completed", 1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_live_chunk_played(live, "run-bp-1", "1", "1"), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.chunk.completed"), 0);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    /* Retry chunk 1 succeeds -> chunks_played is 1 (not 2!), so playback.completed NOT sent yet */
+    ORB_TEST_EQ_INT(svc_live_chunk_played(live, "run-bp-1", "1", "1"), ORB_NET_OK);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.chunk.completed"), 1);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    /* Now chunk 2 completes -> playback.completed sent once and state transitions to READY */
+    ORB_TEST_EQ_INT(svc_live_chunk_played(live, "run-bp-1", "1", "2"), ORB_NET_OK);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.chunk.completed"), 2);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 1);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+
+    /* B. playback.chunk.completed succeeds, but playback.completed hits ORB_NET_ERR_QUEUE_FULL ->
+     *    completed_sent stays false & state stays SPEAKING until svc_live_poll() retries and succeeds. */
+    mock_ws_clear_tx();
+    const char *as2 = "{\"action\":\"response.audio.started\",\"data\":{\"run_id\":\"run-bp-2\",\"turn_id\":\"2\",\"kind\":\"speech\"}}";
+    const char *ac21 = "{\"action\":\"response.audio.context\",\"data\":{\"run_id\":\"run-bp-2\",\"turn_id\":\"2\",\"chunk_id\":\"1\",\"duration_ms\":100}}";
+    const char *ad2 = "{\"action\":\"response.audio.done\",\"data\":{\"run_id\":\"run-bp-2\",\"turn_id\":\"2\"}}";
+    mock_ws_emit_text(as2, strlen(as2));
+    mock_ws_emit_text(ac21, strlen(ac21));
+    mock_ws_emit_binary(dummy_pcm, sizeof(dummy_pcm));
+    mock_ws_emit_text(ad2, strlen(ad2));
+
+    mock_ws_set_fail_on_substring("playback.completed", 1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_live_chunk_played(live, "run-bp-2", "2", "1"), ORB_NET_OK);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.chunk.completed"), 1);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_SPEAKING);
+
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 1);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.completed"), 1); /* No duplicate */
+
+    /* C. Synchronous on_audio_stop playback.stopped hits ORB_NET_ERR_QUEUE_FULL ->
+     *    MUST NOT be lost; retried cleanly on svc_live_poll(). */
+    mock_ws_clear_tx();
+    const char *as3 = "{\"action\":\"response.audio.started\",\"data\":{\"run_id\":\"run-bp-3\",\"turn_id\":\"3\",\"kind\":\"speech\"}}";
+    const char *stop3 = "{\"action\":\"response.audio.stop\",\"data\":{\"reason\":\"barge-in\",\"run_id\":\"run-bp-3\",\"turn_id\":\"3\"}}";
+    mock_ws_emit_text(as3, strlen(as3));
+    mock_ws_set_fail_on_substring("playback.stopped", 1, ORB_NET_ERR_QUEUE_FULL);
+    mock_ws_emit_text(stop3, strlen(stop3));
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 0);
+
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 1);
+    const char *ps = find_tx_by_action("playback.stopped", 0);
+    ORB_TEST_CHECK(ps != NULL);
+    cJSON *jps = cJSON_Parse(ps);
+    ORB_TEST_CHECK(jps != NULL);
+    ORB_TEST_EQ_INT(cJSON_GetObjectItemCaseSensitive(jps, "played_audio_ms")->valueint, 90);
+    cJSON_Delete(jps);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 1); /* No duplicate */
+
+    /* D. Saturating audio FIFO (32 binary PCM frames) MUST NOT block control ACKs */
+    mock_ws_clear_tx();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    uint8_t ul_pcm[1280];
+    memset(ul_pcm, 0x55, sizeof(ul_pcm));
+    for (int i = 0; i < 32; i++) {
+        ORB_TEST_EQ_INT(svc_live_send_pcm(live, ul_pcm, sizeof(ul_pcm)), ORB_NET_OK);
+    }
+    ORB_TEST_EQ_INT(svc_live_send_pcm(live, ul_pcm, sizeof(ul_pcm)), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 32);
+    /* Reserved 16 control slots still accept playback.stopped cleanly */
+    ORB_TEST_EQ_INT(svc_live_playback_stopped(live, "run-bp-3", "3", 123), ORB_NET_OK);
+    ORB_TEST_EQ_INT(count_tx_by_action("playback.stopped"), 1);
+    ORB_TEST_EQ_INT(mock_ws_tx_text_class(0), ORB_WS_TX_CONTROL);
+
+    svc_live_destroy(live);
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_parse_emotion_args_unit);
@@ -1156,5 +1286,6 @@ int main(void)
     ORB_TEST_RUN(test_live_initial_handshake_failure_and_disconnect_cleanup);
     ORB_TEST_RUN(test_live_rejection_speech_stopped_before_transcript_done_and_ready_boundary);
     ORB_TEST_RUN(test_live_rejection_speech_stopped_after_playback_finished);
+    ORB_TEST_RUN(test_live_ws_backpressure_preserves_ack_state_and_playback_stopped);
     ORB_TEST_SUMMARY("test_svc_live");
 }

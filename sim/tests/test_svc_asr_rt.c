@@ -361,10 +361,101 @@ static void test_asr_pcm_chunking_and_stop_payload(void)
     mock_net_reset();
 }
 
+static void test_asr_backpressure_tail_and_stop_retry_and_control_quota(void)
+{
+    uint8_t chunk[SVC_ASR_RT_CHUNK_BYTES];
+    for (size_t i = 0; i < sizeof(chunk); i++) chunk[i] = (uint8_t)(i & 0xFFu);
+
+    /* A. ASR Base64 text audio MUST use ORB_WS_TX_AUDIO and NEVER consume CONTROL quota. */
+    mock_net_reset();
+    mock_ws_enable_fifo_quota(true, 48, 32);
+    svc_asr_rt_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    svc_asr_rt_t *asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+
+    for (int i = 0; i < 32; i++) {
+        ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    }
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 32);
+    for (size_t i = 0; i < 32; i++) {
+        ORB_TEST_EQ_INT(mock_ws_tx_text_class(i), ORB_WS_TX_AUDIO);
+    }
+    /* 33rd audio chunk hits audio quota backpressure */
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 32);
+
+    /* session.stop uses ORB_WS_TX_CONTROL -> MUST succeed immediately even when audio is full! */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 33);
+    ORB_TEST_EQ_INT(mock_ws_tx_text_class(32), ORB_WS_TX_CONTROL);
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(32));
+    svc_asr_rt_destroy(asr);
+
+    /* B. Tail PCM enqueue failure on svc_asr_rt_stop MUST keep tail & stop_sent=false for retry */
+    mock_net_reset();
+    asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, 300), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 0);
+
+    mock_ws_set_fail_next_audio(1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 0); /* Neither tail nor session.stop sent */
+
+    /* Retry svc_asr_rt_stop -> sends 300B tail FIRST, then bare session.stop */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+    cJSON *jtail = cJSON_Parse(mock_ws_tx_text(0));
+    ORB_TEST_CHECK(jtail != NULL);
+    ORB_TEST_EQ_STR(cJSON_GetObjectItemCaseSensitive(jtail, "type")->valuestring,
+                    "input_audio_buffer.append");
+    ORB_TEST_EQ_INT(strlen(cJSON_GetObjectItemCaseSensitive(jtail, "audio")->valuestring), 400);
+    cJSON_Delete(jtail);
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(1));
+    /* Subsequent call is idempotent */
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2);
+    svc_asr_rt_destroy(asr);
+
+    /* C. session.stop failure AFTER tail succeeds -> retry sends ONLY session.stop (no duplicate tail) */
+    mock_net_reset();
+    asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, 300), ORB_NET_OK);
+    mock_ws_set_fail_on_substring("session.stop", 1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 1); /* Tail sent, stop NOT sent */
+
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 2); /* Only stop sent on retry */
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(1));
+    svc_asr_rt_destroy(asr);
+
+    /* D. feed_pcm backpressure with pre-buffered partial tail preserves buffer atomically for retry */
+    mock_net_reset();
+    asr = svc_asr_rt_start(&cfg);
+    ORB_TEST_CHECK(asr != NULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, 300), ORB_NET_OK);
+    mock_ws_set_fail_next_audio(1, ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_ERR_QUEUE_FULL);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 0);
+
+    ORB_TEST_EQ_INT(svc_asr_rt_feed_pcm(asr, chunk, sizeof(chunk)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 1);
+    ORB_TEST_EQ_INT(svc_asr_rt_stop(asr), ORB_NET_OK);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 3); /* 1600B chunk + 300B tail + session.stop */
+    assert_session_stop_json_no_event_id(mock_ws_tx_text(2));
+
+    svc_asr_rt_destroy(asr);
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_asr_probe_jsonl_replay);
     ORB_TEST_RUN(test_asr_partial_revision_gating_and_done_override);
     ORB_TEST_RUN(test_asr_pcm_chunking_and_stop_payload);
+    ORB_TEST_RUN(test_asr_backpressure_tail_and_stop_retry_and_control_quota);
     ORB_TEST_SUMMARY("test_svc_asr_rt");
 }

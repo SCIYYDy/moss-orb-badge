@@ -1269,18 +1269,36 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
     /* Flush remaining buffered mic audio and gracefully finish ASR */
     if (s_mtg.asr) {
         if (svc_asr_rt_is_ready(s_mtg.asr)) {
+            uint64_t flush_deadline = orb_net_now_ms() + 3000;
             size_t got;
             while ((got = uplink_pop(tail_buf, sizeof(tail_buf))) > 0) {
-                if (svc_asr_rt_feed_pcm(s_mtg.asr, tail_buf, got) != ORB_NET_OK) break;
+                int frc = ORB_NET_OK;
+                while ((frc = svc_asr_rt_feed_pcm(s_mtg.asr, tail_buf, got)) == ORB_NET_ERR_QUEUE_FULL &&
+                       orb_net_now_ms() < flush_deadline) {
+                    orb_net_sleep_ms(20);
+                }
+                if (frc != ORB_NET_OK) {
+                    MTG_LOGW("t=+%ums tail PCM flush failed (rc=%d)", rel_ms(), frc);
+                    break;
+                }
             }
             MTG_LOGI("t=+%ums sending session.stop (no event_id)", rel_ms());
-            svc_asr_rt_stop(s_mtg.asr);
-
-            uint64_t wait_end = orb_net_now_ms() + 10000;
-            while (!svc_asr_rt_is_completed(s_mtg.asr) && orb_net_now_ms() < wait_end) {
-                orb_net_sleep_ms(30);
+            uint64_t stop_deadline = orb_net_now_ms() + 3000;
+            int src = ORB_NET_ERR_QUEUE_FULL;
+            while ((src = svc_asr_rt_stop(s_mtg.asr)) == ORB_NET_ERR_QUEUE_FULL &&
+                   orb_net_now_ms() < stop_deadline) {
+                orb_net_sleep_ms(20);
             }
-            orb_net_sleep_ms(120);
+
+            if (src == ORB_NET_OK) {
+                uint64_t wait_end = orb_net_now_ms() + 10000;
+                while (!svc_asr_rt_is_completed(s_mtg.asr) && orb_net_now_ms() < wait_end) {
+                    orb_net_sleep_ms(30);
+                }
+                orb_net_sleep_ms(120);
+            } else {
+                MTG_LOGW("t=+%ums session.stop failed (rc=%d)", rel_ms(), src);
+            }
         }
         svc_asr_rt_destroy(s_mtg.asr);
         s_mtg.asr = NULL;
@@ -1496,7 +1514,12 @@ static void mtg_worker_loop(void)
                 while (burst < 4) {
                     size_t got = uplink_pop(pcm_buf, sizeof(pcm_buf));
                     if (got == 0) break;
-                    if (svc_asr_rt_feed_pcm(s_mtg.asr, pcm_buf, got) != ORB_NET_OK) {
+                    int frc = svc_asr_rt_feed_pcm(s_mtg.asr, pcm_buf, got);
+                    if (frc == ORB_NET_ERR_QUEUE_FULL) {
+                        /* Transient WS audio backpressure: pause burst without tearing down WS */
+                        break;
+                    }
+                    if (frc != ORB_NET_OK) {
                         s_mtg.asr_dropped = true;
                         break;
                     }

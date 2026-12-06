@@ -106,13 +106,18 @@ static int send_audio_chunk(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
     }
 
     svc_base64_encode(pcm, len, b64, b64_cap);
-    asr->event_seq++;
+    uint32_t next_seq = asr->event_seq + 1U;
     int n = snprintf(json, json_cap,
                      "{\"type\":\"input_audio_buffer.append\",\"event_id\":\"evt_%06u\",\"audio\":\"%s\"}",
-                     (unsigned)asr->event_seq, b64);
+                     (unsigned)next_seq, b64);
     int rc = ORB_NET_ERR_IO;
     if (n > 0 && (size_t)n < json_cap) {
-        rc = orb_ws_send_text(asr->ws, json, (size_t)n);
+        /* Base64 ASR audio is a TEXT wire frame, but MUST use ORB_WS_TX_AUDIO so it
+         * cannot consume the FIFO quota reserved for ORB_WS_TX_CONTROL (session.stop). */
+        rc = orb_ws_send_text_ex(asr->ws, json, (size_t)n, ORB_WS_TX_AUDIO);
+    }
+    if (rc == ORB_NET_OK) {
+        asr->event_seq = next_seq;
     }
 
     orb_net_free(b64);
@@ -247,6 +252,20 @@ static void asr_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user_
     }
 }
 
+static void asr_ws_tx_result_cb(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *user_data)
+{
+    (void)ws;
+    svc_asr_rt_t *asr = (svc_asr_rt_t *)user_data;
+    if (!asr || !res || res->outcome != ORB_WS_TX_OUTCOME_FAILED) return;
+    if (res->tx_class == ORB_WS_TX_CONTROL) {
+        /* If session.stop failed to write out on wire, allow retry if still open */
+        asr->stop_sent = false;
+        if (asr->cbs.on_error) {
+            asr->cbs.on_error("ws_tx_failed", "websocket control write failed", asr->user_data);
+        }
+    }
+}
+
 svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
 {
     const char *base = (cfg && cfg->base_url) ? cfg->base_url : SVC_ASR_RT_DEFAULT_BASE;
@@ -308,6 +327,7 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
     wcfg.connect_timeout_ms = (cfg && cfg->connect_timeout_ms) ? cfg->connect_timeout_ms : 10000;
     wcfg.rx_buf_size = 32 * 1024;
     wcfg.on_event = asr_ws_event_cb;
+    wcfg.on_tx_result = asr_ws_tx_result_cb;
     wcfg.user_data = asr;
 
     asr->ws = orb_ws_connect(&wcfg);
@@ -323,22 +343,31 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
 
 int svc_asr_rt_feed_pcm(svc_asr_rt_t *asr, const uint8_t *pcm, size_t len)
 {
-    if (!asr || !pcm) return ORB_NET_ERR_INVALID;
+    if (!asr || (!pcm && len > 0)) return ORB_NET_ERR_INVALID;
     if (asr->stop_sent || !asr->ws) return ORB_NET_ERR_CLOSED;
 
     size_t off = 0;
     while (off < len) {
         size_t take = SVC_ASR_RT_CHUNK_BYTES - asr->pcm_len;
         if (take > len - off) take = len - off;
-        memcpy(asr->pcm_buf + asr->pcm_len, pcm + off, take);
-        asr->pcm_len += take;
-        off += take;
-
-        if (asr->pcm_len == SVC_ASR_RT_CHUNK_BYTES) {
-            int rc = send_audio_chunk(asr, asr->pcm_buf, SVC_ASR_RT_CHUNK_BYTES);
-            asr->pcm_len = 0;
+        if (asr->pcm_len == 0 && take == SVC_ASR_RT_CHUNK_BYTES) {
+            int rc = send_audio_chunk(asr, pcm + off, SVC_ASR_RT_CHUNK_BYTES);
             if (rc != ORB_NET_OK) return rc;
+            off += take;
+            continue;
         }
+        memcpy(asr->pcm_buf + asr->pcm_len, pcm + off, take);
+        if (asr->pcm_len + take == SVC_ASR_RT_CHUNK_BYTES) {
+            int rc = send_audio_chunk(asr, asr->pcm_buf, SVC_ASR_RT_CHUNK_BYTES);
+            if (rc != ORB_NET_OK) {
+                /* Preserve prior pcm_len intact so caller can atomically retry this call */
+                return rc;
+            }
+            asr->pcm_len = 0;
+        } else {
+            asr->pcm_len += take;
+        }
+        off += take;
     }
     return ORB_NET_OK;
 }
@@ -347,16 +376,24 @@ int svc_asr_rt_stop(svc_asr_rt_t *asr)
 {
     if (!asr || !asr->ws) return ORB_NET_ERR_INVALID;
     if (asr->stop_sent) return ORB_NET_OK;
-    asr->stop_sent = true;
 
     if (asr->pcm_len > 0) {
         int rc = send_audio_chunk(asr, asr->pcm_buf, asr->pcm_len);
+        if (rc != ORB_NET_OK) {
+            /* Keep tail PCM in pcm_buf and leave stop_sent false so caller can retry */
+            return rc;
+        }
         asr->pcm_len = 0;
-        if (rc != ORB_NET_OK) return rc;
     }
 
     const char *stop_msg = svc_asr_rt_stop_payload();
-    return orb_ws_send_text(asr->ws, stop_msg, strlen(stop_msg));
+    int rc = orb_ws_send_text(asr->ws, stop_msg, strlen(stop_msg));
+    if (rc != ORB_NET_OK) {
+        /* Tail was already enqueued (pcm_len == 0); retry will send only session.stop */
+        return rc;
+    }
+    asr->stop_sent = true;
+    return ORB_NET_OK;
 }
 
 void svc_asr_rt_destroy(svc_asr_rt_t *asr)
@@ -365,7 +402,7 @@ void svc_asr_rt_destroy(svc_asr_rt_t *asr)
     if (asr->ws) {
         if (orb_ws_is_connected(asr->ws)) {
             orb_ws_close(asr->ws, 1000, "done");
-            uint64_t wait_end = orb_net_now_ms() + 120;
+            uint64_t wait_end = orb_net_now_ms() + 250;
             while (orb_ws_is_connected(asr->ws) && orb_net_now_ms() < wait_end) {
                 orb_net_sleep_ms(10);
             }

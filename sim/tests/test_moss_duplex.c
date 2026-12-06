@@ -66,6 +66,10 @@ static char              s_last_bot_text[192];
 static int               s_bot_text_pushes = 0;
 static spy_ack_t         s_ack_log[32];
 static int               s_ack_log_count = 0;
+static int               s_chunk_fail_count = 0;
+static int               s_chunk_fail_rc = ORB_NET_ERR_QUEUE_FULL;
+static int               s_stop_fail_count = 0;
+static int               s_stop_fail_rc = ORB_NET_ERR_QUEUE_FULL;
 
 static void reset_spies(void)
 {
@@ -83,6 +87,10 @@ static void reset_spies(void)
     s_bot_text_pushes = 0;
     memset(s_ack_log, 0, sizeof(s_ack_log));
     s_ack_log_count = 0;
+    s_chunk_fail_count = 0;
+    s_chunk_fail_rc = ORB_NET_ERR_QUEUE_FULL;
+    s_stop_fail_count = 0;
+    s_stop_fail_rc = ORB_NET_ERR_QUEUE_FULL;
 }
 
 static void set_state_both(svc_live_state_t st)
@@ -194,6 +202,10 @@ int svc_live_set_mic(svc_live_t *live, bool enabled) { (void)live; (void)enabled
 int svc_live_chunk_played(svc_live_t *live, const char *r, const char *t, const char *c)
 {
     (void)live;
+    if (s_chunk_fail_count > 0) {
+        s_chunk_fail_count--;
+        return s_chunk_fail_rc;
+    }
     if (s_ack_log_count < 32) {
         spy_ack_t *a = &s_ack_log[s_ack_log_count++];
         memset(a, 0, sizeof(*a));
@@ -207,6 +219,10 @@ int svc_live_chunk_played(svc_live_t *live, const char *r, const char *t, const 
 int svc_live_playback_stopped(svc_live_t *live, const char *r, const char *t, uint32_t ms)
 {
     (void)live;
+    if (s_stop_fail_count > 0) {
+        s_stop_fail_count--;
+        return s_stop_fail_rc;
+    }
     if (s_ack_log_count < 32) {
         spy_ack_t *a = &s_ack_log[s_ack_log_count++];
         memset(a, 0, sizeof(*a));
@@ -550,6 +566,83 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
 }
 
+static void test_ack_queue_requeues_and_retries_on_ws_backpressure(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[1600];
+    memset(pcm, 0x12, sizeof(pcm));
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-bp-ack", "1", "speech");
+    orb_moss_live_test_inject_audio_chunk("run-bp-ack", "1", "1", pcm, 1600);
+    orb_moss_live_test_inject_audio_chunk("run-bp-ack", "1", "2", pcm, 1600);
+    s_played_samples = 2400; /* chunk 1 complete + 50 ms of chunk 2 */
+
+    ORB_TEST_EQ_INT(orb_moss_live_test_inject_audio_stop_rc("run-bp-ack", "1"), -1);
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 2);
+
+    /* Inject WS queue-full on first chunk ACK and first two playback.stopped attempts */
+    s_spy_live_state = SVC_LIVE_STATE_READY;
+    s_chunk_fail_count = 1;
+    s_chunk_fail_rc = ORB_NET_ERR_QUEUE_FULL;
+    s_stop_fail_count = 2;
+    s_stop_fail_rc = ORB_NET_ERR_QUEUE_FULL;
+
+    /* Pass 1: chunk 1 fails -> MUST be requeued at head, stats unchanged */
+    orb_moss_live_test_drain_playback_and_acks();
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 2);
+    ORB_TEST_EQ_INT(s_ack_log_count, 0);
+    orb_moss_live_stats_t st;
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.chunks_acked, 0);
+
+    /* Pass 2: chunk 1 succeeds, playback.stopped fails (1/2) -> playback.stopped MUST stay queued */
+    orb_moss_live_test_drain_playback_and_acks();
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 1);
+    ORB_TEST_EQ_INT(s_ack_log_count, 1);
+    ORB_TEST_CHECK(!s_ack_log[0].is_stopped);
+    ORB_TEST_EQ_STR(s_ack_log[0].chunk_id, "1");
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.chunks_acked, 1);
+
+    /* Pass 3: playback.stopped fails (2/2) -> STILL queued */
+    orb_moss_live_test_drain_playback_and_acks();
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 1);
+    ORB_TEST_EQ_INT(s_ack_log_count, 1);
+
+    /* Pass 4: playback.stopped succeeds -> delivered in strict order after chunk 1 */
+    orb_moss_live_test_drain_playback_and_acks();
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 0);
+    ORB_TEST_EQ_INT(s_ack_log_count, 2);
+    ORB_TEST_CHECK(s_ack_log[1].is_stopped);
+    ORB_TEST_EQ_STR(s_ack_log[1].run_id, "run-bp-ack");
+    ORB_TEST_EQ_INT(s_ack_log[1].played_ms, 50);
+
+    /* User tap interrupt under backpressure: playback.stopped MUST survive and send on retry */
+    s_ack_log_count = 0;
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 4000;
+    orb_moss_live_test_inject_audio_started("run-bp-tap", "2", "speech");
+    orb_moss_live_test_inject_audio_chunk("run-bp-tap", "2", "1", pcm, 1600);
+    s_played_samples = 4800; /* 50 ms */
+    s_stop_fail_count = 1;
+    orb_moss_live_test_user_tap_interrupt();
+    ORB_TEST_EQ_INT(s_ack_log_count, 0);
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 1);
+
+    s_spy_live_state = SVC_LIVE_STATE_READY;
+    orb_moss_live_test_drain_playback_and_acks();
+    ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 0);
+    ORB_TEST_EQ_INT(s_ack_log_count, 1);
+    ORB_TEST_CHECK(s_ack_log[0].is_stopped);
+    ORB_TEST_EQ_STR(s_ack_log[0].run_id, "run-bp-tap");
+    ORB_TEST_EQ_INT(s_ack_log[0].played_ms, 50);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -557,5 +650,6 @@ int main(void)
     ORB_TEST_RUN(test_disconnect_conn_gen_cleans_playback_acks_and_subtitles);
     ORB_TEST_RUN(test_rejected_tail_across_speaking_to_ready_boundary);
     ORB_TEST_RUN(test_rejected_speech_stopped_after_playback_end_no_thinking);
+    ORB_TEST_RUN(test_ack_queue_requeues_and_retries_on_ws_backpressure);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }
