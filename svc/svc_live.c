@@ -14,9 +14,10 @@
 #include <pthread.h>
 #endif
 
-#define LIVE_MAX_RUNS         8
-#define LIVE_MAX_HANDLED_CALL 16
-#define LIVE_MAX_PEND_CALL    8
+#define LIVE_MAX_RUNS           8
+#define LIVE_MAX_HANDLED_CALL   16
+#define LIVE_MAX_PEND_CALL      8
+#define LIVE_MAX_REJECTED_TURNS 8
 
 static const char *DEFAULT_PERSONA_NAME = "小圆";
 static const char *DEFAULT_PERSONA_PROMPT =
@@ -62,6 +63,7 @@ struct svc_live {
     uint32_t reply_watchdog_ms;
 
     svc_live_state_t state;
+    uint32_t         conn_gen;
     bool             manual_disconnect;
     bool             tried_saved_session;
     char             session_id[96];
@@ -79,6 +81,16 @@ struct svc_live {
     char     handled_calls[LIVE_MAX_HANDLED_CALL][64];
     size_t   handled_call_pos;
     char     pending_calls[LIVE_MAX_PEND_CALL][64];
+
+    /* Turn-correlated concurrent speech & server-rejection tracking */
+    bool     in_user_speech;
+    bool     speech_during_speaking;
+    bool     speech_barge_in_accepted;
+    bool     speech_done_seen;
+    char     cur_speech_turn[32];
+    char     rejected_turns[LIVE_MAX_REJECTED_TURNS][32];
+    size_t   rejected_turn_pos;
+    uint32_t rejected_anon_pending;
 
     /* Timers (monotonic ms) */
     uint64_t last_ping_ms;
@@ -284,6 +296,54 @@ static bool pop_pending_call(svc_live_t *live, const char *call_id)
     return false;
 }
 
+static const char *extract_turn_id(const cJSON *data)
+{
+    if (!cJSON_IsObject(data)) return "";
+    const cJSON *jtrn = cJSON_GetObjectItemCaseSensitive(data, "turn");
+    if (!cJSON_IsString(jtrn)) {
+        jtrn = cJSON_GetObjectItemCaseSensitive(data, "turn_id");
+    }
+    return (cJSON_IsString(jtrn) && jtrn->valuestring) ? jtrn->valuestring : "";
+}
+
+static bool is_turn_rejected_locked(const svc_live_t *live, const char *turn_id)
+{
+    if (!turn_id || !turn_id[0]) return false;
+    for (size_t i = 0; i < LIVE_MAX_REJECTED_TURNS; i++) {
+        if (live->rejected_turns[i][0] && strcmp(live->rejected_turns[i], turn_id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void mark_turn_rejected_locked(svc_live_t *live, const char *turn_id)
+{
+    if (!turn_id || !turn_id[0]) return;
+    if (is_turn_rejected_locked(live, turn_id)) return;
+    snprintf(live->rejected_turns[live->rejected_turn_pos],
+             sizeof(live->rejected_turns[0]), "%s", turn_id);
+    live->rejected_turn_pos = (live->rejected_turn_pos + 1U) % LIVE_MAX_REJECTED_TURNS;
+}
+
+static void reset_conn_protocol_state_locked(svc_live_t *live)
+{
+    memset(live->runs, 0, sizeof(live->runs));
+    live->active_run_id[0] = '\0';
+    live->active_turn_id[0] = '\0';
+    memset(&live->pending_ctx, 0, sizeof(live->pending_ctx));
+    memset(live->pending_calls, 0, sizeof(live->pending_calls));
+    live->watchdog_armed = false;
+    live->in_user_speech = false;
+    live->speech_during_speaking = false;
+    live->speech_barge_in_accepted = false;
+    live->speech_done_seen = false;
+    live->cur_speech_turn[0] = '\0';
+    memset(live->rejected_turns, 0, sizeof(live->rejected_turns));
+    live->rejected_turn_pos = 0;
+    live->rejected_anon_pending = 0;
+}
+
 static int send_attach_session(svc_live_t *live, bool use_saved_id)
 {
     char sid_copy[96] = {0};
@@ -446,9 +506,38 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
     } else if (strcmp(action, "input.speech.started") == 0 ||
                strcmp(action, "input.speech.stopped") == 0) {
         bool started = (strcmp(action, "input.speech.started") == 0);
+        const char *trn = extract_turn_id(data);
         void (*cb)(bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
+        if (started) {
+            live->in_user_speech = true;
+            live->speech_barge_in_accepted = false;
+            live->speech_done_seen = false;
+            live->speech_during_speaking = (live->state == SVC_LIVE_STATE_SPEAKING);
+            snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
+            if (!live->speech_during_speaking) {
+                /* Fresh speech in READY supersedes any silent server-dropped rejection */
+                live->rejected_anon_pending = 0;
+            }
+        } else {
+            if (trn[0] && !live->cur_speech_turn[0]) {
+                snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
+            }
+            if (live->speech_during_speaking &&
+                live->state == SVC_LIVE_STATE_SPEAKING &&
+                !live->speech_barge_in_accepted) {
+                if (live->cur_speech_turn[0]) {
+                    mark_turn_rejected_locked(live, live->cur_speech_turn);
+                } else if (!live->speech_done_seen) {
+                    live->rejected_anon_pending++;
+                }
+            }
+            live->in_user_speech = false;
+            live->speech_during_speaking = false;
+            live->speech_done_seen = false;
+            live->cur_speech_turn[0] = '\0';
+        }
         cb = live->cbs.on_input_speech;
         ud = live->user_data;
         live_unlock(live);
@@ -551,6 +640,9 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         live_lock(live);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
+        live->speech_barge_in_accepted = true;
+        live->speech_during_speaking = false;
+        live->rejected_anon_pending = 0;
         cb = live->cbs.on_audio_stop;
         ud = live->user_data;
         live_unlock(live);
@@ -578,6 +670,9 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         live_lock(live);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
+        live->speech_barge_in_accepted = true;
+        live->speech_during_speaking = false;
+        live->rejected_anon_pending = 0;
         cb = live->cbs.on_interrupted;
         ud = live->user_data;
         live_unlock(live);
@@ -593,25 +688,41 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             jtxt = cJSON_GetObjectItemCaseSensitive(data, "revised_text");
         }
         const cJSON *jstb = data ? cJSON_GetObjectItemCaseSensitive(data, "stable_text") : NULL;
-        const cJSON *jtrn = data ? cJSON_GetObjectItemCaseSensitive(data, "turn") : NULL;
-        if (!cJSON_IsString(jtrn) && data) {
-            jtrn = cJSON_GetObjectItemCaseSensitive(data, "turn_id");
-        }
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
         const char *stb = (cJSON_IsString(jstb) && jstb->valuestring) ? jstb->valuestring : txt;
-        const char *trn = (cJSON_IsString(jtrn) && jtrn->valuestring) ? jtrn->valuestring : "";
+        const char *trn = extract_turn_id(data);
+        bool rejected = false;
         void (*rev_cb)(const char *, const char *, const char *, void *) = NULL;
+        void (*tr_ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*tr_cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
+        if (trn[0] && is_turn_rejected_locked(live, trn)) {
+            rejected = true;
+        } else if (!live->in_user_speech && live->rejected_anon_pending > 0) {
+            rejected = true;
+            if (trn[0]) {
+                mark_turn_rejected_locked(live, trn);
+                live->rejected_anon_pending--;
+            }
+        } else if (live->in_user_speech && live->speech_during_speaking && trn[0]) {
+            snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
+        }
         rev_cb = live->cbs.on_transcript_revised;
+        tr_ex_cb = live->cbs.on_transcript_ex;
         tr_cb = live->cbs.on_transcript;
         ud = live->user_data;
         live_unlock(live);
-        if (rev_cb) {
-            rev_cb(txt, stb, trn, ud);
-        } else if (tr_cb) {
-            tr_cb(SVC_LIVE_ROLE_USER, txt, stb, false, ud);
+        if (!rejected) {
+            if (rev_cb) {
+                rev_cb(txt, stb, trn, ud);
+            } else if (tr_ex_cb) {
+                tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, false, false, ud);
+            } else if (tr_cb) {
+                tr_cb(SVC_LIVE_ROLE_USER, txt, stb, false, ud);
+            }
+        } else if (tr_ex_cb) {
+            tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, false, true, ud);
         }
     } else if (strcmp(action, "input.transcript.updated") == 0 ||
                strcmp(action, "input.transcript.done") == 0) {
@@ -620,18 +731,50 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const cJSON *jstb = data ? cJSON_GetObjectItemCaseSensitive(data, "stable_text") : NULL;
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
         const char *stb = (cJSON_IsString(jstb) && jstb->valuestring) ? jstb->valuestring : txt;
+        const char *trn = extract_turn_id(data);
+        bool rejected = false;
+        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
-        if (is_final && live->state == SVC_LIVE_STATE_READY) {
-            /* Arm 10s reply watchdog only when not speaking (avoids false timeout on rejected speech) */
+        if (trn[0] && is_turn_rejected_locked(live, trn)) {
+            rejected = true;
+        } else if (!live->in_user_speech && live->rejected_anon_pending > 0) {
+            rejected = true;
+            if (trn[0]) {
+                mark_turn_rejected_locked(live, trn);
+                live->rejected_anon_pending--;
+            } else if (is_final) {
+                live->rejected_anon_pending--;
+            }
+        } else if (is_final && live->state == SVC_LIVE_STATE_SPEAKING && !live->speech_barge_in_accepted) {
+            /* Reverse order: input.transcript.done arrived during SPEAKING without audio.stop */
+            rejected = true;
+            if (trn[0]) {
+                mark_turn_rejected_locked(live, trn);
+                if (live->speech_during_speaking && !live->cur_speech_turn[0]) {
+                    snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
+                }
+            }
+            if (live->in_user_speech) {
+                live->speech_done_seen = true;
+            }
+        } else if (live->in_user_speech && live->speech_during_speaking && trn[0]) {
+            snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
+        }
+
+        if (is_final && !rejected && live->state == SVC_LIVE_STATE_READY) {
+            /* Arm 10s reply watchdog ONLY for accepted user turns in READY */
             live->watchdog_armed = true;
             live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
         }
+        ex_cb = live->cbs.on_transcript_ex;
         cb = live->cbs.on_transcript;
         ud = live->user_data;
         live_unlock(live);
-        if (cb) {
+        if (ex_cb) {
+            ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, is_final, rejected, ud);
+        } else if (cb && !rejected) {
             cb(SVC_LIVE_ROLE_USER, txt, stb, is_final, ud);
         }
     } else if (strcmp(action, "output.transcript.updated") == 0 ||
@@ -639,14 +782,19 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         bool is_final = (strcmp(action, "output.transcript.done") == 0);
         const cJSON *jtxt = data ? cJSON_GetObjectItemCaseSensitive(data, "text") : NULL;
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+        const char *trn = extract_turn_id(data);
+        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
         live->watchdog_armed = false;
+        ex_cb = live->cbs.on_transcript_ex;
         cb = live->cbs.on_transcript;
         ud = live->user_data;
         live_unlock(live);
-        if (cb) {
+        if (ex_cb) {
+            ex_cb(SVC_LIVE_ROLE_BOT, txt, txt, trn, is_final, false, ud);
+        } else if (cb) {
             cb(SVC_LIVE_ROLE_BOT, txt, txt, is_final, ud);
         }
     } else if (strcmp(action, "response.function_call_arguments.done") == 0) {
@@ -842,8 +990,8 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
         case ORB_WS_EVT_CLOSED: {
             svc_live_state_t next_st = SVC_LIVE_STATE_DISCONNECTED;
             live_lock(live);
-            live->watchdog_armed = false;
-            live->pending_ctx.valid = false;
+            live->conn_gen++;
+            reset_conn_protocol_state_locked(live);
             if (!live->manual_disconnect && live->auto_reconnect) {
                 live->reconnect_pending = true;
                 uint32_t delay = live->backoff_ms ? live->backoff_ms : 1000;
@@ -923,26 +1071,35 @@ static int live_open_ws(svc_live_t *live)
     live_lock(live);
     orb_ws_t *old_ws = live->ws;
     live->ws = NULL;
-    memset(live->runs, 0, sizeof(live->runs));
-    live->active_run_id[0] = '\0';
-    live->active_turn_id[0] = '\0';
-    memset(&live->pending_ctx, 0, sizeof(live->pending_ctx));
-    live->watchdog_armed = false;
+    live->conn_gen++;
+    reset_conn_protocol_state_locked(live);
     live_unlock(live);
 
     live_close_and_destroy_ws(old_ws, false);
 
-    char key_buf[256] = {0};
+    /* Keep credential/header buffers off the worker stack (esp. 6 KiB PSRAM stack). */
+    char *key_buf = NULL;
     const char *key = live->api_key_override[0] ? live->api_key_override : NULL;
     if (!key) {
-        if (!orb_net_get_api_key(key_buf, sizeof(key_buf))) {
+        key_buf = (char *)orb_net_calloc(1, 256);
+        if (!key_buf) return ORB_NET_ERR_NOMEM;
+        if (!orb_net_get_api_key(key_buf, 256)) {
+            orb_net_free(key_buf);
             return ORB_NET_ERR_INVALID;
         }
         key = key_buf;
     }
 
-    char auth_val[300];
-    snprintf(auth_val, sizeof(auth_val), "Bearer %s", key);
+    size_t auth_cap = strlen(key) + 16U;
+    char *auth_val = (char *)orb_net_malloc(auth_cap);
+    if (!auth_val) {
+        if (key_buf) {
+            memset(key_buf, 0, 256);
+            orb_net_free(key_buf);
+        }
+        return ORB_NET_ERR_NOMEM;
+    }
+    snprintf(auth_val, auth_cap, "Bearer %s", key);
     orb_http_header_t hdrs[1] = {
         {.name = "Authorization", .value = auth_val},
     };
@@ -962,8 +1119,13 @@ static int live_open_ws(svc_live_t *live)
     live->ws = orb_ws_connect(&wcfg);
     bool ok = (live->ws != NULL);
     live_unlock(live);
-    memset(key_buf, 0, sizeof(key_buf));
-    memset(auth_val, 0, sizeof(auth_val));
+
+    memset(auth_val, 0, auth_cap);
+    orb_net_free(auth_val);
+    if (key_buf) {
+        memset(key_buf, 0, 256);
+        orb_net_free(key_buf);
+    }
 
     if (!ok) {
         set_state(live, SVC_LIVE_STATE_DISCONNECTED);
@@ -989,7 +1151,8 @@ void svc_live_disconnect(svc_live_t *live)
     live_lock(live);
     live->manual_disconnect = true;
     live->reconnect_pending = false;
-    live->watchdog_armed = false;
+    live->conn_gen++;
+    reset_conn_protocol_state_locked(live);
     orb_ws_t *old_ws = live->ws;
     live->ws = NULL;
     live_unlock(live);
@@ -1124,7 +1287,7 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
     char rid_buf[80];
     char tid_buf[32];
     live_lock(live);
-    if (!live->ws) {
+    if (!live->ws || (live->state != SVC_LIVE_STATE_READY && live->state != SVC_LIVE_STATE_SPEAKING)) {
         live_unlock(live);
         return ORB_NET_ERR_CLOSED;
     }
@@ -1179,7 +1342,7 @@ int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
     char rid_buf[80];
     char tid_buf[32];
     live_lock(live);
-    if (!live->ws) {
+    if (!live->ws || (live->state != SVC_LIVE_STATE_READY && live->state != SVC_LIVE_STATE_SPEAKING)) {
         live_unlock(live);
         return ORB_NET_ERR_CLOSED;
     }
@@ -1213,6 +1376,16 @@ svc_live_state_t svc_live_get_state(const svc_live_t *live)
     svc_live_state_t st = m->state;
     live_unlock(m);
     return st;
+}
+
+uint32_t svc_live_get_conn_gen(const svc_live_t *live)
+{
+    if (!live) return 0;
+    svc_live_t *m = (svc_live_t *)live;
+    live_lock(m);
+    uint32_t gen = m->conn_gen;
+    live_unlock(m);
+    return gen;
 }
 
 const char *svc_live_get_session_id(const svc_live_t *live)

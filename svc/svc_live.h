@@ -114,6 +114,17 @@ typedef struct {
 
     /** Optional raw server JSON event hook for diagnostics/redacted logging. */
     void (*on_raw_event)(const char *action, const char *json, size_t len, void *user_data);
+
+    /**
+     * Optional extended transcript callback with turn ID and server-rejection flag.
+     * If non-NULL, invoked instead of `on_transcript` for USER and BOT transcripts.
+     * When `rejected == true`, the transcript belongs to an input turn rejected by
+     * the server during SPEAKING without `response.audio.stop` (including a trailing
+     * `input.transcript.done` arriving after playback finishes and state returns to READY).
+     */
+    void (*on_transcript_ex)(svc_live_role_t role, const char *text,
+                             const char *stable_text, const char *turn_id,
+                             bool is_final, bool rejected, void *user_data);
 } svc_live_callbacks_t;
 
 typedef struct {
@@ -176,8 +187,9 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
 int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
                               const char *turn_id, uint32_t played_audio_ms);
 
-/** Query current state and active session ID. */
+/** Query current state, connection generation, and active session ID. */
 svc_live_state_t svc_live_get_state(const svc_live_t *live);
+uint32_t         svc_live_get_conn_gen(const svc_live_t *live);
 const char      *svc_live_get_session_id(const svc_live_t *live);
 svc_live_emotion_t svc_live_parse_emotion(const char *str);
 const char      *svc_live_emotion_name(svc_live_emotion_t emo);
