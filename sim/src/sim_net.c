@@ -203,6 +203,9 @@ bool orb_net_has_api_key(void)
 
 bool orb_net_clear_api_key(void)
 {
+#ifdef ORB_SIM_WS_TEST_HOOKS
+    bool ok = orb_platform_kv_erase(SIM_API_KEY_KV_NAME);
+#else
     orb_kv_err_t er = orb_platform_kv_erase_ex(SIM_API_KEY_KV_NAME);
     bool ok = (er == ORB_KV_OK || er == ORB_KV_NOT_FOUND);
     if (ok) {
@@ -211,6 +214,7 @@ bool orb_net_clear_api_key(void)
         memset(probe, 0, sizeof(probe));
         ok = (gr == ORB_KV_NOT_FOUND);
     }
+#endif
     if (!ok) {
         return false;
     }

@@ -52,7 +52,7 @@
 7. **恢复出厂**（移交他人前清理个人数据）：**长按 2 秒环形进度确认**，调用 `orb_settings_execute_factory_reset()` 依次执行并校验结果：
    - **先同时闭锁三类写入屏障并递增重置代次**：`orb_reset_barrier_begin()`（冻结全部 Web 变更入口并递增代次）、`orb_meeting_persist_barrier_begin()`（冻结会议纪要持久化）与 `orb_media_write_barrier_begin()`（冻结 `/media` ORBM 写入）；
    - 断开 MOSS / Meeting / Frame 活跃云连接，并等待在途 OTA worker（`orb_ota_quiesce_for_reset()`）、Web 写入者（`orb_reset_barrier_wait_quiesce()`）及 `/media` 写入者（`orb_media_write_barrier_wait_quiesce()`）安全停止或取消后再开始擦除；已通过令牌验证但在途等待外部请求的 Web 请求（如等待 `/v1/models` 返回后再落盘的 `/api/setup/key`）在提交前校验代次，旧代次一律返回 `503` 拒写；
-   - 通过各模块导出的清理 API 与区分 `ORB_KV_NOT_FOUND` / `ORB_KV_ERR_IO` 的 `orb_platform_kv_*_ex()` 接口擦除并复核：API Key（`orb_net_clear_api_key()` + `"moss_api_key"` 核验 `NOT_FOUND`）、Wi-Fi（`orb_net_clear_wifi()`）、电子挂画（`orb_media_wipe_all()`）、会议纪要与 6 个 `mtg_last_*` KV（`orb_meeting_notes_wipe_all()` + 核验 `NOT_FOUND`）、OTA 事务/暂存/备份文件与 `ota_manifest`/`ota_txn`/旧 `ota_txn_*` KV（`orb_ota_factory_reset()`）；
+   - 通过各模块导出的幂等清理 API 与区分 `ORB_KV_NOT_FOUND` / `ORB_KV_ERR_IO` 的 `orb_platform_kv_*_ex()` 接口擦除并复核：API Key（`orb_net_clear_api_key()` 内部已按 `OK / NOT_FOUND` 判成并回读核验 `NOT_FOUND`，设置层不再重复擦 `"moss_api_key"`，仅验证 `!orb_net_has_api_key()`）、Wi-Fi（`orb_net_clear_wifi()`）、电子挂画（`orb_media_wipe_all()`）、会议纪要与 6 个 `mtg_last_*` KV（`orb_meeting_notes_wipe_all()` + 仅回读核验 `NOT_FOUND` 不重复擦）、OTA 事务/暂存/备份文件与 `ota_manifest`/`ota_txn`/旧 `ota_txn_*` KV（`orb_ota_factory_reset()`）；
    - 擦除并复核剩余应用与系统 KV（`pwr_off_s`、`pwr_bright`、`fb_mute`、`hg_min`、`snake_best`、`moss_duplex_tip`），任何 KV I/O 读/删错误均明确计入失败汇总而非误判为空；
    - **汇总全部清理结果通过后**才显示「已重置，正在重启...」并触发重启；若任一步骤失败则释放三个冻结标志（代次保持递增）、显示失败模块汇总（`重置失败: ...`）、不重启并允许长按重试。
 
@@ -69,8 +69,8 @@
 | `/api/ota` | `POST` | 局域网 + 一次性 `X-Orb-Token` | **强制要求 64 位十六进制 `X-Orb-Sha256`**（缺失/非法返回 400）；经统一事务句柄 `orb_ota_stream_*_ex` 流式写 `app` 或 `assets`（带总时限、空闲超时与每片重置检测），并发/待重启锁定返回 `409`，空间不足返回 `507`，重置中返回 `503`，成功轮换 token 并返回一次性 `reboot_token` |
 | `/api/ota/check` | `POST` | 局域网（自定义地址须 `X-Orb-Token`） | 默认/已配置地址支持局域网无令牌检查；**自定义不同 `manifest_url` 必须携带有效令牌且仅允许合规 HTTPS（配置上限 240 B）+ 有界重定向（≤5 跳，单跳 `Location` 上限 2 KiB 放 PSRAM）**；返回含 `ota_protocol_version`；JSON 超限返回 413、畸形/非对象返回 400 |
 | `/api/ota/apply` | `POST` | 局域网 + 一次性 `X-Orb-Token` | 严格 JSON 与协议校验；获取统一 `ONLINE` 独占句柄启动后台在线组合升级任务，轮换主令牌时**立即走统一回调 `on_token_rotated` 刷新屏端二维码**，返回一次性 `reboot_token` |
-| `/api/ota/reboot` | `POST` | 局域网 + `reboot_token` | **先验 `orb_ota_can_reboot()` 并经 `orb_ota_commit_reboot()` 原子切换为 `REBOOTING`**，未完成返回 `409 Conflict` 且不消耗令牌；重置中返回 `503` |
-| `/api/ota/cancel` | `POST` | 局域网 + `reboot_token` 或主令牌 | 显式安全取消 `READY_REBOOT` 事务（调用 `orb_ota_cancel_pending()` 回退启动槽、清事务 blob 与暂存文件、释放所有权回 `NONE`），无待重启事务时返回 `409` |
+| `/api/ota/reboot` | `POST` | 局域网 + `reboot_token` | **先验 `orb_ota_can_reboot()`，经 `orb_ota_commit_reboot()` 延迟提交 NVS 事务与 `esp_ota_set_boot_partition()` 并原子切换为 `REBOOTING`**；未完成返回 `409 Conflict`，提交落盘失败返回 `500` 且均不消耗令牌；重置中返回 `503` |
+| `/api/ota/cancel` | `POST` | 局域网 + `reboot_token` 或主令牌 | 显式安全取消 `READY_REBOOT` 事务（常规路径未触碰 `otadata`，防御路径先确保当前槽 `VALID` 且候选槽在 `otadata` 中失效后再清事务与暂存；若回退写入失败则原样保留事务与暂存并返回失败），无待重启事务时返回 `409` |
 
 - **统一令牌轮换通知**：所有会轮换主令牌的路径（`/api/media`、`/api/setup/key`、`/api/ota`、`/api/ota/apply`、消费主令牌的 `/api/ota/reboot` 及 `orb_web_rotate_token()`）均通过 `on_token_rotated` 回调统一触发 `main.c` 刷新屏端二维码，避免在线升级启动后下载失败导致屏端二维码残留过期令牌。
 
@@ -144,15 +144,36 @@
 - **无持久暂存空间时不原地擦写 `assets` & 回收前复核**：
   - **已选方案 A（保留原字库并返回空间错误 `ORB_OTA_ERR_SPACE` / HTTP `507`）**，彻底移除原地擦写 `mmap` 字库路径。
   - **不选方案 B（新增第二个 2 MB `assets_1` 分区）的理由**：当前 16 MB Flash 分区表仅余 384 KiB 未分配空间，新增 2 MiB `assets_1` 必须将 `media`（FATFS）从 6.5 MiB 压缩至 4.5 MiB（-31%），直接挤压电子挂画与会议纪要容量，且会破坏分区表兼容性。
-  - **低空间零误删会议纪要**：`/media` 空间紧张时，无论是 `POST /api/media` 还是 `assets` OTA，均要求在 PSRAM 内完整预校验整个包并**在回收前再次确认 `free + notes >= required`** 才允许回收最旧纪要；若大文件（> 3 MiB 或 PSRAM 不足）无法预先完整校验或回收总量不足，直接返回 `507` / `ORB_OTA_ERR_SPACE` 且删 **0** 份纪要；回收后落盘失败亦清理临时文件、释放 OTA 锁并保持原字库完整。
+  - **低空间零误删会议纪要（R8 阻塞 2 加固）**：`/media` 空间紧张时，无论是 `POST /api/media` 还是 `assets` OTA，均先在 PSRAM 内完整预校验整个包，并在真正写入与提交阶段采用**两级可恢复回收事务（`orb_notes_reclaim_txn_*`）**：
+    1. **Tier 1（当前剩余空间 `>= payload + 4 KiB`）**：不删任何纪要，先执行 `open → 分块 write → close/fsync → rename/atomic_replace`；仅在提交成功后才回收最旧纪要以补足提交后保留余量（挂画 `32 KiB`、单字库 `64 KiB`、组合 OTA `cur_assets + 96 KiB`）；任一写盘/重命名失败删 **0** 份纪要。
+    2. **Tier 2（当前剩余空间 `< payload + 4 KiB` 但 `free + notes >= required`）**：通过 `orb_notes_reclaim_txn_begin()` 将最小前缀的最旧纪要完整快照至 PSRAM 后再临时移除释放空间；若无法安全完成快照（如超配额/内存不足），直接返回 HTTP `507` / `ORB_OTA_ERR_SPACE` 且删 **0** 份纪要；随后执行 `open → write → close/fsync → rename/atomic_replace`，**仅在提交成功后**调用 `orb_notes_reclaim_txn_commit()` 释放快照并补足保留余量，任一步失败则先删临时文件再调用 `orb_notes_reclaim_txn_rollback()` 原样还原全部被暂移纪要（精确字节内容与原始 `mtime`，若正处于恢复出厂屏障则不还原）。
+
+### 3.3.1 第三轮复验加固（R8）
+
+1. **取消 App OTA 不再暴露已取消镜像（R8 阻塞 1）**：
+   - **ESP-IDF v5.5.5 依据**：在开启 `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y` 时，`components/app_update/esp_ota_ops.c:113–121, 581–596` 中 `esp_ota_set_boot_partition()` 会把目标槽以 `ESP_OTA_IMG_NEW` 写入另一 `otadata` 扇区。若下载完成即提前切槽，取消时再次调用 `esp_ota_set_boot_partition(running)` 会把当前槽写成 `NEW` 而将已取消的候选槽留在另一有效扇区；随后重启时 `components/bootloader_support/src/bootloader_utility.c:398–404, 447–451` 会把当前槽由 `NEW → PENDING_VERIFY`，若此时断电则下次重启标为 `ABORTED` 并选中已取消槽启动。
+   - **修复方案**：`stream_end_locked()` 校验完成后只锁定 `READY_REBOOT` 并在内存中暂存候选分区与待提交事务，**推迟 NVS `ota_txn` 写入与 `esp_ota_set_boot_partition()` 至用户显式确认重启的 `orb_ota_commit_reboot()`**（网页 `POST /api/ota/reboot` 与屏端 `READY_REBOOT` 轻触确认均走该入口；网页端先调用 `orb_ota_commit_reboot()` 成功再消耗 `reboot_token`，落盘失败返回 `500` 可直接重试）。因此 `READY_REBOOT` 期间断电或取消始终保持原运行槽的 `VALID` 扇区不动。
+   - **防御性回退与失败闭环**：若因异常路径启动槽已被切走，`revert_boot_partition_to_running()` 严格按序执行 `esp_ota_set_boot_partition(running)` → `esp_ota_mark_app_valid_cancel_rollback()`（保证当前槽立刻为 `VALID` 而非 `NEW`，对应 `esp_ota_ops.c:912–942`）→ `esp_ota_invalidate_inactive_ota_data_slot()`（擦除已取消候选扇区，对应 `esp_ota_ops.c:1041–1097`）并复核后置条件；若回退写入失败，`orb_ota_cancel_pending()` 与 `orb_ota_factory_reset()` 立即返回 `false`，**绝不清理 `ota_txn` 与暂存文件**。
+   - **模拟器真实双扇区建模**：`sim/src/sim_ota.c` 按 ESP-IDF v5.5.5 语义完整建模双扇区 `otadata[2]`（`ota_seq`、CRC32、`NEW / PENDING_VERIFY / VALID / INVALID / ABORTED`、`bootloader_utility.c` 选择与回滚），覆盖「取消→重启→未确认即断电→再重启」与回退写失败回归。
+2. **无 Key 时恢复出厂幂等化（R8 重要 1）**：
+   - `orb_net_clear_api_key()`（固件 `orb_net_wifi.c` 与模拟器 `sim_net.c`）改为调用 `orb_platform_kv_erase_ex()`，将 `ORB_KV_OK` 与 `ORB_KV_NOT_FOUND` 均视为成功并立即回读 `orb_platform_kv_get_str_ex() == ORB_KV_NOT_FOUND`，仅在 KV I/O 错误时返回 `false`；同时 `orb_platform_kv_erase()` 亦按 `OK || NOT_FOUND` 幂等返回。
+   - `ui/apps/orb_app_settings.c` 删除对 `"moss_api_key"` 的重复擦除、`mtg_last_*` 改为仅回读 `NOT_FOUND`，并在单独「擦除 Key」长按确认页检查返回值；`sim/src/sim_platform.c` 为 KV 增加类型标签（`I32 / STR / BLOB`），对齐 ESP-IDF NVS 的类型隔离语义。
+3. **旧字库三态检查、组合 OTA 强制备份与 NVS 整区擦除保守启动（R8 重要 2）**：
+   - **三态检查**：`inspect_installed_assets_partition()` 与模拟器同构函数拆分为 `ASSETS_INSPECT_VALID`（完好）、`ASSETS_INSPECT_INVALID`（已读通但确认为空/损坏）与 `ASSETS_INSPECT_ERR_CHECK`（找不到分区、Flash 读 I/O 错误或 OOM）。
+   - **强制备份门控**：在线组合 OTA 在下载前、`stream_begin_locked(defer_commit=true)` 与开机应用三处均执行门控——遇 `ASSETS_INSPECT_ERR_CHECK` 一律拒绝组合 OTA；从已正常运行的确认槽发起的组合 OTA 写入 `OTA_TXN_FLAG_REQUIRE_BAK`，开机 `orb_ota_apply_pending_assets_on_boot()` 遇 `ERR_CHECK` 或 `INVALID` 时**禁止跳过备份直接擦写 Flash**，立置失败标志令 `PENDING_VERIFY` 自检失败并回滚至旧槽；单槽单独字库 OTA（`ORB_OTA_TARGET_ASSETS`）仍允许修复空白/损坏的 `assets` 分区。
+   - **NVS 初始化整区擦除故障路径**：按 ESP-IDF v5.5.5 `components/nvs_flash/src/nvs_pagemanager.cpp:131`，全新出厂全 `0xFF` Flash 调用 `nvs_flash_init()` 直接返回 `ESP_OK`（仍走新板首次自动格式化 `/media` 路径）；仅当既有 NVS 满页损坏或版本不兼容返回 `ESP_ERR_NVS_NO_FREE_PAGES` / `ESP_ERR_NVS_NEW_VERSION_FOUND` 时，`firmware/components/orb_hal/orb_hal_platform.c` 才会执行 `nvs_flash_erase()`（且不再 `ESP_ERROR_CHECK` 崩溃，而是返回错误）并锁存 `s_nvs_erased_on_boot = true`（经 `orb_platform_nvs_was_erased_on_boot()` 暴露）。因整区擦除已丢失先前的 `ota_txn` 记录，`orb_ota_apply_pending_assets_on_boot()` 检测到 `nvs_erased == true` 后强制进入**保守启动路径**：
+     - 挂载 `/media` 强制 `allow_format = false`，绝不自动格式化销毁 `/media/.ota_assets_bak.bin`；
+     - **绝不擦写**失去事务校验绑定的 `/media/.ota_assets.bin`；
+     - 若当前处于 `PENDING_VERIFY` 新槽：置位 `s_boot_assets_apply_failed = true`、保留备份并让自检失败触发 Bootloader 回滚回已验证旧槽；
+     - 若当前处于已确认槽或回滚后的旧槽：若在位 `assets` 经检查为 `VALID` 则保持原样并清理残余暂存/备份；若确认为 `INVALID` 且存在 `/media/.ota_assets_bak.bin`，则对该备份执行完整 ORBA 结构与 CRC32 校验后尽力恢复回 Flash（若为 `ERR_CHECK` 则维持保守不动且保留备份）。
 
 ### 3.4 模拟器与实板 OTA 差异
 
 | 维度 | ESP32-S3 实板（`firmware/components/orb_ota/`） | macOS 模拟器（`sim/src/sim_ota.c`） |
 |---|---|---|
 | 镜像头 / ORBA CRC32 / SHA-256 | mbedTLS 真实全量校验 + ORBA 格式/资源版本交叉校验 | 纯 C FIPS 180-4 SHA-256 + 同口径镜像头/ORBA 交叉校验 |
-| 存储与双槽事务 | `esp_ota_*` 写 `ota_0`/`ota_1`；`assets` 经 `/media/.ota_assets.bin` 与备份 `/media/.ota_assets_bak.bin` 按槽应用与回滚恢复 | 内存双槽（`ota_0`/`ota_1`）+ 模拟 `assets` 分区 + 真实 `/media/` 暂存与备份恢复 + 4 处断电故障注入点 |
-| 重启与回滚 | 真实 `esp_restart()` + Bootloader `PENDING_VERIFY` 回滚 + HAL 失败回滚 | `sim_ota_test_simulate_boot()` 完整镜像 Bootloader 回滚与旧版字库恢复逻辑 |
+| 存储、双扇区 `otadata` 与 KV | `esp_ota_*` 真实双扇区 `otadata` + NVS 类型化 KV；`assets` 经 `/media/.ota_assets.bin` 与备份 `/media/.ota_assets_bak.bin` 按槽应用与回滚恢复 | 真实 ESP-IDF v5.5.5 双扇区 `otadata[2]` 模型（`NEW/PENDING_VERIFY/VALID/INVALID/ABORTED`）+ 类型化 KV + 路径级 FS 故障注入（`open/short-write/close-fsync/rename`）+ NVS 擦除与旧字库检查故障注入 |
+| 重启与回滚 | 真实 `esp_restart()` + Bootloader `PENDING_VERIFY` 回滚 + HAL 失败回滚 | `sim_ota_test_simulate_boot()` 完整镜像 Bootloader 双扇区选择/回滚、未确认断电与旧版字库恢复逻辑 |
 
 ---
 
@@ -168,22 +189,22 @@
 
 ## 5. 固件体积与 DIRAM 变化（`idf.py size`）
 
-对比 `p2pre` 第二轮基线（`80142b8`，ESP-IDF v5.5.5，目标 `esp32s3`；当前分支已 rebase 到最新 `p2pre` `1d5267f`，合入 R6 + R7 + R5 全部修复）：
+对比第三轮复验基线 `p2pre`（`32278f8`）、合入 R9 后的 `p2pre`（`cd2194a`）与当前 R8 最终构建（ESP-IDF v5.5.5，目标 `esp32s3`）：
 
-| 指标 | 第二轮基线 `p2pre` (`80142b8`) | 纯 R5（基于 `80142b8`） | R5 最终构建（rebase `p2pre 1d5267f`） | 较 `80142b8` 变化 | 说明 |
+| 指标 | 第三轮基线 `p2pre` (`32278f8`) | 合入 R9 后 `p2pre` (`cd2194a`) | R8 最终构建（rebase `cd2194a`） | 纯 R8 变化（较 `cd2194a`） | 说明 |
 |---|---:|---:|---:|---:|---|
-| `orb_badge.bin` | `2,745,856 B` (`0x29e600`) | `2,756,160 B` (`0x2a0e40`) | `2,759,392 B` (`0x2a1ae0`) | `+13,536 B` (+13.2 KiB; 纯 R5 `+10,304 B`) | 3.5 MiB 分区剩余 `0xde520` (**25% / 910.6 KiB 空闲**) |
-| Total image size | `2,745,739 B` | `2,756,031 B` | `2,759,267 B` | `+13,528 B` | 含 R6+R7+R5 全部修复 |
-| **DIRAM Used** | **`169,879 B` (49.71%)** | **`170,103 B` (49.77%)** | **`170,103 B` (49.77%)** | **`+224 B`** | 剩余 **`171,657 B`** / `341,760 B`（仍低于 50%） |
-| ├ DIRAM `.text` | `117,971 B` (34.52%) | `117,971 B` (34.52%) | `117,971 B` (34.52%) | `0 B` | |
-| ├ DIRAM `.data` | `33,248 B` (9.73%) | `33,264 B` (9.73%) | `33,264 B` (9.73%) | `+16 B` | |
-| ├ DIRAM `.bss` | `17,632 B` (5.16%) | `17,840 B` (5.22%) | `17,840 B` (5.22%) | `+208 B` | 含静态 `orb_reset_barrier` / `orb_media` / `s_online_done_sem` 同步原语 |
-| └ DIRAM `.vectors` | `1,028 B` (0.30%) | `1,028 B` (0.30%) | `1,028 B` (0.30%) | `0 B` | |
-| Flash Code (`.text`) | `2,108,836 B` | `2,117,272 B` | `2,119,948 B` | `+11,112 B` | |
-| Flash Data | `564,612 B` | `566,548 B` | `567,108 B` | `+2,496 B` | |
-| `assets.bin` | `1,465,952 B` | `1,466,032 B` | `1,466,032 B` | `+80 B` | 含 `orb_assets_meta.json`（2 MiB 分区剩余 **30.1%**） |
+| `orb_badge.bin` | `2,759,392 B` (`0x2a1ae0`) | `2,766,272 B` | **`2,772,512 B`** | **`+6,240 B` (+6.1 KiB)** | 3.5 MiB 分区剩余 `897,504 B` (**24.45% 空闲**；较 `32278f8` 合计 `+13,120 B`) |
+| Total image size | `2,759,267 B` | — | `2,772,391 B` | — | 含 R9 + R8 全部修复 |
+| **DIRAM Used** | **`170,103 B` (49.77%)** | **`170,415 B` (49.86%)** | **`170,599 B` (49.92%)** | **`+184 B` (+0.06%)** | 剩余 **`171,161 B`** / `341,760 B`（仍低于 50%） |
+| ├ DIRAM `.text` | `117,971 B` (34.52%) | — | `118,155 B` (34.57%) | — | |
+| ├ DIRAM `.data` | `33,264 B` (9.73%) | — | `33,264 B` (9.73%) | — | |
+| ├ DIRAM `.bss` | `17,840 B` (5.22%) | — | `18,152 B` (5.31%) | — | 新增 `s_pending_txn`（168 B）与状态位 |
+| └ DIRAM `.vectors` | `1,028 B` (0.30%) | — | `1,028 B` (0.30%) | — | |
+| Flash Code (`.text`) | `2,119,948 B` | — | `2,129,944 B` | — | |
+| Flash Data | `567,108 B` | — | `570,068 B` | — | |
+| `assets.bin` | `1,466,032 B` | `1,466,032 B` | **`1,466,032 B`** | **`0 B`** | 含 `orb_assets_meta.json`（2 MiB 分区剩余 **30.1%**） |
 
-- **栈与控件核查**：`orb_ota_worker`（8 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；2 KiB 重定向 URL 缓冲、HTTP TX 3 KiB 缓冲与预校验大缓冲放 PSRAM（`orb_net_malloc` / `>2048 B` 自动进 SPIRAM）；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
+- **栈与控件核查**：`orb_ota_worker`（8 KB）、`orb_ota_chk`（6 KB）、`httpd`（10 KB）均使用**内部 SRAM 栈**以安全访问 Flash / NVS / FATFS；`orb_notes_reclaim_txn_*` 的路径暂存（`note_path_scratch_t`）与纪要内容快照全部分配在 PSRAM（`orb_net_malloc`/`orb_net_calloc`），函数本地栈帧极小；`python3 tools/stack/check_stack_frames.py` 8/8 调用链与 14/14 自测全部通过；仅使用已开启的 LVGL 控件（`ARC` / `FLEX` / `IMAGE` / `LABEL` / `LINE` / `QRCODE`）。
 
 ---
 
@@ -237,3 +258,5 @@
 - [ ] **显示/触控坏启动回滚与探针实测**：注入 `orb_hal_display_init()` 失败验证 `PENDING_VERIFY` 立即触发回滚重启；验证 `/media` 空间不足返回 `507` 且运行中 `mmap` 字库零损伤。
 - [ ] **恢复出厂并发屏障实测**：在会议摘要生成中退出并触发长按 2s 恢复出厂，确认 800 ms 重启前旧纪要绝不复活，且 `ota_manifest`、`hg_min`、`snake_best`、Key/Wi-Fi/挂画/纪要均已清空。
 - [ ] **在线升级失败后二维码刷新实测**：在手机 `/setup` 触发在线升级并人为制造下载失败，验证设备端二维码已随主令牌轮换自动刷新且重扫立即生效。
+- [ ] **R8 取消 OTA 后连续断电实测**：在双槽均含镜像的实板上发起 app/组合 OTA 至 `READY_REBOOT`，取消后再断电复位两次，读取 `otadata` 验证原运行槽维持 `VALID`、已取消候选槽不可被 Bootloader 选中。
+- [ ] **R8 无 Key 恢复出厂与紧空间写盘还原实测**：先单独擦除 API Key 再长按 2 秒恢复出厂，验证不误报失败且正常重启；在 `/media` 接近满载含多份会议纪要时验证挂画/字库上传与异常断电后纪要完整性，以及 NVS 满页擦除后保守启动不误格式化 `/media`。
