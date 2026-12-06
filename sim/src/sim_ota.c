@@ -2748,23 +2748,117 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
 
 /* ---- Boot Recovery, Self-Test & Simulated Reboot ---- */
 
+static bool restore_sim_assets_from_backup_locked(const sim_txn_record_t *txn)
+{
+    if (!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+        return false;
+    }
+    size_t bsz = 0;
+    uint8_t *bbuf = read_media_file_all(ORB_OTA_ASSETS_BACKUP_PATH, &bsz);
+    if (!bbuf || bsz < 20u) {
+        free(bbuf);
+        return false;
+    }
+
+    char expect_bsha[65] = "";
+    bool has_bsha = (txn != NULL) && ((txn->flags & SIM_TXN_FLAG_HAS_BAK) != 0);
+    if (has_bsha) {
+        if (txn->bak_size > 0 && bsz != (size_t)txn->bak_size) {
+            free(bbuf);
+            return false;
+        }
+        sha256_hex(txn->bak_sha, expect_bsha);
+        char got_sha[65] = "";
+        compute_buf_sha256(bbuf, bsz, got_sha);
+        if (strcmp(got_sha, expect_bsha) != 0) {
+            free(bbuf);
+            return false;
+        }
+    }
+
+    uint32_t bfmt = 0, bres = 0, bcrc = 0;
+    char berr[64] = "";
+    bool bvalid = validate_orba_buffer(bbuf, bsz, 0, 0, 0, &bfmt, &bres, &bcrc, berr, sizeof(berr));
+    free(bbuf);
+    if (!bvalid) {
+        return false;
+    }
+
+    return flash_sim_assets_from_file_locked(ORB_OTA_ASSETS_BACKUP_PATH, bcrc,
+                                             has_bsha ? expect_bsha : NULL, true);
+}
+
+/* R10 Blocker 2: Backup file ORB_OTA_ASSETS_BACKUP_PATH may ONLY be removed when
+ * no active OTA transaction or PENDING_VERIFY slot requires it AND installed assets
+ * partition is confirmed ASSETS_INSPECT_VALID (CRC/format/metadata verified). */
+static bool recover_or_cleanup_sim_backup_locked(bool has_cached_ir,
+                                                 assets_inspect_result_t cached_ir,
+                                                 bool *out_restored)
+{
+    if (out_restored) *out_restored = false;
+    if (!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+        return true;
+    }
+
+    assets_inspect_result_t ir = cached_ir;
+    if (!has_cached_ir) {
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cs);
+    }
+
+    if (ir == ASSETS_INSPECT_VALID) {
+        orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+        return true;
+    }
+    if (ir == ASSETS_INSPECT_INVALID) {
+        uint32_t vf = 0, vr = 0, vc = 0;
+        size_t vs = 0;
+        if (restore_sim_assets_from_backup_locked(NULL) &&
+            inspect_sim_assets_partition_locked(&vf, &vr, &vc, &vs) == ASSETS_INSPECT_VALID) {
+            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+            if (out_restored) *out_restored = true;
+            return true;
+        }
+        return false;
+    }
+    return false;
+}
+
 static bool apply_pending_assets_locked(void)
 {
     s_boot_assets_apply_failed = false;
     s_boot_media_mount_failed  = false;
 
-    /* 1. Read OTA transaction blob FIRST before mounting /media so we NEVER
-     *    auto-format away a recovery backup when a transaction, NVS erase, or KV I/O error exists. */
+    const sim_app_slot_t *run = &s_slots[s_running_slot];
+    sim_ota_img_state_t run_ota_st = SIM_OTA_IMG_UNDEFINED;
+    bool is_pending_verify = sim_otadata_get_slot_state_locked(s_running_slot, &run_ota_st) &&
+                             (run_ota_st == SIM_OTA_IMG_PENDING_VERIFY);
+
+    /* 1. Read OTA transaction blob and check installed assets FIRST before mounting /media
+     *    so we NEVER auto-format away a rollback backup when a transaction, NVS erase,
+     *    KV I/O error, PENDING_VERIFY, or invalid/unreadable assets partition exists. */
     const bool nvs_erased = orb_platform_nvs_was_erased_on_boot();
     bool kv_io_err = false;
     sim_txn_record_t txn;
     bool has_txn = txn_load(&txn, &kv_io_err);
     sim_txn_state_t txn_st = has_txn ? (sim_txn_state_t)txn.state : SIM_TXN_NONE;
 
-    bool allow_format = (!nvs_erased && !kv_io_err && (!has_txn || txn_st == SIM_TXN_NONE));
+    bool have_cur_assets_ir = false;
+    assets_inspect_result_t cur_assets_ir = ASSETS_INSPECT_ERR_CHECK;
+    bool allow_format = false;
+    if (!nvs_erased && !kv_io_err && !is_pending_verify &&
+        (!has_txn || txn_st == SIM_TXN_NONE)) {
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        cur_assets_ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cs);
+        have_cur_assets_ir = true;
+        allow_format = (cur_assets_ir == ASSETS_INSPECT_VALID);
+    }
+
     if (!orb_platform_fs_init_with_policy(allow_format)) {
         s_boot_media_mount_failed = true;
-        if (nvs_erased || kv_io_err || txn_st != SIM_TXN_NONE) {
+        if (nvs_erased || kv_io_err || is_pending_verify || txn_st != SIM_TXN_NONE) {
             s_boot_assets_apply_failed = true;
         }
         return false;
@@ -2778,56 +2872,26 @@ static bool apply_pending_assets_locked(void)
     (void)orb_platform_fs_remove(SIM_OTA_STAGE_TMP);
     (void)orb_platform_fs_remove(SIM_OTA_BACKUP_TMP);
 
-    const sim_app_slot_t *run = &s_slots[s_running_slot];
-    sim_ota_img_state_t run_ota_st = SIM_OTA_IMG_UNDEFINED;
-    bool is_pending_verify = sim_otadata_get_slot_state_locked(s_running_slot, &run_ota_st) &&
-                             (run_ota_st == SIM_OTA_IMG_PENDING_VERIFY);
-
-    /* Conservative boot path when NVS had to be erased during boot init:
-     *   - Prior ota_txn record was lost; NEVER flash unverified staged assets.
-     *   - On PENDING_VERIFY slot: leave assets untouched, preserve backup, fail self-test.
-     *   - On confirmed/rolled-back slot: keep valid assets; only restore CRC32-validated
-     *     backup if installed assets are confirmed INVALID. */
-    if (nvs_erased) {
+    /* No active OTA transaction (including after an NVS erase on this OR an earlier boot):
+     *   - On PENDING_VERIFY slot: NEVER delete backup until self-test confirms valid;
+     *     if NVS was erased on this boot, fail self-test so Bootloader rolls back.
+     *   - On confirmed/rolled-back slot: discard uncommitted stage file, then inspect
+     *     installed assets BEFORE touching backup (restore if INVALID, keep if ERR_CHECK). */
+    if (nvs_erased || txn_st == SIM_TXN_NONE) {
         if (is_pending_verify) {
-            s_boot_assets_apply_failed = true;
-            return false;
-        }
-        uint32_t cf = 0, cr = 0, cc = 0;
-        size_t cs = 0;
-        assets_inspect_result_t ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cs);
-        if (ir == ASSETS_INSPECT_VALID) {
-            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-            return false;
-        }
-        if (ir == ASSETS_INSPECT_INVALID && orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
-            size_t bsz = 0;
-            uint8_t *bbuf = read_media_file_all(ORB_OTA_ASSETS_BACKUP_PATH, &bsz);
-            if (bbuf) {
-                uint32_t bfmt = 0, bres = 0, bcrc = 0;
-                char berr[64] = "";
-                bool bvalid = validate_orba_buffer(bbuf, bsz, 0, 0, 0,
-                                                   &bfmt, &bres, &bcrc, berr, sizeof(berr));
-                free(bbuf);
-                if (bvalid && flash_sim_assets_from_file_locked(ORB_OTA_ASSETS_BACKUP_PATH, bcrc, NULL, true)) {
-                    orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-                    orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-                    return true;
-                }
+            if (nvs_erased) {
+                s_boot_assets_apply_failed = true;
+            } else if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
+                orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             }
+            return false;
         }
-        return false;
-    }
-
-    if (txn_st == SIM_TXN_NONE) {
         if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
         }
-        if (orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-        }
-        return false;
+        bool restored = false;
+        (void)recover_or_cleanup_sim_backup_locked(have_cur_assets_ir, cur_assets_ir, &restored);
+        return restored;
     }
 
     bool on_target_slot = (strcmp(run->label, txn.target_slot) == 0);
@@ -2836,17 +2900,18 @@ static bool apply_pending_assets_locked(void)
     if (!on_target_slot) {
         if (txn_st == SIM_TXN_COMMITTED) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
-            return false;
+            bool restored = false;
+            if (!is_pending_verify) {
+                (void)recover_or_cleanup_sim_backup_locked(false, ASSETS_INSPECT_ERR_CHECK, &restored);
+            }
+            return restored;
         }
         /* Rolled back to previous slot while assets were being/had been overwritten -> restore backup */
-        char expect_bsha[65] = "";
-        bool has_bsha = ((txn.flags & SIM_TXN_FLAG_HAS_BAK) != 0);
-        if (has_bsha) sha256_hex(txn.bak_sha, expect_bsha);
-        if (orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH) &&
-            flash_sim_assets_from_file_locked(ORB_OTA_ASSETS_BACKUP_PATH, 0u,
-                                              has_bsha ? expect_bsha : NULL, true)) {
+        uint32_t vf = 0, vr = 0, vc = 0;
+        size_t vs = 0;
+        if (restore_sim_assets_from_backup_locked(&txn) &&
+            inspect_sim_assets_partition_locked(&vf, &vr, &vc, &vs) == ASSETS_INSPECT_VALID) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
@@ -2858,8 +2923,11 @@ static bool apply_pending_assets_locked(void)
     if (txn_st == SIM_TXN_APPLIED_PEND_OK) {
         if (!is_pending_verify) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-            (void)clear_txn_kv_checked();
+            bool restored = false;
+            if (recover_or_cleanup_sim_backup_locked(false, ASSETS_INSPECT_ERR_CHECK, &restored)) {
+                (void)clear_txn_kv_checked();
+            }
+            return restored;
         }
         return false;
     }
@@ -3075,7 +3143,13 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
         s_status.pending_verify = false;
         if (orb_platform_fs_is_ready()) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+            if (orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+                uint32_t cf = 0, cr = 0, cc = 0;
+                size_t cs = 0;
+                if (inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cs) == ASSETS_INSPECT_VALID) {
+                    orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+                }
+            }
         }
         (void)clear_txn_kv_checked();
         pthread_mutex_unlock(&s_mu);

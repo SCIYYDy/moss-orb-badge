@@ -1496,25 +1496,95 @@ static bool restore_assets_from_backup_on_boot(const ota_txn_record_t *txn)
     return true;
 }
 
+/* R10 Blocker 2: Backup file ORB_OTA_ASSETS_BACKUP_PATH may ONLY be removed when
+ * no active OTA transaction or PENDING_VERIFY slot requires it AND installed assets
+ * partition is confirmed ASSETS_INSPECT_VALID (CRC/format/metadata verified).
+ * If installed assets are INVALID, recover from backup first and remove only after
+ * readback confirms VALID; if inspection fails (ERR_CHECK) or restore fails, KEEP backup. */
+static bool recover_or_cleanup_backup_on_boot(bool has_cached_ir,
+                                              assets_inspect_result_t cached_ir,
+                                              bool *out_restored)
+{
+    if (out_restored) *out_restored = false;
+    if (!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+        return true;
+    }
+
+    assets_inspect_result_t ir = cached_ir;
+    if (!has_cached_ir) {
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        ir = inspect_installed_assets_partition(&cf, &cr, &cc, &cs);
+    }
+
+    if (ir == ASSETS_INSPECT_VALID) {
+        orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+        return true;
+    }
+    if (ir == ASSETS_INSPECT_INVALID) {
+        ESP_LOGW(TAG, "Installed assets invalid on boot with backup present; attempting recovery from %s",
+                 ORB_OTA_ASSETS_BACKUP_PATH);
+        uint32_t vf = 0, vr = 0, vc = 0;
+        size_t vs = 0;
+        if (restore_assets_from_backup_on_boot(NULL) &&
+            inspect_installed_assets_partition(&vf, &vr, &vc, &vs) == ASSETS_INSPECT_VALID) {
+            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+            if (out_restored) *out_restored = true;
+            return true;
+        }
+        ESP_LOGE(TAG, "Assets recovery from backup failed; preserving %s for future boot",
+                 ORB_OTA_ASSETS_BACKUP_PATH);
+        return false;
+    }
+
+    ESP_LOGW(TAG, "Installed assets check failed on boot (ERR_CHECK); preserving %s",
+             ORB_OTA_ASSETS_BACKUP_PATH);
+    return false;
+}
+
 bool orb_ota_apply_pending_assets_on_boot(void)
 {
     s_boot_assets_apply_failed = false;
     s_boot_media_mount_failed  = false;
 
-    /* 1. Read OTA transaction from NVS FIRST before touching /media so we NEVER
-     *    auto-format away a rollback backup when recovery, NVS erase, or NVS I/O error exists. */
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    const char *run_slot = running ? running->label : "";
+    bool is_pending_verify = false;
+    if (running) {
+        esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+        if (esp_ota_get_state_partition(running, &st) == ESP_OK &&
+            st == ESP_OTA_IMG_PENDING_VERIFY) {
+            is_pending_verify = true;
+        }
+    }
+
+    /* 1. Read OTA transaction from NVS and check installed assets BEFORE mounting /media so
+     *    we NEVER auto-format away a rollback backup when recovery, NVS erase, KV I/O error,
+     *    PENDING_VERIFY, or an invalid/unreadable assets partition exists (independent of
+     *    the one-boot s_nvs_erased_on_boot latch). */
     const bool nvs_erased = orb_platform_nvs_was_erased_on_boot();
     bool kv_io_err = false;
     ota_txn_record_t txn;
     bool has_txn = txn_load(&txn, &kv_io_err);
     ota_txn_state_t txn_st = has_txn ? (ota_txn_state_t)txn.state : OTA_TXN_NONE;
 
-    bool allow_format = (!nvs_erased && !kv_io_err && (!has_txn || txn_st == OTA_TXN_NONE));
+    bool have_cur_assets_ir = false;
+    assets_inspect_result_t cur_assets_ir = ASSETS_INSPECT_ERR_CHECK;
+    bool allow_format = false;
+    if (!nvs_erased && !kv_io_err && !is_pending_verify &&
+        (!has_txn || txn_st == OTA_TXN_NONE)) {
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        cur_assets_ir = inspect_installed_assets_partition(&cf, &cr, &cc, &cs);
+        have_cur_assets_ir = true;
+        allow_format = (cur_assets_ir == ASSETS_INSPECT_VALID);
+    }
+
     if (!orb_platform_fs_init_with_policy(allow_format)) {
         ESP_LOGE(TAG, "/media mount failed on boot (allow_format=%d, nvs_erased=%d, txn_st=%d, kv_io_err=%d)",
                  (int)allow_format, (int)nvs_erased, (int)txn_st, (int)kv_io_err);
         s_boot_media_mount_failed = true;
-        if (nvs_erased || kv_io_err || txn_st != OTA_TXN_NONE) {
+        if (nvs_erased || kv_io_err || is_pending_verify || txn_st != OTA_TXN_NONE) {
             s_boot_assets_apply_failed = true;
         }
         return false;
@@ -1530,58 +1600,31 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     (void)orb_platform_fs_remove(OTA_ASSETS_STAGE_TMP);
     (void)orb_platform_fs_remove(OTA_ASSETS_BACKUP_TMP);
 
-    const esp_partition_t *running = esp_ota_get_running_partition();
-    const char *run_slot = running ? running->label : "";
-    bool is_pending_verify = false;
-    if (running) {
-        esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
-        if (esp_ota_get_state_partition(running, &st) == ESP_OK &&
-            st == ESP_OTA_IMG_PENDING_VERIFY) {
-            is_pending_verify = true;
-        }
-    }
-
-    /* Conservative boot path when NVS had to be erased during orb_hal_init():
-     *   - Prior ota_txn record was lost; NEVER flash unverified staged assets.
-     *   - If on PENDING_VERIFY slot: leave assets untouched, preserve backup, and
-     *     fail self-test so Bootloader rolls back cleanly to the confirmed slot.
-     *   - If on confirmed/rolled-back slot: preserve valid installed assets; only
-     *     restore from CRC32-validated backup if installed assets are confirmed INVALID. */
-    if (nvs_erased) {
-        ESP_LOGW(TAG, "NVS was erased on boot (slot=%s, pending_verify=%d); entering conservative recovery",
-                 run_slot, (int)is_pending_verify);
+    /* No active OTA transaction (including after an NVS erase on this OR an earlier boot):
+     *   - On PENDING_VERIFY slot: NEVER delete any backup until self-test confirms valid;
+     *     if NVS was erased on this boot, fail self-test so Bootloader rolls back cleanly.
+     *   - On confirmed/rolled-back slot: discard uncommitted stage file, then inspect
+     *     installed assets BEFORE touching backup — only delete backup once installed
+     *     assets are confirmed VALID (restoring from backup if INVALID, keeping if ERR_CHECK). */
+    if (nvs_erased || txn_st == OTA_TXN_NONE) {
         if (is_pending_verify) {
-            s_boot_assets_apply_failed = true;
-            return false;
-        }
-        uint32_t cf = 0, cr = 0, cc = 0;
-        size_t cs = 0;
-        assets_inspect_result_t ir = inspect_installed_assets_partition(&cf, &cr, &cc, &cs);
-        if (ir == ASSETS_INSPECT_VALID) {
-            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-            return false;
-        }
-        if (ir == ASSETS_INSPECT_INVALID && orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
-            if (restore_assets_from_backup_on_boot(NULL)) {
+            if (nvs_erased) {
+                ESP_LOGW(TAG, "NVS was erased on PENDING_VERIFY boot (slot=%s); preserving backup and failing self-test",
+                         run_slot);
+                s_boot_assets_apply_failed = true;
+            } else if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
+                ESP_LOGW(TAG, "Removing uncommitted %s", ORB_OTA_ASSETS_STAGE_PATH);
                 orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-                orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-                return true;
             }
+            return false;
         }
-        return false;
-    }
-
-    if (txn_st == OTA_TXN_NONE) {
-        /* Discard any uncommitted/orphaned staged files left by an interrupted download */
         if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
             ESP_LOGW(TAG, "Removing uncommitted %s", ORB_OTA_ASSETS_STAGE_PATH);
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
         }
-        if (orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-        }
-        return false;
+        bool restored = false;
+        (void)recover_or_cleanup_backup_on_boot(have_cur_assets_ir, cur_assets_ir, &restored);
+        return restored;
     }
 
     bool on_target_slot = (run_slot[0] != '\0' && strcmp(run_slot, txn.target_slot) == 0);
@@ -1590,19 +1633,25 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     /* Case 1: Booted into a DIFFERENT slot than txn.target_slot (never switched OR rolled back!) */
     if (!on_target_slot) {
         if (txn_st == OTA_TXN_COMMITTED) {
-            /* New slot never persisted APPLYING -> assets partition was never modified */
+            /* New slot never persisted APPLYING -> discard unapplied stage, verify assets before removing any backup */
             ESP_LOGW(TAG, "Booted in %s (txn target=%s, state=COMMITTED); discarding unapplied staged assets",
                      run_slot, txn.target_slot);
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
-            return false;
+            bool restored = false;
+            if (!is_pending_verify) {
+                (void)recover_or_cleanup_backup_on_boot(false, ASSETS_INSPECT_ERR_CHECK, &restored);
+            }
+            return restored;
         }
 
         /* txn_st == APPLYING or APPLIED_PEND_OK while running old slot -> RESTORE backup! */
         ESP_LOGW(TAG, "Detected rollback to %s (txn target=%s, state=%d); restoring previous assets",
                  run_slot, txn.target_slot, (int)txn_st);
-        if (restore_assets_from_backup_on_boot(&txn)) {
+        uint32_t vf = 0, vr = 0, vc = 0;
+        size_t vs = 0;
+        if (restore_assets_from_backup_on_boot(&txn) &&
+            inspect_installed_assets_partition(&vf, &vr, &vc, &vs) == ASSETS_INSPECT_VALID) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
             (void)clear_txn_kv_checked();
@@ -1623,10 +1672,13 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     /* Case 2: Running on target_slot and assets were already applied */
     if (txn_st == OTA_TXN_APPLIED_PEND_OK) {
         if (!is_pending_verify) {
-            /* App was already confirmed valid before cleanup completed */
+            /* App was already confirmed valid before cleanup completed; verify assets before deleting backup */
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
-            (void)clear_txn_kv_checked();
+            bool restored = false;
+            if (recover_or_cleanup_backup_on_boot(false, ASSETS_INSPECT_ERR_CHECK, &restored)) {
+                (void)clear_txn_kv_checked();
+            }
+            return restored;
         }
         return false;
     }
@@ -3412,10 +3464,16 @@ bool orb_ota_run_boot_self_test(const orb_ota_self_test_t *checks)
             s_status.pending_verify = false;
             unlock_ota();
 
-            /* Finalize slot-bound OTA transaction & delete rollback backup now that app is confirmed */
+            /* Finalize slot-bound OTA transaction & delete rollback backup ONLY if current assets are confirmed valid */
             if (orb_platform_fs_is_ready()) {
                 (void)orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
-                (void)orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+                if (orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+                    uint32_t cf = 0, cr = 0, cc = 0;
+                    size_t cs = 0;
+                    if (inspect_installed_assets_partition(&cf, &cr, &cc, &cs) == ASSETS_INSPECT_VALID) {
+                        (void)orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+                    }
+                }
             }
             (void)clear_txn_kv_checked();
 

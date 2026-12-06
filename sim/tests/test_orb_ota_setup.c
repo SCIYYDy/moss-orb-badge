@@ -3275,6 +3275,121 @@ static void test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase
     printf("[PASS] test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase\n");
 }
 
+/* ---- R10 Blocker 2: NVS Erase + /media Unavailable -> Next Boot Must Not Delete Backup ---- */
+
+static void test_r10_blocker2_nvs_erase_next_boot_recovers_backup(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    sim_fs_set_write_fail(false);
+    sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    sim_kv_test_set_nvs_erased_on_boot(false);
+    sim_ota_test_set_assets_inspect_fault(0);
+    sim_ota_test_set_otadata_write_fail(false);
+    orb_reset_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_media_write_barrier_end();
+
+    size_t as_v1_len = 0, as_v2_len = 0;
+    uint32_t as_v1_crc = 0, as_v2_crc = 0;
+    uint8_t *as_v1 = make_fake_orba_assets_ex(1u, 1u, true, 1024u, 0x29u, &as_v1_len, &as_v1_crc);
+    uint8_t *as_v2 = make_fake_orba_assets_ex(1u, 2u, true, 1024u, 0x3Au, &as_v2_len, &as_v2_crc);
+    size_t app_len = 4096u;
+    uint8_t *app_v2 = make_fake_esp32s3_app("v2.10.0-r10b2", app_len, 0x8Bu);
+    char app_sha[65], as_v2_sha[65];
+    test_sha256_hex(app_v2, app_len, app_sha);
+    test_sha256_hex(as_v2, as_v2_len, as_v2_sha);
+
+    mock_cloud_t mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.app_bin = app_v2; mc.app_len = app_len;
+    mc.assets_bin = as_v1; mc.assets_len = as_v1_len;
+    mc.assets_v2_bin = as_v2; mc.assets_v2_len = as_v2_len;
+    mock_cloud_start(&mc);
+    snprintf(mc.manifest_v2_json, sizeof(mc.manifest_v2_json),
+             "{\"schema_version\":1,\"ota_protocol_version\":2,\"version\":\"v2.10.0-r10b2\","
+             "\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"format_version\":1,\"resource_version\":2,"
+             "\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, as_v2_len, as_v2_sha, (unsigned)as_v2_crc);
+
+    char murl[256], err[96];
+    snprintf(murl, sizeof(murl), "http://127.0.0.1:%u/manifest_v2.json", (unsigned)mc.port);
+
+    orb_ota_status_t ost;
+    uint32_t fmt = 0, res = 0, crc = 0;
+
+    /* 1. Start on ota_0 (v1), complete combo OTA (v2) to READY_REBOOT, commit reboot */
+    sim_ota_test_reset("v1.0.0-r10b2", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+
+    /* 2. Boot 1 (ota_1 PENDING_VERIFY): mid-flash power cut leaves torn assets + backup */
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_ota_test_inspect_assets_partition(&fmt, &res, &crc));
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 3. Boot 2 (rolls back to ota_0 VALID): NVS rebuilt (ota_txn wiped!) AND /media unavailable */
+    sim_kv_test_set_nvs_erased_on_boot(true);
+    sim_fs_set_available(false);
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_fs_get_last_allow_format());
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r10b2") == 0);
+    CHECK(!sim_ota_test_inspect_assets_partition(&fmt, &res, &crc));
+
+    /* Clear one-boot NVS-erased flag (subsequent normal boots have nvs_erased=false & no ota_txn) */
+    sim_kv_test_set_nvs_erased_on_boot(false);
+
+    /* 4a. Boot 3a (/media STILL unavailable): MUST NOT allow auto-format while assets are invalid! */
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_fs_get_last_allow_format());
+
+    /* 4b. Boot 3b (/media recovers, assets inspection returns ERR_CHECK):
+     *     MUST preserve backup (NEVER delete when validity cannot be confirmed)! */
+    sim_fs_set_available(true);
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+    sim_ota_test_set_assets_inspect_fault(1);
+    sim_ota_test_simulate_boot();
+    sim_ota_test_set_assets_inspect_fault(0);
+    CHECK(!sim_fs_get_last_allow_format());
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 4c. Boot 3c (/media available, assets INVALID, restore fails mid-flash):
+     *     MUST preserve backup for next boot retry! */
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_RESTORE);
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_fs_get_last_allow_format());
+    CHECK(!sim_ota_test_inspect_assets_partition(&fmt, &res, &crc));
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 4d. Boot 3d (Exact reviewer repro: /media recovered, nvs_erased=false, no ota_txn):
+     *     MUST restore valid v1 assets from backup, and ONLY THEN remove backup! */
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_fs_get_last_allow_format());
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r10b2") == 0);
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 4e. Boot 4 (Normal healthy boot: valid assets, no txn, !nvs_erased, !pending_verify):
+     *     Blank-board auto-format policy remains permitted. */
+    sim_ota_test_simulate_boot();
+    CHECK(sim_fs_get_last_allow_format());
+
+    mock_cloud_stop(&mc);
+    free(as_v1); free(as_v2); free(app_v2);
+
+    s_passed++;
+    printf("[PASS] test_r10_blocker2_nvs_erase_next_boot_recovers_backup\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3318,6 +3433,7 @@ int main(void)
     test_r10_blocker1_persistent_fault_preserves_notes();
     test_r8_important1_factory_reset_without_key_idempotent();
     test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase();
+    test_r10_blocker2_nvs_erase_next_boot_recovers_backup();
 
     orb_net_deinit();
     sim_platform_shutdown();
