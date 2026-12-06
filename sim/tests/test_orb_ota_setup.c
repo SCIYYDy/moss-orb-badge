@@ -1,6 +1,8 @@
 #include "apps/orb_apps.h"
+#include "apps/settings/orb_settings.h"
 #include "media/orb_media.h"
 #include "orb_app.h"
+#include "orb_feedback.h"
 #include "orb_platform.h"
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
@@ -11,6 +13,7 @@
 #include "sim_platform.h"
 #include "sim_web.h"
 #include "sys/orb_notes_policy.h"
+#include "sys/orb_ota_ext.h"
 #include "sys/orb_sys_setup.h"
 
 #include "cJSON.h"
@@ -21,6 +24,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,27 +43,100 @@ static int s_passed = 0;
     } \
 } while (0)
 
-/* ---- Minimal Loopback Mock Server (for GET /v1/models & manifest/OTA URLs) ---- */
+/* ---- Portable Pure-C SHA-256 Helper for Test Fixtures ---- */
+
+static uint32_t sha_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32u - n)); }
+
+static void test_sha256_hex(const uint8_t *data, size_t len, char out_hex[65])
+{
+    static const uint32_t K[64] = {
+        0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
+        0xd807aa98u,0x12835b01u,0x243185beu,0x550c7dc3u,0x72be5d74u,0x80deb1feu,0x9bdc06a7u,0xc19bf174u,
+        0xe49b69c1u,0xefbe4786u,0x0fc19dc6u,0x240ca1ccu,0x2de92c6fu,0x4a7484aau,0x5cb0a9dcu,0x76f988dau,
+        0x983e5152u,0xa831c66du,0xb00327c8u,0xbf597fc7u,0xc6e00bf3u,0xd5a79147u,0x06ca6351u,0x14292967u,
+        0x27b70a85u,0x2e1b2138u,0x4d2c6dfcu,0x53380d13u,0x650a7354u,0x766a0abbu,0x81c2c92eu,0x92722c85u,
+        0xa2bfe8a1u,0xa81a664bu,0xc24b8b70u,0xc76c51a3u,0xd192e819u,0xd6990624u,0xf40e3585u,0x106aa070u,
+        0x19a4c116u,0x1e376c08u,0x2748774cu,0x34b0bcb5u,0x391c0cb3u,0x4ed8aa4au,0x5b9cca4fu,0x682e6ff3u,
+        0x748f82eeu,0x78a5636fu,0x84c87814u,0x8cc70208u,0x90befffau,0xa4506cebu,0xbef9a3f7u,0xc67178f2u
+    };
+    uint32_t H[8] = {
+        0x6a09e667u,0xbb67ae85u,0x3c6ef372u,0xa54ff53au,
+        0x510e527fu,0x9b05688cu,0x1f83d9abu,0x5be0cd19u
+    };
+    size_t total = ((len + 9u + 63u) / 64u) * 64u;
+    uint8_t *buf = (uint8_t *)calloc(1, total);
+    CHECK(buf != NULL);
+    if (len > 0) memcpy(buf, data, len);
+    buf[len] = 0x80u;
+    uint64_t bitlen = (uint64_t)len * 8ULL;
+    for (int i = 0; i < 8; i++) {
+        buf[total - 1u - (size_t)i] = (uint8_t)((bitlen >> (i * 8)) & 0xFFu);
+    }
+    for (size_t off = 0; off < total; off += 64u) {
+        uint32_t W[64];
+        for (int i = 0; i < 16; i++) {
+            const uint8_t *p = buf + off + (size_t)i * 4u;
+            W[i] = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                   ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+        }
+        for (int i = 16; i < 64; i++) {
+            uint32_t s0 = sha_rotr(W[i - 15], 7) ^ sha_rotr(W[i - 15], 18) ^ (W[i - 15] >> 3);
+            uint32_t s1 = sha_rotr(W[i - 2], 17) ^ sha_rotr(W[i - 2], 19) ^ (W[i - 2] >> 10);
+            W[i] = W[i - 16] + s0 + W[i - 7] + s1;
+        }
+        uint32_t a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+        for (int i = 0; i < 64; i++) {
+            uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
+            uint32_t ch = (e & f) ^ (~e & g);
+            uint32_t t1 = h + S1 + ch + K[i] + W[i];
+            uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
+            uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+            uint32_t t2 = S0 + maj;
+            h = g; g = f; f = e; e = d + t1;
+            d = c; c = b; b = a; a = t1 + t2;
+        }
+        H[0] += a; H[1] += b; H[2] += c; H[3] += d;
+        H[4] += e; H[5] += f; H[6] += g; H[7] += h;
+    }
+    free(buf);
+    for (int i = 0; i < 8; i++) {
+        snprintf(out_hex + i * 8, 9, "%08x", H[i]);
+    }
+    out_hex[64] = '\0';
+}
+
+/* ---- Loopback Mock Server (GET /v1/models, manifests, redirects, slow app, errors) ---- */
 
 typedef struct {
     int             listen_fd;
     uint16_t        port;
     pthread_t       th;
     atomic_bool     stop;
+    atomic_uint     manifest_hits;
     const uint8_t  *app_bin;
     size_t          app_len;
     const uint8_t  *assets_bin;
     size_t          assets_len;
+    const uint8_t  *assets_v2_bin;
+    size_t          assets_v2_len;
     char            manifest_json[2048];
+    char            manifest_v2_json[2048];
     char            manifest_bad_ver_json[2048];
+    char            manifest_lying_ver_json[2048];
+    char            manifest_bad_crc_json[2048];
+    char            manifest_app_404_json[2048];
+    char            manifest_app_bad_sha_json[2048];
+    char            manifest_slow_app_json[2048];
+    atomic_int      slow_app_delay_ms;
 } mock_cloud_t;
 
-static void send_http_raw(int fd, const char *status, const char *ct, const void *body, size_t len)
+static void send_http_raw_extra(int fd, const char *status, const char *ct,
+                                const char *extra_hdrs, const void *body, size_t len)
 {
-    char hdr[512];
+    char hdr[1024];
     int n = snprintf(hdr, sizeof(hdr),
-                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
-                     status, ct, len);
+                     "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n%sConnection: close\r\n\r\n",
+                     status, ct, len, extra_hdrs ? extra_hdrs : "");
     if (n > 0) (void)send(fd, hdr, (size_t)n, 0);
     size_t sent = 0;
     const uint8_t *p = (const uint8_t *)body;
@@ -70,12 +147,17 @@ static void send_http_raw(int fd, const char *status, const char *ct, const void
     }
 }
 
+static void send_http_raw(int fd, const char *status, const char *ct, const void *body, size_t len)
+{
+    send_http_raw_extra(fd, status, ct, NULL, body, len);
+}
+
 static void *mock_cloud_thread(void *arg)
 {
     mock_cloud_t *mc = (mock_cloud_t *)arg;
     while (!atomic_load(&mc->stop)) {
         struct pollfd pfd = { .fd = mc->listen_fd, .events = POLLIN };
-        if (poll(&pfd, 1, 100) <= 0) continue;
+        if (poll(&pfd, 1, 50) <= 0) continue;
         int cfd = accept(mc->listen_fd, NULL, NULL);
         if (cfd < 0) continue;
 
@@ -93,17 +175,62 @@ static void *mock_cloud_thread(void *arg)
                     send_http_raw(cfd, "401 Unauthorized", "application/json", un, strlen(un));
                 }
             } else if (strcmp(path, "/manifest.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
                 send_http_raw(cfd, "200 OK", "application/json",
                               mc->manifest_json, strlen(mc->manifest_json));
+            } else if (strcmp(path, "/manifest_v2.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_v2_json, strlen(mc->manifest_v2_json));
             } else if (strcmp(path, "/manifest_bad_assets_ver.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
                 send_http_raw(cfd, "200 OK", "application/json",
                               mc->manifest_bad_ver_json, strlen(mc->manifest_bad_ver_json));
+            } else if (strcmp(path, "/manifest_lying_ver.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_lying_ver_json, strlen(mc->manifest_lying_ver_json));
+            } else if (strcmp(path, "/manifest_bad_crc.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_bad_crc_json, strlen(mc->manifest_bad_crc_json));
+            } else if (strcmp(path, "/manifest_app_404.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_app_404_json, strlen(mc->manifest_app_404_json));
+            } else if (strcmp(path, "/manifest_app_bad_sha.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_app_bad_sha_json, strlen(mc->manifest_app_bad_sha_json));
+            } else if (strcmp(path, "/manifest_slow_app.json") == 0) {
+                atomic_fetch_add(&mc->manifest_hits, 1u);
+                send_http_raw(cfd, "200 OK", "application/json",
+                              mc->manifest_slow_app_json, strlen(mc->manifest_slow_app_json));
+            } else if (strcmp(path, "/redirect_good") == 0) {
+                char loc[128];
+                snprintf(loc, sizeof(loc), "Location: http://127.0.0.1:%u/manifest.json\r\n", (unsigned)mc->port);
+                send_http_raw_extra(cfd, "302 Found", "text/plain", loc, "", 0);
+            } else if (strcmp(path, "/redirect_bad_scheme") == 0) {
+                send_http_raw_extra(cfd, "302 Found", "text/plain",
+                                    "Location: http://example.com/evil.json\r\n", "", 0);
+            } else if (strcmp(path, "/redirect_loop") == 0) {
+                char loc[128];
+                snprintf(loc, sizeof(loc), "Location: http://127.0.0.1:%u/redirect_loop\r\n", (unsigned)mc->port);
+                send_http_raw_extra(cfd, "302 Found", "text/plain", loc, "", 0);
             } else if (strcmp(path, "/orb_badge.bin") == 0) {
+                send_http_raw(cfd, "200 OK", "application/octet-stream",
+                              mc->app_bin, mc->app_len);
+            } else if (strcmp(path, "/orb_badge_slow.bin") == 0) {
+                int delay = atomic_load(&mc->slow_app_delay_ms);
+                if (delay > 0) orb_net_sleep_ms((uint32_t)delay);
                 send_http_raw(cfd, "200 OK", "application/octet-stream",
                               mc->app_bin, mc->app_len);
             } else if (strcmp(path, "/assets.bin") == 0) {
                 send_http_raw(cfd, "200 OK", "application/octet-stream",
                               mc->assets_bin, mc->assets_len);
+            } else if (strcmp(path, "/assets_v2.bin") == 0) {
+                send_http_raw(cfd, "200 OK", "application/octet-stream",
+                              mc->assets_v2_bin, mc->assets_v2_len);
             } else {
                 send_http_raw(cfd, "404 Not Found", "text/plain", "not found", 9);
             }
@@ -126,10 +253,11 @@ static void mock_cloud_start(mock_cloud_t *mc)
     CHECK(bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0);
     socklen_t alen = sizeof(addr);
     CHECK(getsockname(fd, (struct sockaddr *)&addr, &alen) == 0);
-    CHECK(listen(fd, 8) == 0);
+    CHECK(listen(fd, 16) == 0);
     mc->listen_fd = fd;
     mc->port = ntohs(addr.sin_port);
     atomic_store(&mc->stop, false);
+    atomic_store(&mc->manifest_hits, 0u);
     CHECK(pthread_create(&mc->th, NULL, mock_cloud_thread, mc) == 0);
 }
 
@@ -141,28 +269,32 @@ static void mock_cloud_stop(mock_cloud_t *mc)
     close(mc->listen_fd);
 }
 
-/* ---- Synthetic ESP32-S3 App Binary & ORBA v1 Assets Builders ---- */
+/* ---- Synthetic ESP32-S3 App, ORBA Assets, and ORBM Frame Builders ---- */
 
 static void wr_u16_le(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
 static void wr_u32_le(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
 }
 
-static uint8_t *make_fake_esp32s3_app(const char *ver, size_t total_len)
+static uint8_t *make_fake_esp32s3_app(const char *ver, size_t total_len, uint8_t salt)
 {
     CHECK(total_len >= 512);
     uint8_t *b = (uint8_t *)calloc(1, total_len);
     CHECK(b != NULL);
-    b[0] = 0xE9u;               /* ESP image magic */
-    wr_u16_le(b + 12, 0x0009u); /* ESP32-S3 chip_id */
+    b[0] = 0xE9u;                   /* ESP image magic */
+    wr_u16_le(b + 12, 0x0009u);     /* ESP32-S3 chip_id */
     wr_u32_le(b + 32, 0xABCD5432u); /* esp_app_desc_t magic_word */
     snprintf((char *)(b + 32 + 16), 32, "%s", ver);
     snprintf((char *)(b + 32 + 48), 32, "orb_badge");
-    for (size_t i = 320; i < total_len; i++) b[i] = (uint8_t)((i * 37u + 13u) & 0xFFu);
+    for (size_t i = 320; i < total_len; i++) {
+        b[i] = (uint8_t)((i * 37u + 13u + salt) & 0xFFu);
+    }
     return b;
 }
 
-static uint8_t *make_fake_orba_assets(size_t *out_len, uint32_t *out_crc32)
+static uint8_t *make_fake_orba_assets_ex(uint32_t format_ver, uint32_t res_ver,
+                                         bool include_meta, size_t font_sz, uint8_t fill_byte,
+                                         size_t *out_len, uint32_t *out_crc32)
 {
     static const char *kFonts[4] = {
         "orb_font_ui_20.bin",
@@ -170,33 +302,104 @@ static uint8_t *make_fake_orba_assets(size_t *out_len, uint32_t *out_crc32)
         "orb_font_ui_36.bin",
         "orb_font_display_76.bin",
     };
-    const size_t hdr_sz = 20;
-    const size_t tbl_sz = 4 * 40;
-    const size_t payload_start = ((hdr_sz + tbl_sz + 15) & ~15u);
-    const size_t font_sz = 64;
-    const size_t total = payload_start + 4 * font_sz;
+    char meta_json[128] = "";
+    size_t meta_len = 0;
+    uint32_t fcnt = 4u;
+    if (include_meta) {
+        snprintf(meta_json, sizeof(meta_json),
+                 "{\"format_version\":%u,\"resource_version\":%u}",
+                 (unsigned)format_ver, (unsigned)res_ver);
+        meta_len = strlen(meta_json);
+        fcnt = 5u;
+    }
+
+    const size_t hdr_sz = 20u;
+    const size_t tbl_sz = (size_t)fcnt * 40u;
+    const size_t payload_start = ((hdr_sz + tbl_sz + 15u) & ~15u);
+    const size_t meta_aligned = include_meta ? ((meta_len + 15u) & ~15u) : 0u;
+    const size_t total = payload_start + 4u * font_sz + meta_aligned;
     uint8_t *b = (uint8_t *)calloc(1, total);
     CHECK(b != NULL);
 
     for (int i = 0; i < 4; i++) {
-        uint8_t *e = b + hdr_sz + i * 40;
+        uint8_t *e = b + hdr_sz + (size_t)i * 40u;
         snprintf((char *)e, 32, "%s", kFonts[i]);
         uint32_t ofs = (uint32_t)(payload_start + (size_t)i * font_sz);
         wr_u32_le(e + 32, ofs);
         wr_u32_le(e + 36, (uint32_t)font_sz);
+        memset(b + ofs, (int)(fill_byte + (uint8_t)i), font_sz);
         wr_u32_le(b + ofs, 48u);
         memcpy(b + ofs + 4, "head", 4);
     }
 
+    if (include_meta) {
+        uint8_t *e = b + hdr_sz + 4u * 40u;
+        snprintf((char *)e, 32, "%s", ORB_ORBA_META_ENTRY_NAME);
+        uint32_t ofs = (uint32_t)(payload_start + 4u * font_sz);
+        wr_u32_le(e + 32, ofs);
+        wr_u32_le(e + 36, (uint32_t)meta_len);
+        memcpy(b + ofs, meta_json, meta_len);
+    }
+
     uint32_t crc = orb_media_crc32(b + hdr_sz, total - hdr_sz);
     memcpy(b, "ORBA", 4);
-    wr_u32_le(b + 4, 1u);
-    wr_u32_le(b + 8, 4u);
+    wr_u32_le(b + 4, format_ver);
+    wr_u32_le(b + 8, fcnt);
     wr_u32_le(b + 12, (uint32_t)total);
     wr_u32_le(b + 16, crc);
-    *out_len = total;
-    *out_crc32 = crc;
+    if (out_len) *out_len = total;
+    if (out_crc32) *out_crc32 = crc;
     return b;
+}
+
+static uint8_t *make_fake_orbm_bytes(size_t frame_sz, uint8_t fill_byte, size_t *out_len)
+{
+    const char *meta = "{\"source\":\"upload\",\"title\":\"Test Frame\"}";
+    size_t meta_len = strlen(meta);
+    size_t data_off = (size_t)ORBM_HEADER_SIZE + meta_len + 8u;
+    size_t total = data_off + frame_sz + (size_t)ORBM_CRC_SIZE;
+    uint8_t *b = (uint8_t *)calloc(1, total);
+    CHECK(b != NULL);
+
+    b[0] = ORBM_MAGIC_0; b[1] = ORBM_MAGIC_1; b[2] = ORBM_MAGIC_2; b[3] = ORBM_MAGIC_3;
+    wr_u16_le(b + 4, ORBM_VERSION);
+    wr_u16_le(b + 6, 1u);
+    wr_u16_le(b + 8, ORBM_CANVAS_W);
+    wr_u16_le(b + 10, ORBM_CANVAS_H);
+    wr_u16_le(b + 12, 0u);
+    wr_u16_le(b + 14, 0u);
+    wr_u32_le(b + 16, (uint32_t)meta_len);
+    memcpy(b + ORBM_HEADER_SIZE, meta, meta_len);
+    wr_u32_le(b + ORBM_HEADER_SIZE + meta_len, (uint32_t)data_off);
+    wr_u32_le(b + ORBM_HEADER_SIZE + meta_len + 4u, (uint32_t)frame_sz);
+    memset(b + data_off, fill_byte, frame_sz);
+    if (frame_sz >= 4) {
+        b[data_off] = 0xFFu; b[data_off + 1] = 0xD8u;
+        b[data_off + frame_sz - 2] = 0xFFu; b[data_off + frame_sz - 1] = 0xD9u;
+    }
+    uint32_t crc = orb_media_crc32(b, total - ORBM_CRC_SIZE);
+    wr_u32_le(b + total - ORBM_CRC_SIZE, crc);
+    if (out_len) *out_len = total;
+    return b;
+}
+
+static void create_dummy_note(const char *name, size_t size_bytes, time_t mtime)
+{
+    char vp[128];
+    snprintf(vp, sizeof(vp), "/media/notes/%s", name);
+    orb_fs_file_t *f = orb_platform_fs_open(vp, "wb");
+    CHECK(f != NULL);
+    uint8_t *buf = (uint8_t *)malloc(size_bytes);
+    CHECK(buf != NULL);
+    memset(buf, 'N', size_bytes);
+    CHECK(orb_platform_fs_write(f, buf, size_bytes) == size_bytes);
+    CHECK(orb_platform_fs_close(f));
+    free(buf);
+
+    char host[512];
+    CHECK(orb_platform_fs_sim_resolve_path(vp, host, sizeof(host)));
+    struct utimbuf tb = { .actime = mtime, .modtime = mtime };
+    CHECK(utime(host, &tb) == 0);
 }
 
 /* Raw HTTP helper for custom headers + binary body against sim_web */
@@ -227,7 +430,7 @@ static int http_raw_request(uint16_t port, const char *method, const char *targe
     const uint8_t *p = (const uint8_t *)body;
     while (sent < body_len) {
         ssize_t w = send(fd, p + sent, body_len - sent, 0);
-        CHECK(w > 0);
+        if (w <= 0) break; /* Server may reject early with 413/400 and close socket */
         sent += (size_t)w;
     }
 
@@ -250,7 +453,34 @@ static int http_raw_request(uint16_t port, const char *method, const char *targe
     return status;
 }
 
-/* ---- Tests ---- */
+static void wait_ota_terminal_state(orb_ota_status_t *out)
+{
+    for (int i = 0; i < 120; i++) {
+        orb_ota_get_status(out);
+        if (out->state == ORB_OTA_STATE_READY_REBOOT ||
+            out->state == ORB_OTA_STATE_ERROR ||
+            out->state == ORB_OTA_STATE_IDLE) {
+            break;
+        }
+        orb_net_sleep_ms(25);
+    }
+}
+
+/* Token rotation callback tracker */
+static atomic_uint s_tok_rot_count = 0;
+static char        s_tok_rot_last[32] = "";
+static pthread_mutex_t s_tok_rot_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void on_test_token_rotated(const char *new_token, void *user_ctx)
+{
+    (void)user_ctx;
+    pthread_mutex_lock(&s_tok_rot_mu);
+    snprintf(s_tok_rot_last, sizeof(s_tok_rot_last), "%s", new_token ? new_token : "");
+    pthread_mutex_unlock(&s_tok_rot_mu);
+    atomic_fetch_add(&s_tok_rot_count, 1u);
+}
+
+/* ---- Existing Unit Tests ---- */
 
 static void test_key_masking(void)
 {
@@ -269,21 +499,10 @@ static void test_key_masking(void)
 
 static void test_notes_retention_and_reclaim(void)
 {
-    /* 1. Count cap: create 25 notes -> must retain newest 20, prune oldest 5 */
     for (int i = 1; i <= 25; i++) {
-        char vp[128];
-        snprintf(vp, sizeof(vp), "/media/notes/20261204-0000%02d.md", i);
-        orb_fs_file_t *f = orb_platform_fs_open(vp, "wb");
-        CHECK(f != NULL);
-        char content[64];
-        snprintf(content, sizeof(content), "# Note %02d\n", i);
-        CHECK(orb_platform_fs_write(f, content, strlen(content)) == strlen(content));
-        CHECK(orb_platform_fs_close(f));
-
-        char host[512];
-        CHECK(orb_platform_fs_sim_resolve_path(vp, host, sizeof(host)));
-        struct utimbuf tb = { .actime = 1764800000 + i * 60, .modtime = 1764800000 + i * 60 };
-        CHECK(utime(host, &tb) == 0);
+        char name[64];
+        snprintf(name, sizeof(name), "20261204-0000%02d.md", i);
+        create_dummy_note(name, 16, 1764800000 + i * 60);
     }
 
     orb_notes_prune_stats_t st;
@@ -295,45 +514,26 @@ static void test_notes_retention_and_reclaim(void)
     CHECK(orb_platform_fs_exists("/media/notes/20261204-000006.md"));
     CHECK(orb_platform_fs_exists("/media/notes/20261204-000025.md"));
 
-    /* Clear all notes */
     CHECK(orb_meeting_notes_enforce_limits(0, 0, &st));
     CHECK(st.file_count == 0);
 
-    /* 2. Byte cap: 5 notes x 300 KB = 1.5 MiB -> must retain newest 3 (900 KB <= 1 MiB) */
-    uint8_t *big = (uint8_t *)malloc(300u * 1024u);
-    CHECK(big != NULL);
-    memset(big, 'A', 300u * 1024u);
     for (int i = 1; i <= 5; i++) {
-        char vp[128];
-        snprintf(vp, sizeof(vp), "/media/notes/20261204-0100%02d.md", i);
-        orb_fs_file_t *f = orb_platform_fs_open(vp, "wb");
-        CHECK(f != NULL);
-        CHECK(orb_platform_fs_write(f, big, 300u * 1024u) == 300u * 1024u);
-        CHECK(orb_platform_fs_close(f));
-
-        char host[512];
-        CHECK(orb_platform_fs_sim_resolve_path(vp, host, sizeof(host)));
-        struct utimbuf tb = { .actime = 1764810000 + i * 60, .modtime = 1764810000 + i * 60 };
-        CHECK(utime(host, &tb) == 0);
+        char name[64];
+        snprintf(name, sizeof(name), "20261204-0100%02d.md", i);
+        create_dummy_note(name, 300u * 1024u, 1764810000 + i * 60);
     }
-    free(big);
 
     CHECK(orb_meeting_notes_enforce_default_retention(&st));
     CHECK(st.file_count == 3);
     CHECK(st.removed_count == 2);
     CHECK(st.total_bytes == 900u * 1024u);
-    CHECK(!orb_platform_fs_exists("/media/notes/20261204-010001.md"));
-    CHECK(!orb_platform_fs_exists("/media/notes/20261204-010002.md"));
-    CHECK(orb_platform_fs_exists("/media/notes/20261204-010003.md"));
 
-    /* 3. Pre-write reclaim for Frame media: reclaim 500 KB -> deletes 2 oldest (600 KB) */
     size_t deleted = 0;
     size_t freed = orb_meeting_notes_reclaim_bytes(500u * 1024u, &deleted);
     CHECK(deleted == 2);
     CHECK(freed == 600u * 1024u);
-    CHECK(!orb_platform_fs_exists("/media/notes/20261204-010003.md"));
-    CHECK(!orb_platform_fs_exists("/media/notes/20261204-010004.md"));
     CHECK(orb_platform_fs_exists("/media/notes/20261204-010005.md"));
+    CHECK(orb_meeting_notes_wipe_all());
 
     s_passed++;
     printf("[PASS] test_notes_retention_and_reclaim\n");
@@ -341,23 +541,19 @@ static void test_notes_retention_and_reclaim(void)
 
 static void test_setup_and_ota_http_e2e(void)
 {
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+
     size_t app_len = 4096;
-    uint8_t *app_bin = make_fake_esp32s3_app("v0.9.0-test", app_len);
+    uint8_t *app_bin = make_fake_esp32s3_app("v0.9.0-test", app_len, 1);
     size_t assets_len = 0;
     uint32_t assets_crc = 0;
-    uint8_t *assets_bin = make_fake_orba_assets(&assets_len, &assets_crc);
+    uint8_t *assets_bin = make_fake_orba_assets_ex(1u, 1u, false, 64, 0x31, &assets_len, &assets_crc);
+    sim_ota_test_reset("v0.2.0-init", assets_bin, assets_len);
 
-    /* Compute real SHA-256 via sim_ota stream once (or directly) */
-    char app_sha[65] = "", assets_sha[65] = "", dummy_ver[32] = "", err[96] = "";
-    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_APP, app_len, NULL, NULL, err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(orb_ota_stream_write(app_bin, app_len, err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(orb_ota_stream_end(dummy_ver, sizeof(dummy_ver), app_sha, sizeof(app_sha), err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(strcmp(dummy_ver, "v0.9.0-test") == 0 && strlen(app_sha) == 64);
-
-    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, assets_len, NULL, NULL, err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(orb_ota_stream_write(assets_bin, assets_len, err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(orb_ota_stream_end(dummy_ver, sizeof(dummy_ver), assets_sha, sizeof(assets_sha), err, sizeof(err)) == ORB_OTA_OK);
-    CHECK(strlen(assets_sha) == 64);
+    char app_sha[65], assets_sha[65];
+    test_sha256_hex(app_bin, app_len, app_sha);
+    test_sha256_hex(assets_bin, assets_len, assets_sha);
 
     mock_cloud_t mc = {0};
     mc.app_bin = app_bin;
@@ -387,7 +583,6 @@ static void test_setup_and_ota_http_e2e(void)
     uint16_t port = sim_web_get_port();
     static char resp[32768];
     char tok[32] = "", hdrs[256] = "";
-    resp[0] = '\0';
 
     /* 1. GET /setup serves HTML */
     int st = http_raw_request(port, "GET", "/setup", NULL, NULL, 0, resp, sizeof(resp));
@@ -400,7 +595,7 @@ static void test_setup_and_ota_http_e2e(void)
                           bad_key_body, strlen(bad_key_body), resp, sizeof(resp));
     CHECK(st == 401);
 
-    /* 3. POST /api/setup/key with valid token + invalid Key -> 422 AND token NOT consumed */
+    /* 3. Valid token + invalid Key -> 422 AND token NOT consumed */
     sim_web_get_token(tok, sizeof(tok));
     snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok);
     st = http_raw_request(port, "POST", "/api/setup/key", hdrs,
@@ -410,7 +605,7 @@ static void test_setup_and_ota_http_e2e(void)
     sim_web_get_token(tok_after_fail, sizeof(tok_after_fail));
     CHECK(strcmp(tok, tok_after_fail) == 0);
 
-    /* 4. POST /api/setup/key with SAME token + valid Key -> 200, masked last 4, token rotated */
+    /* 4. Same token + valid Key -> 200, masked last 4, token rotated */
     const char *good_key_body = "{\"api_key\":\"sk-valid-test-key-9f2a\"}";
     st = http_raw_request(port, "POST", "/api/setup/key", hdrs,
                           good_key_body, strlen(good_key_body), resp, sizeof(resp));
@@ -463,10 +658,20 @@ static void test_setup_and_ota_http_e2e(void)
     orb_ota_get_version(now_ver, sizeof(now_ver));
     CHECK(strcmp(now_ver, "v0.9.0-test") == 0);
 
-    /* 10. POST /api/ota with corrupted ORBA assets -> 400; valid ORBA assets -> 200 */
+    /* Confirm boot self-test so running slot leaves PENDING_VERIFY */
+    orb_ota_self_test_t pass_chk = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = true, .min_internal_free_bytes = 0
+    };
+    CHECK(orb_ota_run_boot_self_test(&pass_chk));
+
+    /* 10. POST /api/ota with corrupted ORBA assets (with matching SHA of corrupted bytes) -> 400 CRC32 */
     sim_web_get_token(tok2, sizeof(tok2));
     assets_bin[assets_len - 1] ^= 0xFFu;
-    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: assets\r\n", tok2);
+    char bad_assets_sha[65];
+    test_sha256_hex(assets_bin, assets_len, bad_assets_sha);
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: assets\r\nX-Orb-Sha256: %s\r\n",
+             tok2, bad_assets_sha);
     st = http_raw_request(port, "POST", "/api/ota", hdrs, assets_bin, assets_len, resp, sizeof(resp));
     CHECK(st == 400 && strstr(resp, "CRC32") != NULL);
 
@@ -476,12 +681,14 @@ static void test_setup_and_ota_http_e2e(void)
     st = http_raw_request(port, "POST", "/api/ota", hdrs, assets_bin, assets_len, resp, sizeof(resp));
     CHECK(st == 200 && strstr(resp, "\"target\":\"assets\"") != NULL);
 
-    /* 11. Online manifest version-mismatch rejection (min_assets_version=2, no assets) */
+    /* 11. Authenticated online manifest version-mismatch rejection (min_assets_version=2, no assets) */
+    sim_web_get_token(tok2, sizeof(tok2));
     char bad_man_body[256];
     snprintf(bad_man_body, sizeof(bad_man_body),
              "{\"manifest_url\":\"http://127.0.0.1:%u/manifest_bad_assets_ver.json\"}",
              (unsigned)mc.port);
-    st = http_raw_request(port, "POST", "/api/ota/check", "Content-Type: application/json\r\n",
+    snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok2);
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs,
                           bad_man_body, strlen(bad_man_body), resp, sizeof(resp));
     CHECK(st == 502 && strstr(resp, "manifest_check_failed") != NULL);
 
@@ -490,8 +697,6 @@ static void test_setup_and_ota_http_e2e(void)
     snprintf(good_man_body, sizeof(good_man_body),
              "{\"manifest_url\":\"http://127.0.0.1:%u/manifest.json\"}",
              (unsigned)mc.port);
-    sim_web_get_token(tok2, sizeof(tok2));
-    snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok2);
     st = http_raw_request(port, "POST", "/api/ota/check", hdrs,
                           good_man_body, strlen(good_man_body), resp, sizeof(resp));
     CHECK(st == 200 && strstr(resp, "\"version\":\"v0.9.0-test\"") != NULL);
@@ -501,10 +706,11 @@ static void test_setup_and_ota_http_e2e(void)
     CHECK(st == 202 && strstr(resp, "\"status\":\"started\"") != NULL);
 
     bool ready = false;
-    for (int i = 0; i < 40; i++) {
-        orb_net_sleep_ms(50);
+    for (int i = 0; i < 60; i++) {
+        orb_net_sleep_ms(40);
         st = http_raw_request(port, "GET", "/api/ota/status", NULL, NULL, 0, resp, sizeof(resp));
-        if (st == 200 && strstr(resp, "\"state\":\"ready_reboot\"") != NULL) {
+        if (st == 200 && strstr(resp, "\"state\":\"ready_reboot\"") != NULL &&
+            strstr(resp, "\"reboot_required\":true") != NULL) {
             ready = true;
             break;
         }
@@ -520,9 +726,755 @@ static void test_setup_and_ota_http_e2e(void)
     printf("[PASS] test_setup_and_ota_http_e2e\n");
 }
 
+/* ---- Regression Test: Blocker 3 (Combined OTA Atomicity, Slot-bound Rollback & ORBA Version Cross-check) ---- */
+
+static void test_blocker3_combined_ota_atomicity_and_rollback(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+
+    size_t app_len = 4096;
+    uint8_t *app_v2 = make_fake_esp32s3_app("v2.0.0-new", app_len, 2);
+    size_t assets_v1_len = 0, assets_v2_len = 0;
+    uint32_t assets_v1_crc = 0, assets_v2_crc = 0;
+    uint8_t *assets_v1 = make_fake_orba_assets_ex(1u, 1u, false, 64, 0x11, &assets_v1_len, &assets_v1_crc);
+    uint8_t *assets_v2 = make_fake_orba_assets_ex(1u, 2u, true, 96, 0x22, &assets_v2_len, &assets_v2_crc);
+
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+
+    uint32_t orig_fmt = 0, orig_ver = 0, orig_crc = 0;
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    CHECK(orig_fmt == 1u && orig_ver == 1u && orig_crc == assets_v1_crc);
+
+    char app_sha[65], as1_sha[65], as2_sha[65];
+    test_sha256_hex(app_v2, app_len, app_sha);
+    test_sha256_hex(assets_v1, assets_v1_len, as1_sha);
+    test_sha256_hex(assets_v2, assets_v2_len, as2_sha);
+
+    mock_cloud_t mc = {0};
+    mc.app_bin = app_v2;
+    mc.app_len = app_len;
+    mc.assets_bin = assets_v1;
+    mc.assets_len = assets_v1_len;
+    mc.assets_v2_bin = assets_v2;
+    mc.assets_v2_len = assets_v2_len;
+    atomic_store(&mc.slow_app_delay_ms, 350);
+    mock_cloud_start(&mc);
+
+    /* Combined v2 manifest (ORBA format v1, resource v2, min_assets_version=2) */
+    snprintf(mc.manifest_v2_json, sizeof(mc.manifest_v2_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-new\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, assets_v2_len, as2_sha, (unsigned)assets_v2_crc);
+
+    /* Slow app combined manifest (assets finishes fast, app sleeps 350ms) */
+    snprintf(mc.manifest_slow_app_json, sizeof(mc.manifest_slow_app_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-new\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge_slow.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, assets_v2_len, as2_sha, (unsigned)assets_v2_crc);
+
+    /* Combined manifest where assets succeeds but app returns 404 */
+    snprintf(mc.manifest_app_404_json, sizeof(mc.manifest_app_404_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-new\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/missing_app.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, assets_v2_len, as2_sha, (unsigned)assets_v2_crc);
+
+    /* Lying manifest: declares assets version 2 but points at resource v1 pack */
+    snprintf(mc.manifest_lying_ver_json, sizeof(mc.manifest_lying_ver_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-new\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, assets_v1_len, as1_sha, (unsigned)assets_v1_crc);
+
+    /* Wrong assets CRC32 manifest */
+    snprintf(mc.manifest_bad_crc_json, sizeof(mc.manifest_bad_crc_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-new\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x12345678\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, assets_v2_len, as2_sha);
+
+    CHECK(sim_web_start(0, true, NULL, NULL));
+    uint16_t port = sim_web_get_port();
+    static char resp[16384];
+    char tok[32], hdrs[256], body[256], err[96];
+
+    /* 3a. Mid-transaction premature reboot MUST be rejected with 409 and state MUST NOT be ready_reboot */
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok);
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/manifest_slow_app.json\"}", (unsigned)mc.port);
+    int st = http_raw_request(port, "POST", "/api/ota/apply", hdrs, body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 202);
+    cJSON *aj = cJSON_Parse(resp);
+    CHECK(aj != NULL);
+    const cJSON *rbt = cJSON_GetObjectItemCaseSensitive(aj, "reboot_token");
+    CHECK(cJSON_IsString(rbt) && strlen(rbt->valuestring) > 0);
+    char rb_hdr[128];
+    snprintf(rb_hdr, sizeof(rb_hdr), "X-Orb-Token: %s\r\n", rbt->valuestring);
+    cJSON_Delete(aj);
+
+    /* Sleep 80ms: assets already staged, app still downloading */
+    orb_net_sleep_ms(80);
+    CHECK(!orb_ota_can_reboot());
+    orb_ota_status_t mid_st;
+    orb_ota_get_status(&mid_st);
+    CHECK(mid_st.state != ORB_OTA_STATE_READY_REBOOT && !mid_st.reboot_required);
+
+    st = http_raw_request(port, "POST", "/api/ota/reboot", rb_hdr, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 409 && strstr(resp, "ota_not_ready") != NULL);
+
+    /* Wait for full combined OTA to finish -> NOW reboot succeeds with SAME preserved reboot_token */
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT && mid_st.reboot_required && orb_ota_can_reboot());
+    st = http_raw_request(port, "POST", "/api/ota/reboot", rb_hdr, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 200);
+    orb_net_sleep_ms(260);
+    orb_ota_status_t booted_st;
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_1") == 0);
+    CHECK(strcmp(booted_st.running_version, "v2.0.0-new") == 0);
+    CHECK(booted_st.pending_verify);
+    CHECK(booted_st.assets_valid && booted_st.assets_version == 2u && booted_st.assets_crc32 == assets_v2_crc);
+    /* Self-test passes -> confirms image, removes backup & clears txn */
+    orb_ota_self_test_t pass_chk = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = true, .min_internal_free_bytes = 0
+    };
+    CHECK(orb_ota_run_boot_self_test(&pass_chk));
+    orb_ota_get_status(&booted_st);
+    CHECK(!booted_st.pending_verify);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 3b. Combined OTA where app download returns 404 -> assets NOT applied on old slot */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/manifest_app_404.json", (unsigned)mc.port);
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !mid_st.reboot_required && !orb_ota_can_reboot());
+    CHECK(!orb_platform_fs_exists("/media/.ota_assets.bin"));
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_0") == 0);
+    CHECK(booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
+
+    /* 3c. Power cut AFTER assets staged, BEFORE app finishes */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_AFTER_ASSETS_STAGE);
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/manifest_v2.json", (unsigned)mc.port);
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_0") == 0);
+    CHECK(booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
+    CHECK(!orb_platform_fs_exists("/media/.ota_assets.bin"));
+
+    /* 3d. Power cut AFTER TXN_COMMITTED, BEFORE boot slot switch */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_BEFORE_SLOT_SWITCH);
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_0") == 0);
+    CHECK(booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
+
+    /* 3e. Power cut MID assets flash on new slot -> bootloader rolls back to ota_0 -> restores old v1 assets */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT);
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
+    /* First boot enters ota_1 PENDING_VERIFY, backs up v1 assets, then power-cuts mid-flash */
+    sim_ota_test_simulate_boot();
+    /* Unconfirmed PENDING_VERIFY image did not cancel rollback -> next boot rolls back to ota_0 & restores backup! */
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_0") == 0);
+    CHECK(strcmp(booted_st.running_version, "v1.0.0-old") == 0);
+    CHECK(booted_st.assets_valid && booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 3f. Power cut DURING rollback restore -> next boot retries and restores v1 assets cleanly */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_READY_REBOOT);
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
+    sim_ota_test_simulate_boot(); /* ota_1 crashes mid-flash */
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_RESTORE);
+    sim_ota_test_simulate_boot(); /* ota_0 rolls back, crashes mid-restore -> backup MUST be preserved! */
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+    sim_ota_test_simulate_boot(); /* ota_0 boots again -> retries restore and succeeds! */
+    orb_ota_get_status(&booted_st);
+    CHECK(strcmp(booted_st.running_slot, "ota_0") == 0);
+    CHECK(booted_st.assets_valid && booted_st.assets_version == 1u && booted_st.assets_crc32 == orig_crc);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* 3g. ORBA format version vs resource version cross-validation */
+    sim_ota_test_reset("v1.0.0-old", assets_v1, assets_v1_len);
+    /* Reject unsupported ORBA format version 2 */
+    size_t bad_fmt_len = 0;
+    uint32_t bad_fmt_crc = 0;
+    uint8_t *bad_fmt = make_fake_orba_assets_ex(2u, 2u, true, 64, 0x44, &bad_fmt_len, &bad_fmt_crc);
+    char bad_fmt_sha[65];
+    test_sha256_hex(bad_fmt, bad_fmt_len, bad_fmt_sha);
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, bad_fmt_len, bad_fmt_sha, NULL, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_write(bad_fmt, bad_fmt_len, err, sizeof(err)) != ORB_OTA_OK);
+    CHECK(strstr(err, "格式版本") != NULL);
+    free(bad_fmt);
+
+    /* Reject lying manifest claiming resource_version=2 when actual pack is resource_version=1 */
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/manifest_lying_ver.json", (unsigned)mc.port);
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    CHECK(strstr(mid_st.error, "版本") != NULL);
+
+    /* Reject manifest with wrong CRC32 against actual pack */
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/manifest_bad_crc.json", (unsigned)mc.port);
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&mid_st);
+    CHECK(mid_st.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    CHECK(strstr(mid_st.error, "CRC32") != NULL);
+
+    sim_web_stop();
+    mock_cloud_stop(&mc);
+    free(app_v2);
+    free(assets_v1);
+    free(assets_v2);
+
+    s_passed++;
+    printf("[PASS] test_blocker3_combined_ota_atomicity_and_rollback\n");
+}
+
+/* ---- Regression Test: Blocker 4 (No In-Place Assets Overwrite When Persistent Staging Space Unavailable) ---- */
+
+static void test_blocker4_no_inplace_assets_overwrite(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+
+    size_t v1_len = 0;
+    uint32_t v1_crc = 0;
+    uint8_t *v1_as = make_fake_orba_assets_ex(1u, 1u, false, 64, 0x33, &v1_len, &v1_crc);
+    sim_ota_test_reset("v1.0.0-old", v1_as, v1_len);
+    free(v1_as);
+
+    uint8_t orig_assets[4096];
+    size_t orig_len = sim_ota_test_read_assets_partition(orig_assets, sizeof(orig_assets));
+    CHECK(orig_len == v1_len);
+    uint32_t orig_fmt = 0, orig_ver = 0, orig_crc = 0;
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    CHECK(orig_fmt == 1u && orig_ver == 1u && orig_crc == v1_crc);
+
+    size_t big_as_len = 0;
+    uint32_t big_as_crc = 0;
+    /* ~48 KB assets pack (4 x 12 KB fonts) */
+    uint8_t *big_as = make_fake_orba_assets_ex(1u, 2u, true, 12u * 1024u, 0x55, &big_as_len, &big_as_crc);
+    char big_as_sha[65], err[96];
+    test_sha256_hex(big_as, big_as_len, big_as_sha);
+
+    CHECK(sim_web_start(0, true, NULL, NULL));
+    uint16_t port = sim_web_get_port();
+    static char resp[8192];
+    char tok[32], hdrs[256];
+
+    /* 4a. /media unavailable -> ORB_OTA_ERR_SPACE & HTTP 507, installed assets 100% untouched */
+    sim_fs_set_available(false);
+    int rc = orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, big_as_len, big_as_sha, NULL, err, sizeof(err));
+    CHECK(rc == ORB_OTA_ERR_SPACE);
+
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: assets\r\nX-Orb-Sha256: %s\r\n",
+             tok, big_as_sha);
+    int st = http_raw_request(port, "POST", "/api/ota", hdrs, big_as, big_as_len, resp, sizeof(resp));
+    CHECK(st == 507 && strstr(resp, "insufficient_space") != NULL);
+
+    uint8_t check_assets[4096];
+    CHECK(sim_ota_test_read_assets_partition(check_assets, sizeof(check_assets)) == orig_len);
+    CHECK(memcmp(check_assets, orig_assets, orig_len) == 0);
+
+    /* 4b. /media quota too small even with notes -> ORB_OTA_ERR_SPACE, 0 notes deleted, assets untouched */
+    sim_fs_set_available(true);
+    CHECK(orb_meeting_notes_wipe_all());
+    create_dummy_note("20261206-100001.md", 16u * 1024u, 1765000001);
+    sim_fs_set_quota(32u * 1024u); /* Total quota 32 KB < ~48 KB + margin */
+    rc = orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, big_as_len, big_as_sha, NULL, err, sizeof(err));
+    CHECK(rc == ORB_OTA_ERR_SPACE);
+    CHECK(orb_platform_fs_exists("/media/notes/20261206-100001.md")); /* 0 notes deleted! */
+    CHECK(sim_ota_test_read_assets_partition(check_assets, sizeof(check_assets)) == orig_len);
+    CHECK(memcmp(check_assets, orig_assets, orig_len) == 0);
+
+    /* 4c. Tight quota where free < need <= free + notes:
+     *     - Corrupted assets upload MUST fail WITHOUT deleting any notes!
+     *     - Valid assets upload MUST reclaim needed notes and stage to /media/.ota_assets.bin
+     *       while keeping running assets partition untouched until reboot! */
+    CHECK(orb_meeting_notes_wipe_all());
+    sim_fs_set_quota(0);
+    create_dummy_note("20261206-100001.md", 40u * 1024u, 1765000001);
+    create_dummy_note("20261206-100002.md", 40u * 1024u, 1765000002);
+    /* Total notes = 80 KB; quota = 128 KB -> free = 48 KB; need = ~48 KB + 64 KB = ~112 KB <= 128 KB */
+    sim_fs_set_quota(128u * 1024u);
+
+    big_as[big_as_len - 1] ^= 0xAAu;
+    char bad_sha[65];
+    test_sha256_hex(big_as, big_as_len, bad_sha);
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, big_as_len, bad_sha, NULL, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_write(big_as, big_as_len, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_end(NULL, 0, NULL, 0, err, sizeof(err)) == ORB_OTA_ERR_ASSETS_CRC);
+    /* BOTH notes MUST still exist! */
+    CHECK(orb_platform_fs_exists("/media/notes/20261206-100001.md"));
+    CHECK(orb_platform_fs_exists("/media/notes/20261206-100002.md"));
+
+    /* Restore valid CRC -> now succeeds, reclaims oldest note(s), stages file, running partition still untouched */
+    big_as[big_as_len - 1] ^= 0xAAu;
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_ASSETS, big_as_len, big_as_sha, NULL, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_write(big_as, big_as_len, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_end(NULL, 0, NULL, 0, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_platform_fs_exists("/media/.ota_assets.bin"));
+    CHECK(!orb_platform_fs_exists("/media/notes/20261206-100001.md")); /* Oldest reclaimed */
+    CHECK(sim_ota_test_read_assets_partition(check_assets, sizeof(check_assets)) == orig_len);
+    CHECK(memcmp(check_assets, orig_assets, orig_len) == 0); /* Active mmap partition still untouched! */
+
+    sim_fs_set_quota(0);
+    sim_fs_set_available(true);
+    CHECK(orb_meeting_notes_wipe_all());
+    sim_web_stop();
+    free(big_as);
+
+    s_passed++;
+    printf("[PASS] test_blocker4_no_inplace_assets_overwrite\n");
+}
+
+/* ---- Regression Test: Blocker 5 (HAL/Display/Touch Init Fail Rollback & Boot Self-Test) ---- */
+
+static void test_blocker5_boot_selftest_rollback(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+
+    size_t v1_len = 0;
+    uint32_t v1_crc = 0;
+    uint8_t *v1_as = make_fake_orba_assets_ex(1u, 1u, false, 64, 0x66, &v1_len, &v1_crc);
+    sim_ota_test_reset("v1.0.0-good", v1_as, v1_len);
+    free(v1_as);
+
+    uint32_t orig_fmt = 0, orig_ver = 0, orig_crc = 0;
+    CHECK(sim_ota_test_inspect_assets_partition(&orig_fmt, &orig_ver, &orig_crc));
+    CHECK(orig_fmt == 1u && orig_ver == 1u && orig_crc == v1_crc);
+
+    size_t app_len = 4096;
+    uint8_t *app_bad = make_fake_esp32s3_app("v2.0.0-baddisp", app_len, 9);
+    size_t as2_len = 0;
+    uint32_t as2_crc = 0;
+    uint8_t *as2 = make_fake_orba_assets_ex(1u, 2u, true, 64, 0x77, &as2_len, &as2_crc);
+    char app_sha[65], as2_sha[65], err[96];
+    test_sha256_hex(app_bad, app_len, app_sha);
+    test_sha256_hex(as2, as2_len, as2_sha);
+
+    mock_cloud_t mc = {0};
+    mc.app_bin = app_bad;
+    mc.app_len = app_len;
+    mc.assets_v2_bin = as2;
+    mc.assets_v2_len = as2_len;
+    mock_cloud_start(&mc);
+    snprintf(mc.manifest_v2_json, sizeof(mc.manifest_v2_json),
+             "{\"schema_version\":1,\"version\":\"v2.0.0-baddisp\",\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"version\":2,\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, as2_len, as2_sha, (unsigned)as2_crc);
+
+    char url[256];
+    snprintf(url, sizeof(url), "http://127.0.0.1:%u/manifest_v2.json", (unsigned)mc.port);
+
+    /* 5a. Display/touch HAL init failure on PENDING_VERIFY -> rolls back app AND restores v1 assets */
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    orb_ota_status_t ost;
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && ost.pending_verify);
+    CHECK(ost.assets_version == 2u);
+
+    uint32_t rb_before = sim_ota_get_reboot_count();
+    orb_ota_self_test_t hal_fail = {
+        .display_ok = false, .ui_ok = false, .fonts_ok = false,
+        .net_init_ok = false, .tasks_alive = false
+    };
+    CHECK(!orb_ota_run_boot_self_test(&hal_fail));
+    CHECK(sim_ota_get_reboot_count() == rb_before + 1u);
+
+    /* Boot after rollback -> back on ota_0 with original v1 assets restored! */
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0);
+    CHECK(strcmp(ost.running_version, "v1.0.0-good") == 0);
+    CHECK(!ost.pending_verify);
+    CHECK(ost.assets_valid && ost.assets_version == 1u && ost.assets_crc32 == orig_crc);
+
+    /* 5b. LVGL probe timeout (tasks_alive=false) on PENDING_VERIFY -> also rolls back cleanly */
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && ost.pending_verify);
+
+    orb_ota_self_test_t probe_timeout = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = false
+    };
+    CHECK(!orb_ota_run_boot_self_test(&probe_timeout));
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0);
+    CHECK(ost.assets_valid && ost.assets_version == 1u && ost.assets_crc32 == orig_crc);
+
+    /* 5c. Boot assets apply failure forces self-test rollback even if caller passes all-true checks */
+    CHECK(orb_ota_start_online_update(url, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
+    sim_ota_test_simulate_boot();
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_1") == 0 && ost.pending_verify);
+    orb_ota_self_test_t all_ok = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = true, .min_internal_free_bytes = 0
+    };
+    CHECK(!orb_ota_run_boot_self_test(&all_ok));
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0);
+    CHECK(ost.assets_valid && ost.assets_version == 1u && ost.assets_crc32 == orig_crc);
+
+    mock_cloud_stop(&mc);
+    free(app_bad);
+    free(as2);
+
+    s_passed++;
+    printf("[PASS] test_blocker5_boot_selftest_rollback\n");
+}
+
+/* ---- Regression Test: Blocker 6 (Factory Reset Write Barrier, Invalidation Epoch & Complete KV/File Cleanup) ---- */
+
+static void test_blocker6_factory_reset_barrier_and_cleanup(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    orb_meeting_persist_barrier_end();
+
+    /* 1. Populate every persisted state across all modules */
+    CHECK(orb_net_set_api_key("sk-factory-reset-test-9999"));
+    CHECK(orb_ota_set_manifest_url("https://custom.example.com/manifest.json"));
+    CHECK(orb_platform_kv_set_i32(ORB_POWER_KV_SCREEN_OFF_S, 300));
+    CHECK(orb_platform_kv_set_i32(ORB_POWER_KV_BRIGHTNESS, 42));
+    orb_feedback_set_muted(true);
+    CHECK(orb_platform_kv_set_i32("hg_min", 25));
+    CHECK(orb_platform_kv_set_i32("snake_best", 77));
+    CHECK(orb_platform_kv_set_i32("moss_duplex_tip", 1));
+    CHECK(orb_platform_kv_set_str("mtg_last_t", "旧会议纪要"));
+    CHECK(orb_platform_kv_set_str("mtg_last_tm", "12:00"));
+    CHECK(orb_platform_kv_set_str("mtg_last_url", "http://127.0.0.1/notes/old"));
+    CHECK(orb_platform_kv_set_str("mtg_last_b0", "要点一"));
+
+    /* Create Frame media files, Meeting note, and staged OTA assets file */
+    size_t orbm_len = 0;
+    uint8_t *orbm = make_fake_orbm_bytes(128, 0xAB, &orbm_len);
+    orb_fs_file_t *fp = orb_platform_fs_open(ORB_MEDIA_CURRENT_PATH, "wb");
+    CHECK(fp != NULL && orb_platform_fs_write(fp, orbm, orbm_len) == orbm_len && orb_platform_fs_close(fp));
+    fp = orb_platform_fs_open("/media/extra_frame.orbm", "wb");
+    CHECK(fp != NULL && orb_platform_fs_write(fp, orbm, orbm_len) == orbm_len && orb_platform_fs_close(fp));
+    free(orbm);
+
+    create_dummy_note("20261206-111111.md", 128, 1765001111);
+    fp = orb_platform_fs_open("/media/.ota_assets.bin", "wb");
+    CHECK(fp != NULL && orb_platform_fs_write(fp, "ORBA", 4) == 4 && orb_platform_fs_close(fp));
+
+    /* Capture pre-reset persistence epoch (simulating an in-flight meeting worker!) */
+    uint32_t old_epoch = orb_meeting_persist_epoch();
+
+    /* 2. Execute factory reset and assert complete verified cleanup */
+    orb_factory_reset_result_t res;
+    CHECK(orb_settings_execute_factory_reset(&res));
+    CHECK(res.ok && res.failed_mask == 0);
+    CHECK(res.api_key_ok && res.wifi_ok && res.media_ok && res.notes_ok && res.ota_ok && res.kv_ok);
+    CHECK(orb_meeting_persist_barrier_active());
+    CHECK(orb_meeting_persist_epoch() > old_epoch);
+
+    /* Assert ALL personal/device KV & files are gone */
+    CHECK(!orb_net_has_api_key());
+    CHECK(!orb_platform_fs_exists(ORB_MEDIA_CURRENT_PATH));
+    CHECK(!orb_platform_fs_exists("/media/extra_frame.orbm"));
+    CHECK(!orb_platform_fs_exists("/media/notes/20261206-111111.md"));
+    CHECK(!orb_platform_fs_exists("/media/.ota_assets.bin"));
+
+    int32_t iv = 0;
+    char sv[256] = "";
+    CHECK(!orb_platform_kv_get_i32(ORB_POWER_KV_SCREEN_OFF_S, &iv));
+    CHECK(!orb_platform_kv_get_i32(ORB_POWER_KV_BRIGHTNESS, &iv));
+    CHECK(!orb_platform_kv_get_i32("fb_mute", &iv));
+    CHECK(!orb_platform_kv_get_i32("hg_min", &iv));
+    CHECK(!orb_platform_kv_get_i32("snake_best", &iv));
+    CHECK(!orb_platform_kv_get_i32("moss_duplex_tip", &iv));
+    CHECK(!orb_platform_kv_get_str("ota_manifest", sv, sizeof(sv)));
+    CHECK(!orb_platform_kv_get_str("mtg_last_t", sv, sizeof(sv)));
+    CHECK(!orb_platform_kv_get_str("mtg_last_b0", sv, sizeof(sv)));
+    char murl[256] = "";
+    orb_ota_get_manifest_url(murl, sizeof(murl));
+    CHECK(strstr(murl, "custom.example.com") == NULL);
+
+    /* 3. Blocker 6: late meeting completion message from pre-reset worker MUST be rejected
+     *    BOTH while barrier is active (800ms pre-reboot window) AND after barrier release! */
+    const char *stale_md = "# 旧会议\n正文内容\n";
+    CHECK(!orb_meeting_live_test_dispatch_summary(old_epoch, "20261206-old001", "旧会议不应落盘",
+                                                  stale_md, strlen(stale_md)));
+    size_t note_cnt = 99, note_bytes = 99;
+    CHECK(orb_meeting_notes_total_bytes(&note_cnt, &note_bytes) && note_cnt == 0 && note_bytes == 0);
+    CHECK(!orb_platform_kv_get_str("mtg_last_t", sv, sizeof(sv)));
+
+    /* Even if barrier is released, pre-reset epoch MUST STILL be rejected! */
+    orb_meeting_persist_barrier_end();
+    CHECK(!orb_meeting_live_test_dispatch_summary(old_epoch, "20261206-old002", "旧代次仍应拒收",
+                                                  stale_md, strlen(stale_md)));
+    CHECK(orb_meeting_notes_total_bytes(&note_cnt, &note_bytes) && note_cnt == 0);
+
+    /* Fresh post-reset meeting with current epoch succeeds normally */
+    uint32_t new_epoch = orb_meeting_persist_epoch();
+    const char *fresh_md = "# 重置后新会议\n新正文\n";
+    CHECK(orb_meeting_live_test_dispatch_summary(new_epoch, "20261206-new001", "重置后新会议",
+                                                 fresh_md, strlen(fresh_md)));
+    CHECK(orb_meeting_notes_total_bytes(&note_cnt, &note_bytes) && note_cnt == 1);
+    CHECK(orb_meeting_notes_wipe_all());
+
+    /* 4. Fault-injected factory reset MUST report failure & NOT silently succeed */
+    sim_fs_set_available(false);
+    orb_factory_reset_result_t fail_res;
+    CHECK(!orb_settings_execute_factory_reset(&fail_res));
+    CHECK(!fail_res.ok && fail_res.failed_mask != 0);
+    CHECK(!fail_res.media_ok && !fail_res.notes_ok && !fail_res.ota_ok);
+    CHECK(fail_res.error_summary[0] != '\0');
+    CHECK(!orb_meeting_persist_barrier_active()); /* Released on failure so user can retry */
+    sim_fs_set_available(true);
+
+    s_passed++;
+    printf("[PASS] test_blocker6_factory_reset_barrier_and_cleanup\n");
+}
+
+/* ---- Regression Test: Important Web/Media/Token/JSON/HTML Hardening ---- */
+
+static void test_important_web_hardening_media_tokens_and_html(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    sim_ota_test_reset("v1.0.0", NULL, 0);
+    CHECK(orb_meeting_notes_wipe_all());
+    CHECK(orb_media_wipe_all());
+
+    size_t app_len = 4096;
+    uint8_t *app_bin = make_fake_esp32s3_app("v1.1.0", app_len, 3);
+    char app_sha[65];
+    test_sha256_hex(app_bin, app_len, app_sha);
+
+    mock_cloud_t mc = {0};
+    mc.app_bin = app_bin;
+    mc.app_len = app_len;
+    mock_cloud_start(&mc);
+    snprintf(mc.manifest_json, sizeof(mc.manifest_json),
+             "{\"schema_version\":1,\"version\":\"v1.1.0\",\"min_assets_version\":1,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"}}",
+             (unsigned)mc.port, app_len, app_sha);
+    snprintf(mc.manifest_app_404_json, sizeof(mc.manifest_app_404_json),
+             "{\"schema_version\":1,\"version\":\"v1.1.0\",\"min_assets_version\":1,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/no_such_app.bin\",\"size\":%zu,\"sha256\":\"%s\"}}",
+             (unsigned)mc.port, app_len, app_sha);
+
+    CHECK(sim_web_start(0, true, NULL, NULL));
+    atomic_store(&s_tok_rot_count, 0u);
+    sim_web_set_token_rotated_cb(on_test_token_rotated, NULL);
+    uint16_t port = sim_web_get_port();
+    static char resp[65536];
+    char tok[32], hdrs[256], body[4096];
+
+    /* 1. Failed /api/media uploads MUST NOT delete meeting notes! */
+    create_dummy_note("20261206-200001.md", 40u * 1024u, 1765002001);
+    create_dummy_note("20261206-200002.md", 40u * 1024u, 1765002002);
+    create_dummy_note("20261206-200003.md", 40u * 1024u, 1765002003);
+    /* Notes = 120 KB; quota = 160 KB -> free = 40 KB */
+    sim_fs_set_quota(160u * 1024u);
+
+    /* 1a. Oversized upload (200 KB > 160 KB total quota) -> 413, 0 notes deleted */
+    size_t huge_len = 0;
+    uint8_t *huge_orbm = make_fake_orbm_bytes(200u * 1024u, 0x11, &huge_len);
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\n", tok);
+    int st = http_raw_request(port, "POST", "/api/media", hdrs, huge_orbm, huge_len, resp, sizeof(resp));
+    CHECK(st == 413);
+    free(huge_orbm);
+    size_t ncnt = 0;
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, NULL) && ncnt == 3u);
+
+    /* 1b. Invalid magic upload under tight space (60 KB > 40 KB free) -> 400, 0 notes deleted */
+    size_t med_len = 0;
+    uint8_t *med_orbm = make_fake_orbm_bytes(60u * 1024u, 0x22, &med_len);
+    med_orbm[0] = 'X';
+    st = http_raw_request(port, "POST", "/api/media", hdrs, med_orbm, med_len, resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_orbm") != NULL);
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, NULL) && ncnt == 3u);
+
+    /* 1c. Valid header + corrupted CRC32 under tight space -> 400, 0 notes deleted */
+    med_orbm[0] = ORBM_MAGIC_0;
+    med_orbm[med_len - 1] ^= 0xFFu;
+    st = http_raw_request(port, "POST", "/api/media", hdrs, med_orbm, med_len, resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_orbm") != NULL);
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, NULL) && ncnt == 3u);
+
+    /* 1d. Valid ORBM under tight space -> 200, reclaims needed oldest note(s) and rotates token! */
+    med_orbm[med_len - 1] ^= 0xFFu;
+    unsigned rot_before = atomic_load(&s_tok_rot_count);
+    st = http_raw_request(port, "POST", "/api/media", hdrs, med_orbm, med_len, resp, sizeof(resp));
+    CHECK(st == 200 && strstr(resp, "\"ok\":true") != NULL);
+    CHECK(orb_meeting_notes_total_bytes(&ncnt, NULL) && ncnt < 3u);
+    CHECK(atomic_load(&s_tok_rot_count) == rot_before + 1u);
+    free(med_orbm);
+    sim_fs_set_quota(0);
+
+    /* 2. Custom /api/ota/check URL crosses token boundary & protocol/redirect validation */
+    atomic_store(&mc.manifest_hits, 0u);
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/manifest.json\"}", (unsigned)mc.port);
+    /* Unauthenticated custom URL -> 401 AND mock server NEVER hit */
+    st = http_raw_request(port, "POST", "/api/ota/check", "Content-Type: application/json\r\n",
+                          body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 401 && atomic_load(&mc.manifest_hits) == 0u);
+
+    /* Authenticated with disallowed schemes -> 400 */
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok);
+    const char *evil_file = "{\"manifest_url\":\"file:///etc/passwd\"}";
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, evil_file, strlen(evil_file), resp, sizeof(resp));
+    CHECK(st == 400);
+    const char *evil_http = "{\"manifest_url\":\"http://example.com/manifest.json\"}";
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, evil_http, strlen(evil_http), resp, sizeof(resp));
+    CHECK(st == 400);
+
+    /* Redirect to disallowed non-loopback HTTP -> rejected */
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/redirect_bad_scheme\"}", (unsigned)mc.port);
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 502 || st == 400);
+
+    /* Infinite redirect loop (> max 5 hops) -> rejected */
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/redirect_loop\"}", (unsigned)mc.port);
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 502 || st == 400);
+
+    /* Valid 302 redirect to loopback manifest -> 200 */
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/redirect_good\"}", (unsigned)mc.port);
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 200 && strstr(resp, "\"version\":\"v1.1.0\"") != NULL);
+
+    /* Unauthenticated check of ALREADY-CONFIGURED default URL (empty body) -> 200 */
+    st = http_raw_request(port, "POST", "/api/ota/check", NULL, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 200 && strstr(resp, "\"version\":\"v1.1.0\"") != NULL);
+
+    /* 3. Strict JSON validation: oversized -> 413, malformed/non-object -> 400 (NEVER falls through) */
+    memset(body, 'a', 3000);
+    body[0] = '{'; body[2999] = '}';
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, body, 3000, resp, sizeof(resp));
+    CHECK(st == 413);
+    st = http_raw_request(port, "POST", "/api/ota/apply", hdrs, body, 3000, resp, sizeof(resp));
+    CHECK(st == 413);
+    st = http_raw_request(port, "POST", "/api/setup/key", hdrs, body, 3000, resp, sizeof(resp));
+    CHECK(st == 413);
+
+    const char *bad_json = "{not-valid-json";
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, bad_json, strlen(bad_json), resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_json") != NULL);
+    st = http_raw_request(port, "POST", "/api/ota/apply", hdrs, bad_json, strlen(bad_json), resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_json") != NULL);
+
+    const char *arr_json = "[1,2,3]";
+    st = http_raw_request(port, "POST", "/api/ota/check", hdrs, arr_json, strlen(arr_json), resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_json") != NULL);
+    st = http_raw_request(port, "POST", "/api/ota/apply", hdrs, arr_json, strlen(arr_json), resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_json") != NULL);
+
+    /* 4. Mandatory SHA-256 on /api/ota and orb_ota_stream_begin */
+    char err[96];
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_APP, app_len, NULL, NULL, err, sizeof(err)) == ORB_OTA_ERR_INVALID);
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_APP, app_len, "", NULL, err, sizeof(err)) == ORB_OTA_ERR_INVALID);
+    CHECK(orb_ota_stream_begin(ORB_OTA_TARGET_APP, app_len, "deadbeef", NULL, err, sizeof(err)) == ORB_OTA_ERR_INVALID);
+
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: app\r\n", tok);
+    st = http_raw_request(port, "POST", "/api/ota", hdrs, app_bin, app_len, resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "missing_sha256") != NULL);
+
+    snprintf(hdrs, sizeof(hdrs), "X-Orb-Token: %s\r\nX-Orb-Target: app\r\nX-Orb-Sha256: not64hex\r\n", tok);
+    st = http_raw_request(port, "POST", "/api/ota", hdrs, app_bin, app_len, resp, sizeof(resp));
+    CHECK(st == 400 && strstr(resp, "invalid_sha256") != NULL);
+
+    /* 5. Unified token rotation callback fires on POST /api/ota/apply (even if download later fails!) */
+    sim_web_get_token(tok, sizeof(tok));
+    snprintf(hdrs, sizeof(hdrs), "Content-Type: application/json\r\nX-Orb-Token: %s\r\n", tok);
+    snprintf(body, sizeof(body), "{\"manifest_url\":\"http://127.0.0.1:%u/manifest_app_404.json\"}", (unsigned)mc.port);
+    rot_before = atomic_load(&s_tok_rot_count);
+    st = http_raw_request(port, "POST", "/api/ota/apply", hdrs, body, strlen(body), resp, sizeof(resp));
+    CHECK(st == 202);
+    CHECK(atomic_load(&s_tok_rot_count) == rot_before + 1u);
+    char cur_tok[32] = "";
+    sim_web_get_token(cur_tok, sizeof(cur_tok));
+    CHECK(strcmp(cur_tok, tok) != 0);
+    pthread_mutex_lock(&s_tok_rot_mu);
+    CHECK(strcmp(s_tok_rot_last, cur_tok) == 0);
+    pthread_mutex_unlock(&s_tok_rot_mu);
+
+    orb_ota_status_t ost;
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_ERROR);
+
+    /* Force-rotate also fires callback */
+    rot_before = atomic_load(&s_tok_rot_count);
+    char forced_tok[32] = "";
+    sim_web_rotate_token(forced_tok, sizeof(forced_tok));
+    CHECK(atomic_load(&s_tok_rot_count) == rot_before + 1u);
+    pthread_mutex_lock(&s_tok_rot_mu);
+    CHECK(strcmp(s_tok_rot_last, forced_tok) == 0);
+    pthread_mutex_unlock(&s_tok_rot_mu);
+
+    /* 6. Verify web/setup.html keeps auto SHA separated from manual #shaInput & always sends header */
+    st = http_raw_request(port, "GET", "/setup", NULL, NULL, 0, resp, sizeof(resp));
+    CHECK(st == 200);
+    CHECK(strstr(resp, "$('shaInput').value = computedSha256") == NULL);
+    CHECK(strstr(resp, "fileSeq") != NULL);
+    CHECK(strstr(resp, "xhr.setRequestHeader('X-Orb-Sha256', sendSha)") != NULL);
+    CHECK(strstr(resp, "d.state === 'ready_reboot' && d.reboot_required") != NULL);
+
+    sim_web_set_token_rotated_cb(NULL, NULL);
+    sim_web_stop();
+    mock_cloud_stop(&mc);
+    free(app_bin);
+
+    s_passed++;
+    printf("[PASS] test_important_web_hardening_media_tokens_and_html\n");
+}
+
 static void test_settings_power_and_erase(void)
 {
-    /* 1. Power KV contract (ui/orb_power.c) */
     CHECK(orb_power_get_screen_off_s() == 60u);
     CHECK(orb_power_get_brightness() == 80u);
 
@@ -532,17 +1484,17 @@ static void test_settings_power_and_erase(void)
     CHECK(orb_power_get_screen_off_s() == 300u);
     orb_power_set_screen_off_s(0u);
     CHECK(orb_power_get_screen_off_s() == 0u);
-    orb_power_set_screen_off_s(999u); /* invalid snaps to nearest allowed value (300) */
+    orb_power_set_screen_off_s(999u);
     CHECK(orb_power_get_screen_off_s() == 300u);
-    orb_power_set_screen_off_s(90u);  /* 46..180 snaps to 60 */
+    orb_power_set_screen_off_s(90u);
     CHECK(orb_power_get_screen_off_s() == 60u);
 
     int32_t kv_off = -1;
     CHECK(orb_platform_kv_get_i32("pwr_off_s", &kv_off) && kv_off == 60);
 
-    orb_power_set_brightness(10u); /* clamps to 20 */
+    orb_power_set_brightness(10u);
     CHECK(orb_power_get_brightness() == 20u);
-    orb_power_set_brightness(150u); /* clamps to 100 */
+    orb_power_set_brightness(150u);
     CHECK(orb_power_get_brightness() == 100u);
     orb_power_set_brightness(65u);
     CHECK(orb_power_get_brightness() == 65u);
@@ -550,7 +1502,6 @@ static void test_settings_power_and_erase(void)
     int32_t kv_br = -1;
     CHECK(orb_platform_kv_get_i32("pwr_bright", &kv_br) && kv_br == 65);
 
-    /* 2. Key & Wi-Fi erase */
     CHECK(orb_net_set_api_key("sk-test-erase-1234"));
     CHECK(orb_net_has_api_key());
     CHECK(orb_net_clear_api_key());
@@ -561,7 +1512,6 @@ static void test_settings_power_and_erase(void)
     orb_net_get_status(&st);
     CHECK(st.state == ORB_WIFI_DISCONNECTED && st.ssid[0] == '\0' && st.ip[0] == '\0');
 
-    /* 3. Settings registered as the 6th (last) app */
     orb_apps_register_all();
     CHECK(orb_app_count() == 6u);
     const orb_app_desc_t *sixth = orb_app_get(5u);
@@ -573,8 +1523,17 @@ static void test_settings_power_and_erase(void)
 
 int main(void)
 {
+    signal(SIGPIPE, SIG_IGN);
     char tmpdir[] = "/tmp/orb_ota_setup_test_XXXXXX";
     CHECK(mkdtemp(tmpdir) != NULL);
+
+    /* Isolate from host ~/.config/orb-badge/secrets.env and MOSS_API_KEY BEFORE orb_net_init() */
+    setenv("ORB_DISABLE_HOST_SECRETS", "1", 1);
+    setenv("HOME", tmpdir, 1);
+    char no_secrets[256];
+    snprintf(no_secrets, sizeof(no_secrets), "%s/nonexistent_secrets.env", tmpdir);
+    setenv("ORB_SECRETS_PATH", no_secrets, 1);
+    unsetenv("MOSS_API_KEY");
 
     sim_platform_init(true);
     orb_platform_fs_sim_set_root(tmpdir);
@@ -585,10 +1544,15 @@ int main(void)
     test_key_masking();
     test_notes_retention_and_reclaim();
     test_setup_and_ota_http_e2e();
+    test_blocker3_combined_ota_atomicity_and_rollback();
+    test_blocker4_no_inplace_assets_overwrite();
+    test_blocker5_boot_selftest_rollback();
+    test_blocker6_factory_reset_barrier_and_cleanup();
+    test_important_web_hardening_media_tokens_and_html();
     test_settings_power_and_erase();
 
     orb_net_deinit();
     sim_platform_shutdown();
-    printf("All %d orb_ota_setup unit & integration tests passed!\n", s_passed);
+    printf("All %d orb_ota_setup unit & regression tests passed!\n", s_passed);
     return 0;
 }

@@ -1859,10 +1859,15 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
     }
 
     s_online_running = true;
+    s_status.state = ORB_OTA_STATE_CHECKING;
+    s_status.progress_pct = 0;
     s_status.reboot_required = false;
+    s_status.error[0] = '\0';
+    snprintf(s_status.stage, sizeof(s_status.stage), "正在准备在线升级...");
     pthread_t th;
     if (pthread_create(&th, NULL, sim_online_thread, url) != 0) {
         s_online_running = false;
+        s_status.state = ORB_OTA_STATE_IDLE;
         free(url);
         pthread_mutex_unlock(&s_mu);
         set_err(err_buf, err_sz, "创建升级线程失败");

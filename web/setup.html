@@ -520,7 +520,7 @@ body { padding-bottom: calc(40px + env(safe-area-inset-bottom)); }
 
   $('shaInput').addEventListener('input', updateUploadReadyState);
 
-  $('dropzone').addEventListener('click', () => $('otaFile').click());
+  $('dropzone').addEventListener('click', () => { if (!uploadingOta) $('otaFile').click(); });
   $('otaFile').addEventListener('change', async () => {
     const seq = ++fileSeq;
     const f = $('otaFile').files && $('otaFile').files[0];

@@ -1575,6 +1575,16 @@ static void *sim_web_thread_main(void *arg)
             int cfd = accept(s_sw.listen_fd, (struct sockaddr *)&peer, &plen);
             if (cfd >= 0) {
                 handle_client(cfd);
+                /* RFC 7230 §6.6 graceful half-close: avoid TCP RST discarding early 4xx/5xx responses */
+                shutdown(cfd, SHUT_WR);
+                struct pollfd dpfd = { .fd = cfd, .events = POLLIN, .revents = 0 };
+                char dbuf[4096];
+                size_t drained = 0;
+                while (drained < 512u * 1024u && poll(&dpfd, 1, 50) > 0) {
+                    ssize_t dn = recv(cfd, dbuf, sizeof(dbuf), 0);
+                    if (dn <= 0) break;
+                    drained += (size_t)dn;
+                }
                 close(cfd);
             }
         }

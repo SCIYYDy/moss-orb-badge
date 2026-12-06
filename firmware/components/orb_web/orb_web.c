@@ -349,7 +349,7 @@ static orb_body_recv_err_t recv_json_body(httpd_req_t *req, size_t max_len, int6
     if (req->content_len == 0) {
         return ORB_BODY_EMPTY;
     }
-    if (req->content_len < 0 || (size_t)req->content_len > max_len) {
+    if ((size_t)req->content_len > max_len) {
         return ORB_BODY_TOO_LARGE;
     }
 

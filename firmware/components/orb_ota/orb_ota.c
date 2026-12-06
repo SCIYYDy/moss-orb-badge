@@ -2505,13 +2505,18 @@ int orb_ota_start_online_update(const char *url_override, char *err_buf, size_t 
     }
 
     s_online_running = true;
+    s_status.state = ORB_OTA_STATE_CHECKING;
+    s_status.progress_pct = 0;
     s_status.reboot_required = false;
+    s_status.error[0] = '\0';
+    snprintf(s_status.stage, sizeof(s_status.stage), "正在准备在线升级...");
     /* Internal SRAM stack required because this worker writes SPI Flash / FATFS / NVS */
     BaseType_t ok = xTaskCreatePinnedToCore(
         online_ota_task, "orb_ota_worker",
         OTA_WORKER_STACK_SIZE, url_copy, 4, NULL, 0);
     if (ok != pdPASS) {
         s_online_running = false;
+        s_status.state = ORB_OTA_STATE_IDLE;
         free(url_copy);
         unlock_ota();
         set_err(err_buf, err_sz, "启动升级任务失败");
