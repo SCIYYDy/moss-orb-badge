@@ -17,6 +17,7 @@ Format (all little-endian):
 """
 
 import argparse
+import json
 import os
 import struct
 import sys
@@ -24,6 +25,7 @@ import zlib
 
 ORBA_MAGIC = b"ORBA"
 ORBA_VERSION = 1
+ORBA_META_ENTRY_NAME = "orb_assets_meta.json"
 ALIGN = 16
 
 
@@ -55,7 +57,12 @@ def main() -> int:
     ap.add_argument("--partitions-csv", help="Optional partitions.csv to validate partition size")
     ap.add_argument("--partition-label", default="assets", help="Partition name in partitions.csv")
     ap.add_argument("--max-size", type=lambda x: int(x, 0), default=0, help="Explicit max size in bytes")
+    ap.add_argument("--resource-version", type=int, default=1, help="Logical assets resource version (>=1, stored in orb_assets_meta.json)")
     args = ap.parse_args()
+
+    if args.resource_version < 1:
+        print(f"ERROR: --resource-version must be >= 1 (got {args.resource_version})", file=sys.stderr)
+        return 1
 
     required_files = [
         "orb_font_ui_20.bin",
@@ -72,6 +79,15 @@ def main() -> int:
             return 1
         with open(p, "rb") as f:
             blobs.append((name, f.read()))
+
+    meta_bytes = json.dumps(
+        {
+            "format_version": ORBA_VERSION,
+            "resource_version": args.resource_version,
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    blobs.append((ORBA_META_ENTRY_NAME, meta_bytes))
 
     header_size = 20
     table_size = len(blobs) * 40
@@ -119,10 +135,14 @@ def main() -> int:
         free_pct = 100.0 * free_b / max_size
         print(
             f"[pack_assets] wrote {args.out}: {total_size:,d} B (0x{total_size:x}) / "
-            f"{max_size:,d} B (0x{max_size:x}) — {free_b:,d} B ({free_pct:.1f}%) free, crc32=0x{crc:08x}"
+            f"{max_size:,d} B (0x{max_size:x}) — {free_b:,d} B ({free_pct:.1f}%) free, "
+            f"format_version={ORBA_VERSION}, resource_version={args.resource_version}, crc32=0x{crc:08x}"
         )
     else:
-        print(f"[pack_assets] wrote {args.out}: {total_size:,d} B (0x{total_size:x}), crc32=0x{crc:08x}")
+        print(
+            f"[pack_assets] wrote {args.out}: {total_size:,d} B (0x{total_size:x}), "
+            f"format_version={ORBA_VERSION}, resource_version={args.resource_version}, crc32=0x{crc:08x}"
+        )
     return 0
 
 
