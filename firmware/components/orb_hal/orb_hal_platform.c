@@ -261,7 +261,8 @@ bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size)
 
 bool orb_platform_kv_erase(const char *key)
 {
-    return orb_platform_kv_erase_ex(key) == ORB_KV_OK;
+    orb_kv_err_t rc = orb_platform_kv_erase_ex(key);
+    return (rc == ORB_KV_OK || rc == ORB_KV_NOT_FOUND);
 }
 
 bool orb_platform_power_read(orb_power_status_t *out)

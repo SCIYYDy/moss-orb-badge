@@ -203,12 +203,8 @@ static bool kv_erase_i32_checked(const char *key)
     return orb_platform_kv_get_i32_ex(key, &dummy) == ORB_KV_NOT_FOUND;
 }
 
-static bool kv_erase_str_checked(const char *key)
+static bool kv_verify_str_absent(const char *key)
 {
-    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
-    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) {
-        return false;
-    }
     char tmp[8];
     orb_kv_err_t gr = orb_platform_kv_get_str_ex(key, tmp, sizeof(tmp));
     memset(tmp, 0, sizeof(tmp));
@@ -237,14 +233,13 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
     bool web_quiesced   = orb_reset_barrier_wait_quiesce(5000);
     bool media_quiesced = orb_media_write_barrier_wait_quiesce(5000);
 
-    /* 4. Erase API Key & Wi-Fi credentials; verify NOT_FOUND (not KV I/O error!) */
+    /* 4. Erase API Key (idempotent, already readback-verifies NOT_FOUND) & Wi-Fi credentials */
     bool key_cleared = orb_net_clear_api_key();
-    bool key_kv_gone = kv_erase_str_checked("moss_api_key");
-    res.api_key_ok = web_quiesced && key_cleared && key_kv_gone && !orb_net_has_api_key();
+    res.api_key_ok = web_quiesced && key_cleared && !orb_net_has_api_key();
 
     res.wifi_ok = web_quiesced && orb_net_clear_wifi();
 
-    /* 5. Wipe Frame media, Meeting notes (+ verified mtg_last_* NOT_FOUND), and OTA state */
+    /* 5. Wipe Frame media, Meeting notes (verify mtg_last_* NOT_FOUND without double-erase), and OTA state */
     res.media_ok = media_quiesced && web_quiesced && orb_media_wipe_all();
     orb_frame_reload_media();
 
@@ -255,7 +250,7 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
     };
     bool mtg_kv_gone = true;
     for (size_t i = 0; i < sizeof(kMtgKvKeys) / sizeof(kMtgKvKeys[0]); i++) {
-        mtg_kv_gone &= kv_erase_str_checked(kMtgKvKeys[i]);
+        mtg_kv_gone &= kv_verify_str_absent(kMtgKvKeys[i]);
     }
     res.notes_ok = notes_wiped && mtg_kv_gone;
 
@@ -1795,7 +1790,18 @@ static void tick_hold_confirm(uint32_t now_ms)
 
         if (s_st.page == ORB_SETTINGS_PAGE_API_KEY_ERASE) {
             disconnect_active_key_services();
-            (void)orb_net_clear_api_key();
+            if (!orb_net_clear_api_key()) {
+                s_st.hold_done   = false;
+                s_st.hold_active = false;
+                if (s_st.hold_arc) lv_arc_set_value(s_st.hold_arc, 0);
+                if (s_st.hold_pct_lbl) lv_label_set_text(s_st.hold_pct_lbl, "长按 2 秒");
+                if (s_st.hold_hint_lbl) {
+                    lv_label_set_text(s_st.hold_hint_lbl, "清除失败，请重试");
+                    lv_obj_set_style_text_color(s_st.hold_hint_lbl, orb_color_hex(SET_WARN_HEX), 0);
+                }
+                orb_feedback(ORB_FB_WARN, s_st.hold_arc);
+                return;
+            }
             orb_feedback(ORB_FB_SUCCESS, NULL);
             show_page(ORB_SETTINGS_PAGE_API_KEY);
             refresh_list_values();

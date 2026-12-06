@@ -2936,6 +2936,84 @@ static void test_r8_blocker2_write_failures_preserve_notes(void)
     printf("[PASS] test_r8_blocker2_write_failures_preserve_notes\n");
 }
 
+/* ---- R8 Important 1: Idempotent API Key Clear & No-Key Factory Reset ---- */
+
+static void test_r8_important1_factory_reset_without_key_idempotent(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    sim_fs_set_write_fail(false);
+    sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    orb_reset_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_media_write_barrier_end();
+
+    /* 1. Set API Key, erase it once, verify idempotent second erase & kv_erase */
+    CHECK(orb_net_set_api_key("sk-r8-idempotent-test-1234"));
+    CHECK(orb_net_has_api_key());
+    CHECK(orb_net_clear_api_key());
+    CHECK(!orb_net_has_api_key());
+
+    /* Second clear when key is already NOT_FOUND MUST return true */
+    CHECK(orb_net_clear_api_key());
+    CHECK(orb_platform_kv_erase("moss_api_key"));
+    CHECK(orb_platform_kv_erase_ex("moss_api_key") == ORB_KV_NOT_FOUND);
+
+    /* 2. Factory reset AFTER Key was already erased MUST succeed cleanly! */
+    orb_factory_reset_result_t res;
+    CHECK(orb_settings_execute_factory_reset(&res));
+    CHECK(res.ok && res.api_key_ok && res.wifi_ok && res.media_ok &&
+          res.notes_ok && res.ota_ok && res.kv_ok && res.failed_mask == 0);
+    orb_media_write_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
+
+    /* 3. Second back-to-back factory reset with ALL KV keys already absent MUST also succeed! */
+    CHECK(orb_settings_execute_factory_reset(&res));
+    CHECK(res.ok && res.failed_mask == 0);
+    orb_media_write_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
+
+    /* 4. Real KV WRITE_IO error on "moss_api_key" MUST make orb_net_clear_api_key() & reset fail! */
+    CHECK(orb_net_set_api_key("sk-r8-iofail-test-5678"));
+    sim_kv_test_set_fault(SIM_KV_FAULT_WRITE_IO, "moss_api_key", 0, -1);
+    CHECK(!orb_net_clear_api_key());
+    CHECK(orb_net_has_api_key()); /* Status must NOT falsely flip to cleared on I/O error */
+    CHECK(!orb_settings_execute_factory_reset(&res));
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    CHECK(!res.ok && !res.api_key_ok && (res.failed_mask & (1u << 0)) != 0);
+
+    /* 5. Real KV READ_IO error on "moss_api_key" during readback MUST also fail clear & reset! */
+    sim_kv_test_set_fault(SIM_KV_FAULT_READ_IO, "moss_api_key", 0, -1);
+    CHECK(!orb_net_clear_api_key());
+    CHECK(!orb_settings_execute_factory_reset(&res));
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    CHECK(!res.ok && !res.api_key_ok && (res.failed_mask & (1u << 0)) != 0);
+
+    /* 6. Typed KV semantics in simulator match ESP-IDF NVS (wrong type -> NOT_FOUND) */
+    CHECK(orb_platform_kv_set_i32_ex("r8_typed_k", 42) == ORB_KV_OK);
+    char sbuf[16];
+    uint8_t bbuf[8];
+    size_t bsz = sizeof(bbuf);
+    CHECK(orb_platform_kv_get_str_ex("r8_typed_k", sbuf, sizeof(sbuf)) == ORB_KV_NOT_FOUND);
+    CHECK(orb_platform_kv_get_blob_ex("r8_typed_k", bbuf, &bsz) == ORB_KV_NOT_FOUND);
+    int32_t iv = 0;
+    CHECK(orb_platform_kv_get_i32_ex("r8_typed_k", &iv) == ORB_KV_OK && iv == 42);
+    CHECK(orb_platform_kv_erase("r8_typed_k"));
+
+    /* Final clean factory reset after clearing faults */
+    CHECK(orb_settings_execute_factory_reset(&res));
+    CHECK(res.ok && res.failed_mask == 0);
+    orb_media_write_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
+
+    s_passed++;
+    printf("[PASS] test_r8_important1_factory_reset_without_key_idempotent\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -2976,6 +3054,7 @@ int main(void)
     test_r5_important5_kv_io_error_vs_not_found();
     test_r8_blocker1_cancel_otadata_two_sector_and_powercut();
     test_r8_blocker2_write_failures_preserve_notes();
+    test_r8_important1_factory_reset_without_key_idempotent();
 
     orb_net_deinit();
     sim_platform_shutdown();

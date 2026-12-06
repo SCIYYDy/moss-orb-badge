@@ -212,13 +212,24 @@ bool orb_net_has_api_key(void)
 
 bool orb_net_clear_api_key(void)
 {
-    bool ok = orb_platform_kv_erase(ORB_API_KEY_KV);
+    orb_kv_err_t er = orb_platform_kv_erase_ex(ORB_API_KEY_KV);
+    bool ok = (er == ORB_KV_OK || er == ORB_KV_NOT_FOUND);
+    if (ok) {
+        char probe[8];
+        orb_kv_err_t gr = orb_platform_kv_get_str_ex(ORB_API_KEY_KV, probe, sizeof(probe));
+        secure_zero(probe, sizeof(probe));
+        ok = (gr == ORB_KV_NOT_FOUND);
+    }
+    if (!ok) {
+        ESP_LOGE(TAG, "Failed erasing MOSS API Key from NVS (err=%d)", (int)er);
+        return false;
+    }
     lock_state();
     s_status.has_api_key = false;
     unlock_state();
-    ESP_LOGI(TAG, "MOSS API Key erased from NVS");
+    ESP_LOGI(TAG, "MOSS API Key cleared from NVS (rc=%d)", (int)er);
     emit_status();
-    return ok;
+    return true;
 }
 
 bool orb_net_clear_wifi(void)

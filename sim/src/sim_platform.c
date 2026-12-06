@@ -14,11 +14,19 @@
 #define KV_MAX_KEY 32
 #define KV_MAX_VAL 256
 
+typedef enum {
+    KV_TYPE_NONE = 0,
+    KV_TYPE_I32,
+    KV_TYPE_STR,
+    KV_TYPE_BLOB,
+} kv_type_t;
+
 typedef struct {
-    char    key[KV_MAX_KEY];
-    uint8_t data[KV_MAX_VAL];
-    size_t  len;
-    bool    used;
+    char      key[KV_MAX_KEY];
+    uint8_t   data[KV_MAX_VAL];
+    size_t    len;
+    kv_type_t type;
+    bool      used;
 } kv_entry_t;
 
 static bool      s_headless = false;
@@ -376,7 +384,7 @@ static kv_entry_t *kv_find(const char *key, bool create)
     return NULL;
 }
 
-orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_size)
+static orb_kv_err_t kv_get_typed(const char *key, kv_type_t expect_type, void *buf, size_t *io_size)
 {
     if (!key || !buf || !io_size) return ORB_KV_ERR_ARG;
     pthread_mutex_lock(&s_kv_mu);
@@ -385,7 +393,7 @@ orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_
         return ORB_KV_ERR_IO;
     }
     kv_entry_t *e = kv_find(key, false);
-    if (!e) {
+    if (!e || e->type != expect_type) {
         pthread_mutex_unlock(&s_kv_mu);
         return ORB_KV_NOT_FOUND;
     }
@@ -400,7 +408,7 @@ orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_
     return ORB_KV_OK;
 }
 
-orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size_t size)
+static orb_kv_err_t kv_set_typed(const char *key, kv_type_t type, const void *data, size_t size)
 {
     if (!key || !data) return ORB_KV_ERR_ARG;
     if (size > KV_MAX_VAL) return ORB_KV_ERR_SPACE;
@@ -415,16 +423,27 @@ orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size
         return ORB_KV_ERR_SPACE;
     }
     if (size > 0) memcpy(e->data, data, size);
-    e->len = size;
+    e->len  = size;
+    e->type = type;
     pthread_mutex_unlock(&s_kv_mu);
     return ORB_KV_OK;
+}
+
+orb_kv_err_t orb_platform_kv_get_blob_ex(const char *key, void *buf, size_t *io_size)
+{
+    return kv_get_typed(key, KV_TYPE_BLOB, buf, io_size);
+}
+
+orb_kv_err_t orb_platform_kv_set_blob_ex(const char *key, const void *data, size_t size)
+{
+    return kv_set_typed(key, KV_TYPE_BLOB, data, size);
 }
 
 orb_kv_err_t orb_platform_kv_get_i32_ex(const char *key, int32_t *out_val)
 {
     if (!key || !out_val) return ORB_KV_ERR_ARG;
     size_t sz = sizeof(int32_t);
-    orb_kv_err_t rc = orb_platform_kv_get_blob_ex(key, out_val, &sz);
+    orb_kv_err_t rc = kv_get_typed(key, KV_TYPE_I32, out_val, &sz);
     if (rc == ORB_KV_OK && sz != sizeof(int32_t)) return ORB_KV_ERR_IO;
     return rc;
 }
@@ -432,14 +451,14 @@ orb_kv_err_t orb_platform_kv_get_i32_ex(const char *key, int32_t *out_val)
 orb_kv_err_t orb_platform_kv_set_i32_ex(const char *key, int32_t val)
 {
     if (!key) return ORB_KV_ERR_ARG;
-    return orb_platform_kv_set_blob_ex(key, &val, sizeof(val));
+    return kv_set_typed(key, KV_TYPE_I32, &val, sizeof(val));
 }
 
 orb_kv_err_t orb_platform_kv_get_str_ex(const char *key, char *buf, size_t buf_size)
 {
     if (!key || !buf || buf_size == 0) return ORB_KV_ERR_ARG;
     size_t sz = buf_size - 1;
-    orb_kv_err_t rc = orb_platform_kv_get_blob_ex(key, buf, &sz);
+    orb_kv_err_t rc = kv_get_typed(key, KV_TYPE_STR, buf, &sz);
     if (rc == ORB_KV_OK) {
         buf[sz] = '\0';
     }
@@ -449,7 +468,7 @@ orb_kv_err_t orb_platform_kv_get_str_ex(const char *key, char *buf, size_t buf_s
 orb_kv_err_t orb_platform_kv_set_str_ex(const char *key, const char *val)
 {
     if (!key || !val) return ORB_KV_ERR_ARG;
-    return orb_platform_kv_set_blob_ex(key, val, strlen(val));
+    return kv_set_typed(key, KV_TYPE_STR, val, strlen(val));
 }
 
 orb_kv_err_t orb_platform_kv_erase_ex(const char *key)
@@ -466,7 +485,8 @@ orb_kv_err_t orb_platform_kv_erase_ex(const char *key)
         return ORB_KV_NOT_FOUND;
     }
     memset(e->data, 0, sizeof(e->data));
-    e->len = 0;
+    e->len  = 0;
+    e->type = KV_TYPE_NONE;
     e->used = false;
     pthread_mutex_unlock(&s_kv_mu);
     return ORB_KV_OK;
@@ -504,7 +524,8 @@ bool orb_platform_kv_set_blob(const char *key, const void *data, size_t size)
 
 bool orb_platform_kv_erase(const char *key)
 {
-    return orb_platform_kv_erase_ex(key) == ORB_KV_OK;
+    orb_kv_err_t rc = orb_platform_kv_erase_ex(key);
+    return (rc == ORB_KV_OK || rc == ORB_KV_NOT_FOUND);
 }
 
 bool orb_platform_power_read(orb_power_status_t *out)

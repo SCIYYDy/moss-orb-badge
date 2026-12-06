@@ -203,7 +203,17 @@ bool orb_net_has_api_key(void)
 
 bool orb_net_clear_api_key(void)
 {
-    (void)orb_platform_kv_erase(SIM_API_KEY_KV_NAME);
+    orb_kv_err_t er = orb_platform_kv_erase_ex(SIM_API_KEY_KV_NAME);
+    bool ok = (er == ORB_KV_OK || er == ORB_KV_NOT_FOUND);
+    if (ok) {
+        char probe[8];
+        orb_kv_err_t gr = orb_platform_kv_get_str_ex(SIM_API_KEY_KV_NAME, probe, sizeof(probe));
+        memset(probe, 0, sizeof(probe));
+        ok = (gr == ORB_KV_NOT_FOUND);
+    }
+    if (!ok) {
+        return false;
+    }
     pthread_mutex_lock(&s_net_mu);
     s_api_key_erased = true;
     s_status.has_api_key = false;

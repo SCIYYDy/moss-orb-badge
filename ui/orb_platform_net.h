@@ -121,7 +121,11 @@ bool orb_net_set_api_key(const char *api_key);
 /** Returns true if a non-empty API key is available. */
 bool orb_net_has_api_key(void);
 
-/** Erase stored MOSS API Key from NVS / KV store. */
+/**
+ * Erase stored MOSS API Key from NVS / KV store (idempotent).
+ * Returns true if the key was erased or was already absent (ORB_KV_NOT_FOUND)
+ * and readback confirms absence; returns false only on KV/NVS I/O error.
+ */
 bool orb_net_clear_api_key(void);
 
 /** Erase stored Wi-Fi credentials and disconnect STA (used by Factory Reset / Re-provision). */
