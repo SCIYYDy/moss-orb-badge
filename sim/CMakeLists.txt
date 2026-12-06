@@ -353,3 +353,6 @@ set_tests_properties(
 
 # R2: link display-layer subtitle emoji filter into MOSS emotion/subtitle unit test
 target_sources(test_moss_emotion_rules PRIVATE ../ui/apps/moss/orb_moss_subtitle.c)
+
+# R9: link pthreads into test_svc_asr_rt for mutex-protected ASR state & firmware WS host tests
+target_link_libraries(test_svc_asr_rt PRIVATE Threads::Threads)

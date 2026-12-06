@@ -107,17 +107,76 @@ static void ws_free_detached_nodes(orb_ws_t *ws, orb_ws_tx_node_t *head,
     while (head) {
         orb_ws_tx_node_t *next = head->next;
         if (tx_cb) {
-            orb_ws_tx_result_t res;
-            res.tx_class = head->tx_class;
-            res.binary = head->binary;
-            res.len = head->len;
-            res.outcome = ORB_WS_TX_OUTCOME_DROPPED;
-            res.err_code = ORB_NET_ERR_CLOSED;
-            tx_cb(ws, &res, ud);
+            bool skip = false;
+            if (ws && ws->q_mu) {
+                xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+                skip = ws->destroying;
+                xSemaphoreGive(ws->q_mu);
+            }
+            if (!skip) {
+                orb_ws_tx_result_t res;
+                res.tx_class = head->tx_class;
+                res.binary = head->binary;
+                res.len = head->len;
+                res.outcome = ORB_WS_TX_OUTCOME_DROPPED;
+                res.err_code = ORB_NET_ERR_CLOSED;
+                tx_cb(ws, &res, ud);
+            }
         }
         orb_net_free(head->data);
         orb_net_free(head);
         head = next;
+    }
+}
+
+static void ws_finalize_closed_on_tx(orb_ws_t *ws, uint16_t fallback_code,
+                                     const char *fallback_reason)
+{
+    orb_ws_tx_node_t *dropped = NULL;
+    orb_ws_tx_result_cb_t drop_cb = NULL;
+    void *drop_ud = NULL;
+    orb_ws_event_cb_t ev_cb = NULL;
+    void *ev_ud = NULL;
+    bool should_notify = false;
+    uint16_t code = fallback_code ? fallback_code : 1006;
+
+    xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+    ws->connected = false;
+    ws->closing = false;
+    ws->closed = true;
+    ws->close_req = false;
+    dropped = ws_detach_tx_queue_locked(ws);
+    if (!ws->destroying) {
+        drop_cb = ws->on_tx_result;
+        drop_ud = ws->user_data;
+        if (!ws->closed_notified) {
+            ws->closed_notified = true;
+            should_notify = true;
+            if (ws->last_close_code != 0) {
+                code = ws->last_close_code;
+                snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                         ws->last_close_reason);
+            } else {
+                ws->last_close_code = code;
+                snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                         fallback_reason ? fallback_reason : "");
+            }
+            ev_cb = ws->on_event;
+            ev_ud = ws->user_data;
+        }
+    }
+    xSemaphoreGive(ws->q_mu);
+
+    if (dropped) {
+        ws_free_detached_nodes(ws, dropped, drop_cb, drop_ud);
+    }
+    if (should_notify && ev_cb) {
+        orb_ws_event_t ev = {
+            .type = ORB_WS_EVT_CLOSED,
+            .close_code = code,
+            .close_reason = ws->notify_close_reason,
+        };
+        ev_cb(ws, &ev, ev_ud);
     }
 }
 
@@ -182,6 +241,7 @@ static void ws_tx_task_fn(void *arg)
                 do_exit = true;
             } else if (ws->closed) {
                 dropped = ws_detach_tx_queue_locked(ws);
+                ws->close_req = false;
                 drop_cb = ws->on_tx_result;
                 drop_ud = ws->user_data;
             } else if (ws->tx_head) {
@@ -229,7 +289,11 @@ static void ws_tx_task_fn(void *arg)
                             client, (const char *)node->data, (int)node->len,
                             pdMS_TO_TICKS(ORB_WS_TX_SEND_TIMEOUT_MS));
                     }
-                    if (r < 0) {
+                    /* ESP-IDF esp_websocket_client.c:742-768 returns 0 (and aborts the
+                     * connection) when esp_transport_ws_send_raw() writes 0 bytes for a
+                     * positive-length frame; treat any return < 0 or short write < len
+                     * as a wire-write failure. */
+                    if (r < 0 || (size_t)r < node->len) {
                         outcome = ORB_WS_TX_OUTCOME_FAILED;
                         err_code = ORB_NET_ERR_IO;
                         ESP_LOGW(TAG, "WS TX %s/%s (%u B) failed (r=%d)",
@@ -248,17 +312,33 @@ static void ws_tx_task_fn(void *arg)
             }
 
             if (do_close) {
-                if (client && esp_websocket_client_is_connected(client)) {
-                    esp_err_t cerr = esp_websocket_client_close_with_code(
-                        client,
-                        (int)close_code,
-                        ws->tx_close_reason,
-                        (int)strlen(ws->tx_close_reason),
-                        pdMS_TO_TICKS(ORB_WS_TX_CLOSE_TIMEOUT_MS));
-                    if (cerr != ESP_OK) {
-                        ESP_LOGW(TAG, "WS close_with_code(%u) returned %d",
-                                 (unsigned)close_code, (int)cerr);
+                if (client) {
+                    esp_err_t cerr = ESP_FAIL;
+                    if (esp_websocket_client_is_connected(client)) {
+                        cerr = esp_websocket_client_close_with_code(
+                            client,
+                            (int)close_code,
+                            ws->tx_close_reason,
+                            (int)strlen(ws->tx_close_reason),
+                            pdMS_TO_TICKS(ORB_WS_TX_CLOSE_TIMEOUT_MS));
+                        if (cerr != ESP_OK) {
+                            ESP_LOGW(TAG, "WS close_with_code(%u) returned %d",
+                                     (unsigned)close_code, (int)cerr);
+                        }
                     }
+                    if (cerr != ESP_OK) {
+                        xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+                        bool destroying = ws->destroying;
+                        xSemaphoreGive(ws->q_mu);
+                        if (!destroying) {
+                            (void)esp_websocket_client_stop(client);
+                        }
+                        ws_finalize_closed_on_tx(ws, 1006, ws->tx_close_reason);
+                    } else {
+                        ws_finalize_closed_on_tx(ws, close_code, ws->tx_close_reason);
+                    }
+                } else {
+                    ws_finalize_closed_on_tx(ws, 1006, ws->tx_close_reason);
                 }
                 continue;
             }
@@ -287,8 +367,8 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
     switch (event_id) {
         case WEBSOCKET_EVENT_CONNECTED: {
             xSemaphoreTake(ws->q_mu, portMAX_DELAY);
-            bool destroying = ws->destroying;
-            if (!destroying) {
+            bool skip = ws->destroying || ws->closing || ws->closed;
+            if (!skip) {
                 ws->connected = true;
                 ws->closing = false;
                 ws->closed = false;
@@ -296,9 +376,16 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
             }
             xSemaphoreGive(ws->q_mu);
 
+            if (skip) {
+                if (ws->tx_sem) {
+                    xSemaphoreGive(ws->tx_sem);
+                }
+                break;
+            }
+
             ws->rx_len = 0;
             ws->rx_opcode = 0;
-            if (!destroying && ws->on_event) {
+            if (ws->on_event) {
                 orb_ws_event_t ev = {.type = ORB_WS_EVT_CONNECTED};
                 ws->on_event(ws, &ev, ws->user_data);
             }
@@ -410,16 +497,24 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                 should_notify = true;
                 if (ws->last_close_code != 0) {
                     code = ws->last_close_code;
+                    snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                             ws->last_close_reason);
                 } else if (data && data->close_status_code > 0) {
                     code = (uint16_t)data->close_status_code;
                     ws->last_close_code = code;
+                    snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                             ws->last_close_reason);
                 } else if (event_id == WEBSOCKET_EVENT_CLOSED) {
-                    code = 1000;
+                    code = ws->req_close_code ? ws->req_close_code : 1000;
+                    ws->last_close_code = code;
+                    snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                             ws->req_close_reason);
                 } else {
                     code = 1006;
+                    ws->last_close_code = code;
+                    snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
+                             ws->last_close_reason);
                 }
-                snprintf(ws->notify_close_reason, sizeof(ws->notify_close_reason), "%s",
-                         ws->last_close_reason);
             }
             xSemaphoreGive(ws->q_mu);
 
@@ -643,8 +738,6 @@ int orb_ws_close(orb_ws_t *ws, uint16_t close_code, const char *reason)
     ws->close_req = true;
     ws->req_close_code = code;
     snprintf(ws->req_close_reason, sizeof(ws->req_close_reason), "%s", reason ? reason : "");
-    ws->last_close_code = code;
-    snprintf(ws->last_close_reason, sizeof(ws->last_close_reason), "%s", reason ? reason : "");
     xSemaphoreGive(ws->q_mu);
 
     if (ws->tx_sem) {

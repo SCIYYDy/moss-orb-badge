@@ -750,6 +750,8 @@ struct orb_ws {
     bool     stop_requested;
     bool     destroy_requested;
     bool     close_requested;
+    bool     close_frame_sent;
+    bool     peer_closed;
     uint16_t req_close_code;
     char     req_close_reason[128];
 
@@ -845,6 +847,22 @@ static void ws_free_detached_tx_queue(orb_ws_t *ws, ws_tx_node_t *n,
     }
 }
 
+static bool sim_ws_write_ok(int wrote, size_t len)
+{
+    /* Match lws_write() & ESP-IDF esp_websocket_client_send_*() semantics:
+     * negative return OR fewer bytes than requested (including 0 for len > 0)
+     * indicates a transport write failure. */
+    return wrote >= 0 && (size_t)wrote >= len;
+}
+
+#ifdef ORB_SIM_WS_TEST_HOOKS
+extern int orb_sim_ws_test_lws_write(struct lws *wsi, unsigned char *buf, size_t len,
+                                     enum lws_write_protocol proto);
+#define SIM_LWS_WRITE(wsi, buf, len, proto) orb_sim_ws_test_lws_write((wsi), (buf), (len), (proto))
+#else
+#define SIM_LWS_WRITE(wsi, buf, len, proto) lws_write((wsi), (buf), (len), (proto))
+#endif
+
 static void ws_cancel_service_safe(orb_ws_t *ws)
 {
     if (!ws) return;
@@ -882,10 +900,17 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
 
         case LWS_CALLBACK_CLIENT_ESTABLISHED: {
             pthread_mutex_lock(&ws->mu);
-            ws->wsi = wsi;
-            ws->connected = true;
-            bool has_tx = (ws->tx_head != NULL || ws->close_requested);
+            bool abort_early = ws->closing || ws->stop_requested || ws->destroy_requested;
+            if (!abort_early) {
+                ws->wsi = wsi;
+                ws->connected = true;
+            }
+            bool has_tx = (!abort_early && (ws->tx_head != NULL || ws->close_requested));
             pthread_mutex_unlock(&ws->mu);
+
+            if (abort_early) {
+                return -1;
+            }
 
             if (ws->on_event) {
                 orb_ws_event_t ev = {.type = ORB_WS_EVT_CONNECTED};
@@ -916,6 +941,7 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
                 char rsn[128];
                 snprintf(rsn, sizeof(rsn), "%s", ws->req_close_reason);
                 ws->close_requested = false;
+                ws->close_frame_sent = true;
                 ws->last_close_code = code;
                 snprintf(ws->last_close_reason, sizeof(ws->last_close_reason), "%s", rsn);
                 pthread_mutex_unlock(&ws->mu);
@@ -928,8 +954,8 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
 
             if (node) {
                 enum lws_write_protocol proto = node->binary ? LWS_WRITE_BINARY : LWS_WRITE_TEXT;
-                int wrote = lws_write(wsi, node->buf + LWS_PRE, node->len, proto);
-                bool ok = (wrote >= 0);
+                int wrote = SIM_LWS_WRITE(wsi, node->buf + LWS_PRE, node->len, proto);
+                bool ok = sim_ws_write_ok(wrote, node->len);
 
                 pthread_mutex_lock(&ws->mu);
                 if (ok) {
@@ -938,6 +964,9 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
                 } else {
                     if (node->tx_class == ORB_WS_TX_AUDIO) ws->tx_stats.failed_audio++;
                     else ws->tx_stats.failed_control++;
+                    if (ws->last_close_code == 0) {
+                        ws->last_close_code = 1006;
+                    }
                 }
                 orb_ws_tx_result_cb_t tx_cb = ws->destroy_requested ? NULL : ws->on_tx_result;
                 void *ud = ws->user_data;
@@ -1006,6 +1035,7 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
 
         case LWS_CALLBACK_WS_PEER_INITIATED_CLOSE: {
             pthread_mutex_lock(&ws->mu);
+            ws->peer_closed = true;
             if (in && len >= 2) {
                 const uint8_t *b = (const uint8_t *)in;
                 ws->last_close_code = (uint16_t)(((uint16_t)b[0] << 8) | b[1]);
@@ -1027,11 +1057,19 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
             }
             pthread_mutex_lock(&ws->mu);
             ws->connected = false;
+            ws->closing = false;
             ws->wsi = NULL;
+            ws_tx_node_t *dropped = ws_detach_tx_queue_locked(ws);
+            orb_ws_tx_result_cb_t tx_cb = ws->destroy_requested ? NULL : ws->on_tx_result;
+            void *tx_ud = ws->user_data;
             bool should_close = !ws->closed_notified && !ws->destroy_requested;
             ws->closed_notified = true;
             ws->stop_requested = true;
             pthread_mutex_unlock(&ws->mu);
+
+            if (dropped) {
+                ws_free_detached_tx_queue(ws, dropped, tx_cb, tx_ud);
+            }
 
             if (ws->on_event) {
                 orb_ws_event_t e = {
@@ -1055,14 +1093,24 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
         case LWS_CALLBACK_CLIENT_CLOSED: {
             pthread_mutex_lock(&ws->mu);
             ws->connected = false;
+            ws->closing = false;
             ws->wsi = NULL;
-            uint16_t code = ws->last_close_code ? ws->last_close_code : 1000;
+            ws_tx_node_t *dropped = ws_detach_tx_queue_locked(ws);
+            orb_ws_tx_result_cb_t tx_cb = ws->destroy_requested ? NULL : ws->on_tx_result;
+            void *tx_ud = ws->user_data;
+            uint16_t code = ws->last_close_code
+                                ? ws->last_close_code
+                                : ((ws->close_frame_sent || ws->peer_closed) ? 1000 : 1006);
             char rsn[128];
             snprintf(rsn, sizeof(rsn), "%s", ws->last_close_reason);
             bool notify = !ws->closed_notified && !ws->destroy_requested;
             ws->closed_notified = true;
             ws->stop_requested = true;
             pthread_mutex_unlock(&ws->mu);
+
+            if (dropped) {
+                ws_free_detached_tx_queue(ws, dropped, tx_cb, tx_ud);
+            }
 
             if (notify && ws->on_event) {
                 orb_ws_event_t c = {
@@ -1190,11 +1238,16 @@ static void *ws_thread_main(void *arg)
         pthread_mutex_lock(&ws->mu);
         bool stop = ws->stop_requested;
         bool conn = ws->connected;
+        bool close_before_conn = (!conn && ws->close_requested);
         struct lws *w = ws->wsi;
         bool need_write = (w && conn && (ws->tx_head != NULL || ws->close_requested));
         pthread_mutex_unlock(&ws->mu);
 
         if (stop) break;
+        if (close_before_conn) {
+            sim_ws_notify_closed_once(ws, 1006, "closed before connect");
+            break;
+        }
         if (!conn && (orb_net_now_ms() - t_start) > ws->connect_timeout_ms) {
             if (ws->on_event) {
                 orb_ws_event_t e = {.type = ORB_WS_EVT_ERROR, .err_code = ORB_NET_ERR_TIMEOUT, .err_msg = "connect timeout"};

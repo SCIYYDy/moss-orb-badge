@@ -451,11 +451,207 @@ static void test_asr_backpressure_tail_and_stop_retry_and_control_quota(void)
     mock_net_reset();
 }
 
+/* ---- Direct Host Tests of Firmware firmware/components/orb_net/orb_net_ws.c ---- */
+#define ORB_NET_WS_HOST_TEST 1
+#include "../../firmware/components/orb_net/orb_net_ws.c"
+
+typedef struct {
+    atomic_bool connected;
+    atomic_int  connected_events;
+    atomic_int  closed_events;
+    atomic_uint last_close_code;
+    atomic_int  tx_sent_ctrl;
+    atomic_int  tx_sent_audio;
+    atomic_int  tx_failed_ctrl;
+    atomic_int  tx_failed_audio;
+    atomic_int  tx_dropped_ctrl;
+    atomic_int  tx_dropped_audio;
+    pthread_mutex_t log_mu;
+    orb_ws_tx_outcome_t outcomes[16];
+    orb_ws_tx_class_t   classes[16];
+    size_t              lens[16];
+    size_t              outcome_count;
+} fw_ws_r9_obs_t;
+
+static void fw_ws_r9_on_event(orb_ws_t *ws, const orb_ws_event_t *evt, void *ud)
+{
+    (void)ws;
+    fw_ws_r9_obs_t *o = (fw_ws_r9_obs_t *)ud;
+    if (!o || !evt) return;
+    if (evt->type == ORB_WS_EVT_CONNECTED) {
+        atomic_store(&o->connected, true);
+        atomic_fetch_add(&o->connected_events, 1);
+    } else if (evt->type == ORB_WS_EVT_CLOSED) {
+        atomic_store(&o->last_close_code, evt->close_code);
+        atomic_fetch_add(&o->closed_events, 1);
+    }
+}
+
+static void fw_ws_r9_on_tx_result(orb_ws_t *ws, const orb_ws_tx_result_t *res, void *ud)
+{
+    (void)ws;
+    fw_ws_r9_obs_t *o = (fw_ws_r9_obs_t *)ud;
+    if (!o || !res) return;
+    pthread_mutex_lock(&o->log_mu);
+    if (o->outcome_count < 16) {
+        o->outcomes[o->outcome_count] = res->outcome;
+        o->classes[o->outcome_count] = res->tx_class;
+        o->lens[o->outcome_count] = res->len;
+        o->outcome_count++;
+    }
+    pthread_mutex_unlock(&o->log_mu);
+
+    if (res->outcome == ORB_WS_TX_OUTCOME_SENT) {
+        if (res->tx_class == ORB_WS_TX_AUDIO) atomic_fetch_add(&o->tx_sent_audio, 1);
+        else atomic_fetch_add(&o->tx_sent_ctrl, 1);
+    } else if (res->outcome == ORB_WS_TX_OUTCOME_FAILED) {
+        if (res->tx_class == ORB_WS_TX_AUDIO) atomic_fetch_add(&o->tx_failed_audio, 1);
+        else atomic_fetch_add(&o->tx_failed_ctrl, 1);
+    } else if (res->outcome == ORB_WS_TX_OUTCOME_DROPPED) {
+        if (res->tx_class == ORB_WS_TX_AUDIO) atomic_fetch_add(&o->tx_dropped_audio, 1);
+        else atomic_fetch_add(&o->tx_dropped_ctrl, 1);
+    }
+}
+
+static void test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipts(void)
+{
+    /* A. ESP-IDF send returning 0 for positive-length frame (esp_websocket_client.c:742-768)
+     *    MUST be reported as ORB_WS_TX_OUTCOME_FAILED, NOT SENT; trailing queued frame
+     *    MUST be reported as ORB_WS_TX_OUTCOME_DROPPED in FIFO order. */
+    fw_ws_harness_reset();
+    fw_ws_r9_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+
+    orb_ws_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = "ws://127.0.0.1:9999/realtime";
+    cfg.on_event = fw_ws_r9_on_event;
+    cfg.on_tx_result = fw_ws_r9_on_tx_result;
+    cfg.user_data = &obs;
+
+    orb_ws_t *ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) fw_ws_sleep_ms(5);
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    const char *stop_msg = "{\"type\":\"session.stop\"}";
+    const char *trail = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AAAA\"}";
+
+    fw_ws_set_tx_gate(true);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, stop_msg, strlen(stop_msg)), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) < 1; i++) fw_ws_sleep_ms(5);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, trail, strlen(trail), ORB_WS_TX_AUDIO), ORB_NET_OK);
+
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    g_fw_ws.send_return_zero_next = 1;
+    g_fw_ws.hold_tx_gate = false;
+    pthread_cond_broadcast(&g_fw_ws.gate_cv);
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+
+    for (int i = 0; i < 200; i++) {
+        pthread_mutex_lock(&obs.log_mu);
+        size_t cnt = obs.outcome_count;
+        pthread_mutex_unlock(&obs.log_mu);
+        if (cnt >= 2 && atomic_load(&obs.closed_events) >= 1) break;
+        fw_ws_sleep_ms(5);
+    }
+
+    orb_ws_tx_stats_t st;
+    ORB_TEST_CHECK(fw_orb_ws_get_tx_stats(ws, &st));
+    ORB_TEST_EQ_INT(st.sent_control, 0);
+    ORB_TEST_EQ_INT(st.failed_control, 1);
+    ORB_TEST_EQ_INT(st.dropped_on_close, 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl), 0);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_failed_ctrl), 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_dropped_audio), 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.closed_events), 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.last_close_code), 1006);
+    /* Strict FIFO receipt order: session.stop FAILED first, trailing audio DROPPED second */
+    pthread_mutex_lock(&obs.log_mu);
+    ORB_TEST_EQ_INT(obs.outcome_count, 2);
+    ORB_TEST_EQ_INT(obs.outcomes[0], ORB_WS_TX_OUTCOME_FAILED);
+    ORB_TEST_EQ_INT(obs.classes[0], ORB_WS_TX_CONTROL);
+    ORB_TEST_EQ_INT(obs.lens[0], strlen(stop_msg));
+    ORB_TEST_EQ_INT(obs.outcomes[1], ORB_WS_TX_OUTCOME_DROPPED);
+    ORB_TEST_EQ_INT(obs.classes[1], ORB_WS_TX_AUDIO);
+    pthread_mutex_unlock(&obs.log_mu);
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+
+    /* B. Short write (0 < r < len) MUST also be reported as FAILED, while 0-len returning 0 is SENT */
+    fw_ws_harness_reset();
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+    ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) fw_ws_sleep_ms(5);
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    /* Empty text frame (len == 0) returning 0 MUST succeed as SENT */
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, "", 0), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&obs.tx_sent_ctrl) < 1; i++) fw_ws_sleep_ms(5);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl), 1);
+
+    /* Positive-length short write (r = len / 2) MUST be reported as FAILED */
+    fw_ws_set_tx_gate(true);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, stop_msg, strlen(stop_msg)), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) < 2; i++) fw_ws_sleep_ms(5);
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    g_fw_ws.send_short_write_next = 1;
+    g_fw_ws.hold_tx_gate = false;
+    pthread_cond_broadcast(&g_fw_ws.gate_cv);
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+    for (int i = 0; i < 200 && atomic_load(&obs.tx_failed_ctrl) < 1; i++) fw_ws_sleep_ms(5);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_failed_ctrl), 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl), 1);
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+
+    /* C. Incomplete close (close_with_code returns ESP_FAIL):
+     *    must still finalize closed state with abnormal 1006 (not fake 1000) and mark disconnected */
+    fw_ws_harness_reset();
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+    g_fw_ws.close_fail_next = true;
+    ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) fw_ws_sleep_ms(5);
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "done"), ORB_NET_OK);
+    for (int i = 0; i < 200 && atomic_load(&obs.closed_events) < 1; i++) fw_ws_sleep_ms(5);
+    ORB_TEST_EQ_INT(atomic_load(&obs.closed_events), 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.last_close_code), 1006);
+    ORB_TEST_CHECK(!fw_orb_ws_is_connected(ws));
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+
+    /* D. Close initiated BEFORE connection completes must NOT reopen on late CONNECTED */
+    fw_ws_harness_reset();
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+    fw_ws_set_connect_gate(true);
+    ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "early close"), ORB_NET_OK);
+    fw_ws_set_connect_gate(false);
+    for (int i = 0; i < 200 && atomic_load(&obs.closed_events) < 1; i++) fw_ws_sleep_ms(5);
+    ORB_TEST_EQ_INT(atomic_load(&obs.connected_events), 0);
+    ORB_TEST_EQ_INT(atomic_load(&obs.closed_events), 1);
+    ORB_TEST_CHECK(!fw_orb_ws_is_connected(ws));
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_asr_probe_jsonl_replay);
     ORB_TEST_RUN(test_asr_partial_revision_gating_and_done_override);
     ORB_TEST_RUN(test_asr_pcm_chunking_and_stop_payload);
     ORB_TEST_RUN(test_asr_backpressure_tail_and_stop_retry_and_control_quota);
+    ORB_TEST_RUN(test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipts);
     ORB_TEST_SUMMARY("test_svc_asr_rt");
 }

@@ -69,7 +69,12 @@ typedef enum {
 typedef struct {
     /* Fault injection configuration */
     bool     hold_tx_gate;
+    bool     hold_connect_gate;
     int      send_fail_next;
+    int      send_return_zero_next;
+    int      send_short_write_next;
+    bool     close_fail_next;
+    bool     close_timeout_no_closed_event;
     uint32_t close_send_delay_ms;
     uint32_t close_stopped_wait_delay_ms;
     bool     emit_late_rx_during_close;
@@ -125,7 +130,7 @@ static void fw_ws_trace_push(fw_ws_trace_ev_t ev)
     pthread_mutex_unlock(&g_fw_ws.trace_mu);
 }
 
-static int fw_ws_trace_index(fw_ws_trace_ev_t ev)
+static inline int fw_ws_trace_index(fw_ws_trace_ev_t ev)
 {
     int idx = -1;
     pthread_mutex_lock(&g_fw_ws.trace_mu);
@@ -148,7 +153,12 @@ static void fw_ws_harness_reset(void)
         g_fw_ws.inited = true;
     }
     g_fw_ws.hold_tx_gate = false;
+    g_fw_ws.hold_connect_gate = false;
     g_fw_ws.send_fail_next = 0;
+    g_fw_ws.send_return_zero_next = 0;
+    g_fw_ws.send_short_write_next = 0;
+    g_fw_ws.close_fail_next = false;
+    g_fw_ws.close_timeout_no_closed_event = false;
     g_fw_ws.close_send_delay_ms = 0;
     g_fw_ws.close_stopped_wait_delay_ms = 0;
     g_fw_ws.emit_late_rx_during_close = false;
@@ -174,6 +184,16 @@ static void fw_ws_set_tx_gate(bool hold)
 {
     pthread_mutex_lock(&g_fw_ws.gate_mu);
     g_fw_ws.hold_tx_gate = hold;
+    if (!hold) {
+        pthread_cond_broadcast(&g_fw_ws.gate_cv);
+    }
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+}
+
+static inline void fw_ws_set_connect_gate(bool hold)
+{
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    g_fw_ws.hold_connect_gate = hold;
     if (!hold) {
         pthread_cond_broadcast(&g_fw_ws.gate_cv);
     }
@@ -454,7 +474,31 @@ static void *fw_rx_task_main(void *arg)
 {
     fw_esp_ws_client_t *c = (fw_esp_ws_client_t *)arg;
 
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    while (g_fw_ws.hold_connect_gate) {
+        pthread_cond_wait(&g_fw_ws.gate_cv, &g_fw_ws.gate_mu);
+    }
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+
     pthread_mutex_lock(&c->mu);
+    if (!c->run || c->requested_stop) {
+        c->connected = false;
+        c->run = false;
+        esp_event_handler_t h_early = c->handler;
+        void *harg_early = c->handler_arg;
+        pthread_mutex_unlock(&c->mu);
+        if (h_early) {
+            esp_websocket_event_data_t cd;
+            memset(&cd, 0, sizeof(cd));
+            cd.close_status_code = 0;
+            h_early(harg_early, "WEBSOCKET_EVENTS", WEBSOCKET_EVENT_FINISH, &cd);
+        }
+        pthread_mutex_lock(&c->mu);
+        c->stopped_bit = true;
+        pthread_cond_broadcast(&c->cv);
+        pthread_mutex_unlock(&c->mu);
+        return NULL;
+    }
     c->connected = true;
     esp_event_handler_t h = c->handler;
     void *harg = c->handler_arg;
@@ -491,6 +535,7 @@ static void *fw_rx_task_main(void *arg)
     }
 
     pthread_mutex_lock(&c->mu);
+    bool was_forced = c->requested_stop;
     c->connected = false;
     c->run = false;
     pthread_mutex_unlock(&c->mu);
@@ -498,8 +543,9 @@ static void *fw_rx_task_main(void *arg)
     if (h) {
         esp_websocket_event_data_t cd;
         memset(&cd, 0, sizeof(cd));
-        cd.close_status_code = was_close ? 1000 : 1006;
-        if (was_close) {
+        bool emit_closed = was_close && !(was_forced && g_fw_ws.close_timeout_no_closed_event);
+        cd.close_status_code = emit_closed ? 1000 : 0;
+        if (emit_closed) {
             h(harg, "WEBSOCKET_EVENTS", WEBSOCKET_EVENT_CLOSED, &cd);
         }
         h(harg, "WEBSOCKET_EVENTS", WEBSOCKET_EVENT_FINISH, &cd);
@@ -541,6 +587,24 @@ static bool esp_websocket_client_is_connected(esp_websocket_client_handle_t c)
     return conn;
 }
 
+static void fw_mock_abort_connection(esp_websocket_client_handle_t c)
+{
+    pthread_mutex_lock(&c->mu);
+    bool was_conn = c->connected;
+    c->connected = false;
+    c->run = false;
+    esp_event_handler_t h = c->handler;
+    void *harg = c->handler_arg;
+    pthread_cond_broadcast(&c->cv);
+    pthread_mutex_unlock(&c->mu);
+
+    if (was_conn && h) {
+        esp_websocket_event_data_t cd;
+        memset(&cd, 0, sizeof(cd));
+        h(harg, "WEBSOCKET_EVENTS", WEBSOCKET_EVENT_DISCONNECTED, &cd);
+    }
+}
+
 static int fw_mock_send_common(esp_websocket_client_handle_t c, int len, bool binary)
 {
     if (!c || c->magic != FW_CLIENT_MAGIC_LIVE) {
@@ -554,13 +618,36 @@ static int fw_mock_send_common(esp_websocket_client_handle_t c, int len, bool bi
         pthread_cond_wait(&g_fw_ws.gate_cv, &g_fw_ws.gate_mu);
     }
     bool fail = false;
+    bool ret_zero = false;
+    bool short_write = false;
     if (g_fw_ws.send_fail_next > 0) {
         g_fw_ws.send_fail_next--;
         fail = true;
+    } else if (g_fw_ws.send_return_zero_next > 0) {
+        g_fw_ws.send_return_zero_next--;
+        ret_zero = true;
+    } else if (g_fw_ws.send_short_write_next > 0) {
+        g_fw_ws.send_short_write_next--;
+        short_write = true;
     }
     pthread_mutex_unlock(&g_fw_ws.gate_mu);
 
     if (fail) return -1;
+    if (ret_zero) {
+        /* Mirror esp_websocket_client.c:742-768: when wlen == 0 && need_write != 0,
+         * SDK aborts the connection and returns 0. */
+        if (len > 0) {
+            fw_mock_abort_connection(c);
+            return 0;
+        }
+        if (binary) atomic_fetch_add(&g_fw_ws.sent_bin_count, 1);
+        else atomic_fetch_add(&g_fw_ws.sent_text_count, 1);
+        return 0;
+    }
+    if (short_write && len > 1) {
+        fw_mock_abort_connection(c);
+        return len / 2;
+    }
     if (binary) atomic_fetch_add(&g_fw_ws.sent_bin_count, 1);
     else atomic_fetch_add(&g_fw_ws.sent_text_count, 1);
     return len;
@@ -598,6 +685,12 @@ static esp_err_t esp_websocket_client_close_with_code(esp_websocket_client_handl
     atomic_fetch_add(&g_fw_ws.tx_entered_close, 1);
     atomic_store(&g_fw_ws.close_timeout_ms_seen, (unsigned)timeout);
     fw_ws_trace_push(FW_WS_TRACE_CLOSE_ENTER);
+
+    if (g_fw_ws.close_fail_next) {
+        g_fw_ws.close_fail_next = false;
+        fw_ws_trace_push(FW_WS_TRACE_CLOSE_EXIT);
+        return ESP_FAIL;
+    }
 
     /* Phase 1: send_close(..., portMAX_DELAY) */
     if (g_fw_ws.close_send_delay_ms > 0) {
