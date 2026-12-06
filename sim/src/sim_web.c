@@ -36,7 +36,15 @@
 #define SIM_WEB_JSON_TIMEOUT_MS         10000LL
 #define SIM_WEB_UPLOAD_TOTAL_TIMEOUT_MS 180000LL
 #define SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS  30000LL
+#define SIM_WEB_MEDIA_MEM_PREVERIFY_MAX (3u * 1024u * 1024u)
 #define SIM_WEB_MEDIA_MARGIN_BYTES      32768ULL
+
+static atomic_size_t s_sim_preverify_cap = 0;
+
+void sim_web_test_set_preverify_cap(size_t max_bytes)
+{
+    atomic_store(&s_sim_preverify_cap, max_bytes);
+}
 
 typedef enum {
     SIM_BODY_OK = 0,
@@ -46,6 +54,7 @@ typedef enum {
     SIM_BODY_INVALID_LEN,
     SIM_BODY_IO_ERR,
     SIM_BODY_OOM,
+    SIM_BODY_RESETTING,
 } sim_body_recv_err_t;
 
 static struct {
@@ -252,6 +261,12 @@ static void send_json_error(int fd, const char *status, const char *err_code, co
     send_json_obj(fd, status, root);
 }
 
+static void send_reset_in_progress(int fd)
+{
+    send_json_error(fd, "503 Service Unavailable", "factory_reset_in_progress",
+                    "设备正在恢复出厂设置，已暂停写入");
+}
+
 static bool send_host_file(int fd, const char *host_path, const char *content_type)
 {
     FILE *fp = fopen(host_path, "rb");
@@ -416,17 +431,23 @@ static void issue_reboot_token(char *out, size_t out_sz)
     pthread_mutex_unlock(&s_sw.token_mux);
 }
 
-static ssize_t recv_with_deadline(int fd, void *buf, size_t len, int64_t deadline_ms, bool *out_timed_out)
+static ssize_t recv_with_deadline(int fd, void *buf, size_t len, int64_t deadline_ms,
+                                  bool abort_on_reset, bool *out_timed_out, bool *out_resetting)
 {
     if (out_timed_out) *out_timed_out = false;
+    if (out_resetting) *out_resetting = false;
     while (true) {
+        if (abort_on_reset && orb_reset_barrier_active()) {
+            if (out_resetting) *out_resetting = true;
+            return -1;
+        }
         int64_t rem = deadline_ms - now_ms();
         if (rem <= 0) {
             if (out_timed_out) *out_timed_out = true;
             return -1;
         }
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int wait_ms = (rem > 1000) ? 1000 : (int)rem;
+        int wait_ms = (rem > 100) ? 100 : (int)rem;
         int pr = poll(&pfd, 1, wait_ms);
         if (pr < 0) {
             if (errno == EINTR) continue;
@@ -447,9 +468,11 @@ static bool recv_exact_stream(int fd,
                               const uint8_t **init_ptr, size_t *init_rem,
                               uint8_t *dst, size_t len,
                               int64_t total_deadline_ms, int64_t idle_timeout_ms,
-                              bool *out_timed_out)
+                              bool abort_on_reset,
+                              bool *out_timed_out, bool *out_resetting)
 {
     if (out_timed_out) *out_timed_out = false;
+    if (out_resetting) *out_resetting = false;
     size_t got = 0;
     if (init_ptr && *init_ptr && init_rem && *init_rem > 0) {
         size_t take = *init_rem < len ? *init_rem : len;
@@ -460,10 +483,18 @@ static bool recv_exact_stream(int fd,
     }
     int64_t last_progress = now_ms();
     while (got < len) {
+        if (abort_on_reset && orb_reset_barrier_active()) {
+            if (out_resetting) *out_resetting = true;
+            return false;
+        }
         int64_t idle_dl = last_progress + idle_timeout_ms;
         int64_t dl = total_deadline_ms < idle_dl ? total_deadline_ms : idle_dl;
-        bool to = false;
-        ssize_t n = recv_with_deadline(fd, dst + got, len - got, dl, &to);
+        bool to = false, rst = false;
+        ssize_t n = recv_with_deadline(fd, dst + got, len - got, dl, abort_on_reset, &to, &rst);
+        if (rst) {
+            if (out_resetting) *out_resetting = true;
+            return false;
+        }
         if (to) {
             if (out_timed_out) *out_timed_out = true;
             return false;
@@ -508,11 +539,13 @@ static sim_body_recv_err_t read_request_body_small(int fd, const char *hdr_block
 
     const uint8_t *ip = initial_body;
     size_t irem = initial_len;
-    bool timed_out = false;
+    bool timed_out = false, resetting = false;
     int64_t dl = now_ms() + timeout_ms;
-    if (!recv_exact_stream(fd, &ip, &irem, (uint8_t *)buf, want, dl, timeout_ms, &timed_out)) {
+    if (!recv_exact_stream(fd, &ip, &irem, (uint8_t *)buf, want, dl, timeout_ms, true,
+                           &timed_out, &resetting)) {
         memset(buf, 0, want);
         free(buf);
+        if (resetting) return SIM_BODY_RESETTING;
         return timed_out ? SIM_BODY_TIMEOUT : SIM_BODY_IO_ERR;
     }
     buf[want] = '\0';
@@ -537,6 +570,10 @@ static bool parse_optional_manifest_url_body(int fd, const char *hdr_block,
                                                        &body, &blen);
     if (berr == SIM_BODY_EMPTY) {
         return true;
+    }
+    if (berr == SIM_BODY_RESETTING) {
+        send_reset_in_progress(fd);
+        return false;
     }
     if (berr == SIM_BODY_TOO_LARGE) {
         send_json_error(fd, "413 Payload Too Large", "payload_too_large", "请求体超过最大限制");
@@ -688,6 +725,7 @@ static void handle_api_info(int fd)
 
     cJSON_AddStringToObject(root, "device_name", "moss-orb-badge-sim");
     cJSON_AddStringToObject(root, "firmware_version", ver[0] ? ver : "dev-sim");
+    cJSON_AddNumberToObject(root, "ota_protocol_version", orb_ota_get_txn_protocol_version());
     cJSON_AddNumberToObject(root, "free_bytes", (double)free_b);
     cJSON_AddNumberToObject(root, "total_bytes", (double)total_b);
     cJSON_AddBoolToObject(root, "has_media", has_media);
@@ -749,6 +787,7 @@ static void handle_api_setup_status(int fd)
     cJSON_AddBoolToObject(root, "has_api_key", has_key);
     cJSON_AddStringToObject(root, "api_key_masked", masked);
     cJSON_AddStringToObject(root, "ota_running_partition", ost.running_slot);
+    cJSON_AddNumberToObject(root, "ota_protocol_version", orb_ota_get_txn_protocol_version());
     cJSON_AddBoolToObject(root, "ota_pending_verify", ost.pending_verify);
     cJSON_AddStringToObject(root, "ota_state", ota_state_str(ost.state));
     cJSON_AddNumberToObject(root, "ota_progress", ost.progress_pct);
@@ -767,6 +806,11 @@ static void handle_api_setup_status(int fd)
 static void handle_api_setup_key_post(int fd, const char *hdr_block, const char *query,
                                       const uint8_t *initial_body, size_t initial_len)
 {
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     if (!verify_token_from_req(hdr_block, query)) {
         send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期，请重新扫码");
         return;
@@ -777,6 +821,10 @@ static void handle_api_setup_key_post(int fd, const char *hdr_block, const char 
     sim_body_recv_err_t berr = read_request_body_small(fd, hdr_block, initial_body, initial_len,
                                                        SIM_WEB_MAX_JSON_BODY, SIM_WEB_JSON_TIMEOUT_MS,
                                                        &body, &blen);
+    if (berr == SIM_BODY_RESETTING) {
+        send_reset_in_progress(fd);
+        return;
+    }
     if (berr == SIM_BODY_TOO_LARGE) {
         send_json_error(fd, "413 Payload Too Large", "payload_too_large", "请求体过大");
         return;
@@ -814,6 +862,7 @@ static void handle_api_setup_key_post(int fd, const char *hdr_block, const char 
     snprintf(candidate, sizeof(candidate), "%s", jk->valuestring);
     cJSON_Delete(j);
 
+    /* Validate outbound WITHOUT holding writer lock so factory reset is never stalled */
     int http_status = 0, models_count = 0;
     char err_msg[128] = "";
     int vrc = orb_setup_validate_api_key(candidate, &http_status, &models_count,
@@ -821,12 +870,20 @@ static void handle_api_setup_key_post(int fd, const char *hdr_block, const char 
     if (vrc != ORB_NET_OK) {
         memset(candidate, 0, sizeof(candidate));
         const char *reason = err_msg[0] ? err_msg : "API Key 校验失败";
-        if (s_sw.key_failed_cb) {
+        if (s_sw.key_failed_cb && !orb_reset_barrier_active() &&
+            orb_reset_barrier_epoch() == req_epoch) {
             s_sw.key_failed_cb(reason, s_sw.key_failed_ctx);
         }
         const char *st = (http_status == 401 || http_status == 403)
                          ? "422 Unprocessable Entity" : "502 Bad Gateway";
         send_json_error(fd, st, "key_validation_failed", reason);
+        return;
+    }
+
+    /* Atomic epoch check before persisting Key */
+    if (!orb_reset_writer_try_enter(req_epoch)) {
+        memset(candidate, 0, sizeof(candidate));
+        send_reset_in_progress(fd);
         return;
     }
 
@@ -836,11 +893,14 @@ static void handle_api_setup_key_post(int fd, const char *hdr_block, const char 
     memset(candidate, 0, sizeof(candidate));
 
     if (!saved) {
+        orb_reset_writer_leave();
         send_json_error(fd, "500 Internal Server Error", "kv_write_failed", "保存 API Key 失败");
         return;
     }
 
     rotate_token_if_one_time();
+    orb_reset_writer_leave();
+
     if (s_sw.key_updated_cb) {
         s_sw.key_updated_cb(masked, s_sw.key_updated_ctx);
     }
@@ -855,6 +915,11 @@ static void handle_api_setup_key_post(int fd, const char *hdr_block, const char 
 static void handle_api_ota_post(int fd, const char *hdr_block, const char *query,
                                 const uint8_t *initial_body, size_t initial_len)
 {
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     if (!verify_token_from_req(hdr_block, query)) {
         send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期");
         return;
@@ -866,15 +931,23 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
         return;
     }
 
+    if (!orb_reset_writer_try_enter(req_epoch)) {
+        atomic_store(&s_sw.uploading, false);
+        send_reset_in_progress(fd);
+        return;
+    }
+
     char cl_str[32] = "";
     size_t content_len = 0;
     if (!extract_header_value(hdr_block, "Content-Length", cl_str, sizeof(cl_str)) ||
         !parse_content_length_strict(cl_str, &content_len)) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_length", "缺少或无效的 Content-Length");
         return;
     }
     if (content_len < 64 || content_len > SIM_WEB_MAX_UPLOAD_SIZE) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_length", "升级包长度异常");
         return;
@@ -888,6 +961,7 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     if (strcasecmp(target_hdr, "assets") == 0) {
         target = ORB_OTA_TARGET_ASSETS;
     } else if (strcasecmp(target_hdr, "app") != 0) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_target", "未知的升级目标");
         return;
@@ -897,11 +971,13 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     char expect_sha[80] = "";
     if (!extract_header_value(hdr_block, "X-Orb-Sha256", expect_sha, sizeof(expect_sha)) ||
         expect_sha[0] == '\0') {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "missing_sha256", "缺少 X-Orb-Sha256 摘要头");
         return;
     }
     if (!is_valid_sha256_hex(expect_sha)) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_sha256", "X-Orb-Sha256 须为 64 位十六进制摘要");
         return;
@@ -911,11 +987,14 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     (void)extract_header_value(hdr_block, "X-Orb-Expected-Version", expect_ver, sizeof(expect_ver));
 
     char err_msg[96] = "";
-    int rc = orb_ota_stream_begin(target, content_len,
-                                  expect_sha,
-                                  expect_ver[0] ? expect_ver : NULL,
-                                  err_msg, sizeof(err_msg));
+    orb_ota_txn_handle_t ota_handle = ORB_OTA_TXN_HANDLE_INVALID;
+    int rc = orb_ota_stream_begin_ex(target, content_len,
+                                     expect_sha,
+                                     expect_ver[0] ? expect_ver : NULL,
+                                     &ota_handle,
+                                     err_msg, sizeof(err_msg));
     if (rc != ORB_OTA_OK) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage"
                        : (rc == ORB_OTA_ERR_BUSY)  ? "409 Conflict"
@@ -937,11 +1016,16 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     size_t written = 0;
     if (initial_len > 0) {
         size_t take = initial_len < content_len ? initial_len : content_len;
-        rc = orb_ota_stream_write(initial_body, take, err_msg, sizeof(err_msg));
+        rc = orb_ota_stream_write_ex(ota_handle, initial_body, take, err_msg, sizeof(err_msg));
         if (rc != ORB_OTA_OK) {
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
-            const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage" : "400 Bad Request";
-            const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space" : "ota_write_failed";
+            const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage"
+                           : (rc == ORB_OTA_ERR_BUSY)  ? "503 Service Unavailable"
+                                                       : "400 Bad Request";
+            const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space"
+                           : (rc == ORB_OTA_ERR_BUSY)  ? "factory_reset_in_progress"
+                                                       : "ota_write_failed";
             send_json_error(fd, st, ec, err_msg);
             return;
         }
@@ -952,44 +1036,78 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     int64_t total_deadline = now_ms() + SIM_WEB_UPLOAD_TOTAL_TIMEOUT_MS;
     int64_t last_progress  = now_ms();
     while (written < content_len) {
+        if (orb_reset_barrier_active() || orb_reset_barrier_epoch() != req_epoch) {
+            orb_ota_stream_abort_ex(ota_handle);
+            orb_reset_writer_leave();
+            atomic_store(&s_sw.uploading, false);
+            send_reset_in_progress(fd);
+            return;
+        }
         int64_t idle_dl = last_progress + SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS;
         int64_t dl = total_deadline < idle_dl ? total_deadline : idle_dl;
         size_t want = content_len - written;
         if (want > sizeof(rx_buf)) want = sizeof(rx_buf);
-        bool to = false;
-        ssize_t n = recv_with_deadline(fd, rx_buf, want, dl, &to);
+        bool to = false, rst = false;
+        ssize_t n = recv_with_deadline(fd, rx_buf, want, dl, true, &to, &rst);
+        if (rst) {
+            orb_ota_stream_abort_ex(ota_handle);
+            orb_reset_writer_leave();
+            atomic_store(&s_sw.uploading, false);
+            send_reset_in_progress(fd);
+            return;
+        }
         if (to) {
-            orb_ota_stream_abort();
+            orb_ota_stream_abort_ex(ota_handle);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, "408 Request Timeout", "recv_timeout", "接收升级包超时");
             return;
         }
         if (n <= 0) {
-            orb_ota_stream_abort();
+            orb_ota_stream_abort_ex(ota_handle);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, "400 Bad Request", "recv_aborted", "接收数据中断");
             return;
         }
         last_progress = now_ms();
-        rc = orb_ota_stream_write(rx_buf, (size_t)n, err_msg, sizeof(err_msg));
+        rc = orb_ota_stream_write_ex(ota_handle, rx_buf, (size_t)n, err_msg, sizeof(err_msg));
         if (rc != ORB_OTA_OK) {
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
-            const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage" : "400 Bad Request";
-            const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space" : "ota_write_failed";
+            const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage"
+                           : (rc == ORB_OTA_ERR_BUSY)  ? "503 Service Unavailable"
+                                                       : "400 Bad Request";
+            const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space"
+                           : (rc == ORB_OTA_ERR_BUSY)  ? "factory_reset_in_progress"
+                                                       : "ota_write_failed";
             send_json_error(fd, st, ec, err_msg);
             return;
         }
         written += (size_t)n;
     }
 
+    if (orb_reset_barrier_active() || orb_reset_barrier_epoch() != req_epoch) {
+        orb_ota_stream_abort_ex(ota_handle);
+        orb_reset_writer_leave();
+        atomic_store(&s_sw.uploading, false);
+        send_reset_in_progress(fd);
+        return;
+    }
+
     char new_ver[32] = "";
     char got_sha[65] = "";
-    rc = orb_ota_stream_end(new_ver, sizeof(new_ver), got_sha, sizeof(got_sha),
-                            err_msg, sizeof(err_msg));
+    rc = orb_ota_stream_end_ex(ota_handle, new_ver, sizeof(new_ver), got_sha, sizeof(got_sha),
+                               err_msg, sizeof(err_msg));
     if (rc != ORB_OTA_OK) {
+        orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
-        const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage" : "400 Bad Request";
-        const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space" : "ota_verify_failed";
+        const char *st = (rc == ORB_OTA_ERR_SPACE) ? "507 Insufficient Storage"
+                       : (rc == ORB_OTA_ERR_BUSY)  ? "503 Service Unavailable"
+                                                   : "400 Bad Request";
+        const char *ec = (rc == ORB_OTA_ERR_SPACE) ? "insufficient_space"
+                       : (rc == ORB_OTA_ERR_BUSY)  ? "factory_reset_in_progress"
+                                                   : "ota_verify_failed";
         send_json_error(fd, st, ec, err_msg);
         return;
     }
@@ -997,6 +1115,7 @@ static void handle_api_ota_post(int fd, const char *hdr_block, const char *query
     rotate_token_if_one_time();
     char rb_tok[SIM_WEB_TOKEN_LEN + 1] = "";
     issue_reboot_token(rb_tok, sizeof(rb_tok));
+    orb_reset_writer_leave();
 
     cJSON *ok = cJSON_CreateObject();
     cJSON_AddBoolToObject(ok, "ok", true);
@@ -1027,6 +1146,7 @@ static void handle_api_ota_status(int fd)
     cJSON_AddStringToObject(root, "running_version", st.running_version);
     cJSON_AddStringToObject(root, "target_version", st.target_version);
     cJSON_AddStringToObject(root, "running_slot", st.running_slot);
+    cJSON_AddNumberToObject(root, "ota_protocol_version", orb_ota_get_txn_protocol_version());
     cJSON_AddBoolToObject(root, "pending_verify", st.pending_verify);
     cJSON_AddBoolToObject(root, "reboot_required", st.reboot_required);
     cJSON_AddStringToObject(root, "manifest_url", murl);
@@ -1036,6 +1156,7 @@ static void handle_api_ota_status(int fd)
 static void handle_api_ota_check_post(int fd, const char *hdr_block, const char *query,
                                       const uint8_t *initial_body, size_t initial_len)
 {
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     char custom_url[240] = "";
     bool has_custom = false;
     if (!parse_optional_manifest_url_body(fd, hdr_block, initial_body, initial_len,
@@ -1048,6 +1169,10 @@ static void handle_api_ota_check_post(int fd, const char *hdr_block, const char 
     bool is_custom_diff = (has_custom && custom_url[0] != '\0' && strcmp(custom_url, cur_url) != 0);
 
     if (is_custom_diff) {
+        if (orb_reset_barrier_active()) {
+            send_reset_in_progress(fd);
+            return;
+        }
         if (!verify_token_from_req(hdr_block, query)) {
             send_json_error(fd, "401 Unauthorized", "unauthorized",
                             "自定义更新地址需要有效访问令牌，请重新扫码");
@@ -1058,7 +1183,12 @@ static void handle_api_ota_check_post(int fd, const char *hdr_block, const char 
                             "仅允许合法的 HTTPS 更新地址");
             return;
         }
+        if (!orb_reset_writer_try_enter(req_epoch)) {
+            send_reset_in_progress(fd);
+            return;
+        }
         (void)orb_ota_set_manifest_url(custom_url);
+        orb_reset_writer_leave();
     }
 
     orb_ota_manifest_t man;
@@ -1075,6 +1205,7 @@ static void handle_api_ota_check_post(int fd, const char *hdr_block, const char 
     cJSON *root = cJSON_CreateObject();
     cJSON_AddBoolToObject(root, "ok", true);
     cJSON_AddStringToObject(root, "current_version", cur_ver);
+    cJSON_AddNumberToObject(root, "ota_protocol_version", orb_ota_get_txn_protocol_version());
     cJSON_AddStringToObject(root, "version", man.version);
     cJSON_AddStringToObject(root, "published_at", man.published_at);
     cJSON_AddStringToObject(root, "notes", man.notes);
@@ -1089,6 +1220,11 @@ static void handle_api_ota_check_post(int fd, const char *hdr_block, const char 
 static void handle_api_ota_apply_post(int fd, const char *hdr_block, const char *query,
                                       const uint8_t *initial_body, size_t initial_len)
 {
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     if (!verify_token_from_req(hdr_block, query)) {
         send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期");
         return;
@@ -1101,18 +1237,25 @@ static void handle_api_ota_apply_post(int fd, const char *hdr_block, const char 
         return;
     }
 
+    if (has_custom && custom_url[0] != '\0' && !orb_ota_is_url_allowed(custom_url)) {
+        send_json_error(fd, "400 Bad Request", "invalid_manifest_url",
+                        "仅允许合法的 HTTPS 更新地址");
+        return;
+    }
+
+    if (!orb_reset_writer_try_enter(req_epoch)) {
+        send_reset_in_progress(fd);
+        return;
+    }
+
     if (has_custom && custom_url[0] != '\0') {
-        if (!orb_ota_is_url_allowed(custom_url)) {
-            send_json_error(fd, "400 Bad Request", "invalid_manifest_url",
-                            "仅允许合法的 HTTPS 更新地址");
-            return;
-        }
         (void)orb_ota_set_manifest_url(custom_url);
     }
 
     char err_msg[96] = "";
     int rc = orb_ota_start_online_update(has_custom ? custom_url : NULL, err_msg, sizeof(err_msg));
     if (rc != ORB_OTA_OK) {
+        orb_reset_writer_leave();
         const char *st = (rc == ORB_OTA_ERR_INVALID) ? "400 Bad Request" : "409 Conflict";
         send_json_error(fd, st, "ota_start_failed", err_msg);
         return;
@@ -1121,6 +1264,7 @@ static void handle_api_ota_apply_post(int fd, const char *hdr_block, const char 
     rotate_token_if_one_time();
     char rb_tok[SIM_WEB_TOKEN_LEN + 1] = "";
     issue_reboot_token(rb_tok, sizeof(rb_tok));
+    orb_reset_writer_leave();
 
     cJSON *ok = cJSON_CreateObject();
     cJSON_AddBoolToObject(ok, "ok", true);
@@ -1131,28 +1275,77 @@ static void handle_api_ota_apply_post(int fd, const char *hdr_block, const char 
 
 static void handle_api_ota_reboot_post(int fd, const char *hdr_block, const char *query)
 {
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     if (!verify_reboot_or_main_token_no_consume(hdr_block, query)) {
         send_json_error(fd, "401 Unauthorized", "unauthorized", "重启令牌无效");
         return;
     }
+    if (!orb_reset_writer_try_enter(req_epoch)) {
+        send_reset_in_progress(fd);
+        return;
+    }
     if (!orb_ota_can_reboot()) {
+        orb_reset_writer_leave();
         send_json_error(fd, "409 Conflict", "ota_not_ready", "升级尚未全部完成，暂不可重启");
         return;
     }
     if (!consume_reboot_or_main_token(hdr_block, query)) {
+        orb_reset_writer_leave();
         send_json_error(fd, "401 Unauthorized", "unauthorized", "重启令牌无效");
         return;
     }
+    if (!orb_ota_commit_reboot(150)) {
+        orb_reset_writer_leave();
+        send_json_error(fd, "409 Conflict", "ota_not_ready", "升级状态已变更，暂不可重启");
+        return;
+    }
+    orb_reset_writer_leave();
     cJSON *ok = cJSON_CreateObject();
     cJSON_AddBoolToObject(ok, "ok", true);
     cJSON_AddStringToObject(ok, "message", "模拟器正在模拟重启");
     send_json_obj(fd, "200 OK", ok);
-    orb_ota_request_reboot(150);
+}
+
+static void handle_api_ota_cancel_post(int fd, const char *hdr_block, const char *query)
+{
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
+    if (!verify_reboot_or_main_token_no_consume(hdr_block, query)) {
+        send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效");
+        return;
+    }
+    if (!orb_reset_writer_try_enter(req_epoch)) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    if (!orb_ota_cancel_pending()) {
+        orb_reset_writer_leave();
+        send_json_error(fd, "409 Conflict", "cannot_cancel", "当前无可安全取消的待重启升级");
+        return;
+    }
+    (void)consume_reboot_or_main_token(hdr_block, query);
+    orb_reset_writer_leave();
+    cJSON *ok = cJSON_CreateObject();
+    cJSON_AddBoolToObject(ok, "ok", true);
+    cJSON_AddBoolToObject(ok, "cancelled", true);
+    send_json_obj(fd, "200 OK", ok);
 }
 
 static void handle_api_media_post(int fd, const char *hdr_block, const char *query,
                                   const uint8_t *initial_body, size_t initial_len)
 {
+    if (orb_reset_barrier_active()) {
+        send_reset_in_progress(fd);
+        return;
+    }
+    uint32_t req_epoch = orb_reset_barrier_epoch();
     if (!verify_token_from_req(hdr_block, query)) {
         send_json_error(fd, "401 Unauthorized", "unauthorized", "访问令牌无效或已过期");
         return;
@@ -1207,13 +1400,18 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
     size_t irem = initial_len;
     int64_t total_deadline = now_ms() + SIM_WEB_UPLOAD_TOTAL_TIMEOUT_MS;
     uint8_t hdr_raw[ORBM_HEADER_SIZE];
-    bool timed_out = false;
+    bool timed_out = false, resetting = false;
     if (!recv_exact_stream(fd, &ip, &irem, hdr_raw, ORBM_HEADER_SIZE,
-                           total_deadline, SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS, &timed_out)) {
+                           total_deadline, SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS, true,
+                           &timed_out, &resetting)) {
         atomic_store(&s_sw.uploading, false);
-        send_json_error(fd, timed_out ? "408 Request Timeout" : "400 Bad Request",
-                        timed_out ? "recv_timeout" : "recv_aborted",
-                        timed_out ? "接收数据超时" : "接收数据中断");
+        if (resetting) {
+            send_reset_in_progress(fd);
+        } else {
+            send_json_error(fd, timed_out ? "408 Request Timeout" : "400 Bad Request",
+                            timed_out ? "recv_timeout" : "recv_aborted",
+                            timed_out ? "接收数据超时" : "接收数据中断");
+        }
         return;
     }
 
@@ -1224,10 +1422,19 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         return;
     }
 
+    bool writer_entered = false;
     if (free_b >= need_b) {
-        /* Plenty of free space -> stream directly to disk (0 notes deleted) */
+        /* Plenty of free space -> stream directly under tracked writer guard */
+        if (!orb_reset_writer_try_enter(req_epoch)) {
+            atomic_store(&s_sw.uploading, false);
+            send_reset_in_progress(fd);
+            return;
+        }
+        writer_entered = true;
+
         orb_fs_file_t *fp = orb_platform_fs_open(ORB_MEDIA_INCOMING_PATH, "wb");
         if (!fp) {
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, "500 Internal Server Error", "fs_open_failed", "无法写入媒体文件");
             return;
@@ -1249,12 +1456,22 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         uint8_t rx_buf[SIM_WEB_IO_BUF_SIZE];
         int64_t last_progress = now_ms();
         while (io_ok && written < content_len) {
+            if (orb_reset_barrier_active() || orb_reset_barrier_epoch() != req_epoch) {
+                resetting = true;
+                io_ok = false;
+                break;
+            }
             int64_t idle_dl = last_progress + SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS;
             int64_t dl = total_deadline < idle_dl ? total_deadline : idle_dl;
             size_t want = content_len - written;
             if (want > sizeof(rx_buf)) want = sizeof(rx_buf);
-            bool to = false;
-            ssize_t n = recv_with_deadline(fd, rx_buf, want, dl, &to);
+            bool to = false, rst = false;
+            ssize_t n = recv_with_deadline(fd, rx_buf, want, dl, true, &to, &rst);
+            if (rst) {
+                resetting = true;
+                io_ok = false;
+                break;
+            }
             if (to) {
                 timed_out = true;
                 io_ok = false;
@@ -1275,58 +1492,99 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         bool closed = orb_platform_fs_close(fp);
         if (!io_ok || !closed || written != content_len) {
             orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
-            if (timed_out) {
+            if (resetting) {
+                send_reset_in_progress(fd);
+            } else if (timed_out) {
                 send_json_error(fd, "408 Request Timeout", "recv_timeout", "接收数据超时");
             } else if (werr == ENOSPC) {
-                send_json_error(fd, "413 Payload Too Large", "insufficient_space", "存储空间已满");
+                send_json_error(fd, "507 Insufficient Storage", "insufficient_space", "存储空间已满");
             } else {
                 send_json_error(fd, "400 Bad Request", "recv_aborted", "接收数据中断");
             }
             return;
         }
     } else {
-        /* Tight free space -> buffer & fully verify ORBM BEFORE reclaiming any meeting notes */
-        uint8_t *mem_buf = (uint8_t *)malloc(content_len);
+        /* Tight free space -> NEVER delete meeting notes unless entire ORBM fits in RAM
+         * pre-verify cap and passes full header + index + CRC32 verification! */
+        size_t cap = atomic_load(&s_sim_preverify_cap);
+        if (cap == 0) cap = SIM_WEB_MEDIA_MEM_PREVERIFY_MAX;
+        uint8_t *mem_buf = NULL;
+        if (content_len <= cap) {
+            mem_buf = (uint8_t *)malloc(content_len);
+        }
         if (!mem_buf) {
             atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, "500 Internal Server Error", "oom", "内存不足");
+            send_json_error(fd, "507 Insufficient Storage", "insufficient_space",
+                            "剩余空间不足且大文件无法预先完整校验，已保留会议纪要，请清理空间或缩小文件后重试");
             return;
         }
         memcpy(mem_buf, hdr_raw, ORBM_HEADER_SIZE);
         if (!recv_exact_stream(fd, &ip, &irem, mem_buf + ORBM_HEADER_SIZE,
                                content_len - ORBM_HEADER_SIZE,
-                               total_deadline, SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS, &timed_out)) {
+                               total_deadline, SIM_WEB_UPLOAD_IDLE_TIMEOUT_MS, true,
+                               &timed_out, &resetting)) {
             free(mem_buf);
             atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, timed_out ? "408 Request Timeout" : "400 Bad Request",
-                            timed_out ? "recv_timeout" : "recv_aborted",
-                            timed_out ? "接收数据超时" : "接收数据中断");
+            if (resetting) {
+                send_reset_in_progress(fd);
+            } else {
+                send_json_error(fd, timed_out ? "408 Request Timeout" : "400 Bad Request",
+                                timed_out ? "recv_timeout" : "recv_aborted",
+                                timed_out ? "接收数据超时" : "接收数据中断");
+            }
             return;
         }
         if (!validate_orbm_full_buffer(mem_buf, content_len)) {
             free(mem_buf);
             atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, "400 Bad Request", "invalid_orbm", "ORBM 校验失败，已保留原数据");
+            send_json_error(fd, "400 Bad Request", "invalid_orbm", "ORBM 校验失败，已保留原数据与会议纪要");
             return;
         }
 
-        /* Verified & committable -> now reclaim exact needed bytes from oldest meeting notes */
-        (void)sim_fs_get_space(&total_b, &free_b);
+        if (!orb_reset_writer_try_enter(req_epoch)) {
+            free(mem_buf);
+            atomic_store(&s_sw.uploading, false);
+            send_reset_in_progress(fd);
+            return;
+        }
+        writer_entered = true;
+
+        /* Re-verify free + reclaimable notes total right before deleting ANY note */
+        if (!sim_fs_get_space(&total_b, &free_b) || total_b == 0) {
+            free(mem_buf);
+            orb_reset_writer_leave();
+            atomic_store(&s_sw.uploading, false);
+            send_json_error(fd, "507 Insufficient Storage", "fs_unavailable", "媒体存储不可用");
+            return;
+        }
         if (need_b > free_b) {
+            size_t cur_notes_bytes = 0;
+            if (!orb_meeting_notes_total_bytes(NULL, &cur_notes_bytes) ||
+                free_b + (uint64_t)cur_notes_bytes < need_b) {
+                free(mem_buf);
+                orb_reset_writer_leave();
+                atomic_store(&s_sw.uploading, false);
+                send_json_error(fd, "507 Insufficient Storage", "insufficient_space",
+                                "可回收空间不足，已保留会议纪要");
+                return;
+            }
             (void)orb_meeting_notes_reclaim_bytes((size_t)(need_b - free_b), NULL);
             (void)sim_fs_get_space(&total_b, &free_b);
         }
         if ((uint64_t)content_len > free_b) {
             free(mem_buf);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, "413 Payload Too Large", "insufficient_space", "板端剩余存储空间不足");
+            send_json_error(fd, "507 Insufficient Storage", "insufficient_space", "板端剩余存储空间不足");
             return;
         }
 
         orb_fs_file_t *fp = orb_platform_fs_open(ORB_MEDIA_INCOMING_PATH, "wb");
         if (!fp) {
             free(mem_buf);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
             send_json_error(fd, "500 Internal Server Error", "fs_open_failed", "无法写入媒体文件");
             return;
@@ -1337,17 +1595,27 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
         free(mem_buf);
         if (!io_ok || !closed) {
             orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+            orb_reset_writer_leave();
             atomic_store(&s_sw.uploading, false);
-            send_json_error(fd, werr == ENOSPC ? "413 Payload Too Large" : "500 Internal Server Error",
+            send_json_error(fd, werr == ENOSPC ? "507 Insufficient Storage" : "500 Internal Server Error",
                             werr == ENOSPC ? "insufficient_space" : "write_failed",
                             werr == ENOSPC ? "存储空间已满" : "写入文件失败");
             return;
         }
     }
 
+    if (orb_reset_barrier_active() || orb_reset_barrier_epoch() != req_epoch) {
+        orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        if (writer_entered) orb_reset_writer_leave();
+        atomic_store(&s_sw.uploading, false);
+        send_reset_in_progress(fd);
+        return;
+    }
+
     orb_media_err_t verr = orb_media_verify_file(ORB_MEDIA_INCOMING_PATH);
     if (verr != ORB_MEDIA_OK) {
         orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        if (writer_entered) orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "400 Bad Request", "invalid_orbm", "ORBM 校验失败");
         return;
@@ -1355,12 +1623,14 @@ static void handle_api_media_post(int fd, const char *hdr_block, const char *que
 
     if (!orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH, ORB_MEDIA_CURRENT_PATH, NULL, NULL)) {
         orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        if (writer_entered) orb_reset_writer_leave();
         atomic_store(&s_sw.uploading, false);
         send_json_error(fd, "500 Internal Server Error", "rename_failed", "替换挂画文件失败");
         return;
     }
 
     rotate_token_if_one_time();
+    if (writer_entered) orb_reset_writer_leave();
 
     orb_media_reader_t summary;
     memset(&summary, 0, sizeof(summary));
@@ -1472,7 +1742,7 @@ static void handle_client(int fd)
     bool hdr_timed_out = false;
     while (total < SIM_WEB_MAX_HDR_BYTES) {
         ssize_t n = recv_with_deadline(fd, buf + total, SIM_WEB_MAX_HDR_BYTES - total,
-                                       hdr_deadline, &hdr_timed_out);
+                                       hdr_deadline, false, &hdr_timed_out, NULL);
         if (hdr_timed_out || n <= 0) break;
         total += (size_t)n;
         buf[total] = '\0';
@@ -1552,6 +1822,8 @@ static void handle_client(int fd)
             handle_api_ota_apply_post(fd, buf, query, initial_body, initial_len);
         } else if (strcmp(path, "/api/ota/reboot") == 0) {
             handle_api_ota_reboot_post(fd, buf, query);
+        } else if (strcmp(path, "/api/ota/cancel") == 0) {
+            handle_api_ota_cancel_post(fd, buf, query);
         } else {
             send_json_error(fd, "404 Not Found", "not_found", "Not found");
         }

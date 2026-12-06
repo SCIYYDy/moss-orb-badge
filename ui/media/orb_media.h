@@ -255,6 +255,16 @@ orb_media_err_t orb_media_save_current_single(const orb_media_meta_t *meta,
 orb_media_err_t orb_media_update_current_meta(const orb_media_meta_t *new_meta);
 
 /**
+ * Factory-reset write freeze barrier for `/media` ORBM writers:
+ * Prevents new ORBM writes/replacements during factory reset and allows the
+ * reset coordinator to wait for any active media writer to finish before wiping.
+ */
+void orb_media_write_barrier_begin(void);
+void orb_media_write_barrier_end(void);
+bool orb_media_write_barrier_active(void);
+bool orb_media_write_barrier_wait_quiesce(uint32_t timeout_ms);
+
+/**
  * Factory-reset cleanup API for Electronic Frame media storage:
  * Removes `/media/current.orbm`, `/media/incoming.orbm`, `/media/current.bak`,
  * and any remaining `*.orbm` files under `/media`.

@@ -1186,6 +1186,8 @@ static void test_blocker6_factory_reset_barrier_and_cleanup(void)
     sim_fs_set_available(true);
     sim_fs_set_quota(0);
     orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
+    orb_media_write_barrier_end();
 
     /* 1. Populate every persisted state across all modules */
     CHECK(orb_net_set_api_key("sk-factory-reset-test-9999"));
@@ -1223,6 +1225,8 @@ static void test_blocker6_factory_reset_barrier_and_cleanup(void)
     CHECK(res.ok && res.failed_mask == 0);
     CHECK(res.api_key_ok && res.wifi_ok && res.media_ok && res.notes_ok && res.ota_ok && res.kv_ok);
     CHECK(orb_meeting_persist_barrier_active());
+    CHECK(orb_reset_barrier_active());
+    CHECK(orb_media_write_barrier_active());
     CHECK(orb_meeting_persist_epoch() > old_epoch);
 
     /* Assert ALL personal/device KV & files are gone */
@@ -1258,6 +1262,8 @@ static void test_blocker6_factory_reset_barrier_and_cleanup(void)
 
     /* Even if barrier is released, pre-reset epoch MUST STILL be rejected! */
     orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
+    orb_media_write_barrier_end();
     CHECK(!orb_meeting_live_test_dispatch_summary(old_epoch, "20261206-old002", "旧代次仍应拒收",
                                                   stale_md, strlen(stale_md)));
     CHECK(orb_meeting_notes_total_bytes(&note_cnt, &note_bytes) && note_cnt == 0);
@@ -1278,6 +1284,8 @@ static void test_blocker6_factory_reset_barrier_and_cleanup(void)
     CHECK(!fail_res.media_ok && !fail_res.notes_ok && !fail_res.ota_ok);
     CHECK(fail_res.error_summary[0] != '\0');
     CHECK(!orb_meeting_persist_barrier_active()); /* Released on failure so user can retry */
+    CHECK(!orb_reset_barrier_active());
+    CHECK(!orb_media_write_barrier_active());
     sim_fs_set_available(true);
 
     s_passed++;

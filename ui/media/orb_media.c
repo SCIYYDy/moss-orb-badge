@@ -9,9 +9,115 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#else
+#include <pthread.h>
+#include <unistd.h>
+#endif
+
 #ifndef ESP_PLATFORM
 extern bool orb_platform_fs_sim_resolve_path(const char *vpath, char *out, size_t out_cap);
 #endif
+
+/* ============================================================================
+ * Factory-Reset /media Write Freeze Barrier (self-contained)
+ * ============================================================================ */
+
+#ifdef ESP_PLATFORM
+static StaticSemaphore_t s_media_barrier_mu_buf;
+static SemaphoreHandle_t s_media_barrier_mu = NULL;
+static portMUX_TYPE      s_media_barrier_spin = portMUX_INITIALIZER_UNLOCKED;
+
+static void media_barrier_lock(void)
+{
+    if (!s_media_barrier_mu) {
+        portENTER_CRITICAL(&s_media_barrier_spin);
+        if (!s_media_barrier_mu) {
+            s_media_barrier_mu = xSemaphoreCreateMutexStatic(&s_media_barrier_mu_buf);
+        }
+        portEXIT_CRITICAL(&s_media_barrier_spin);
+    }
+    xSemaphoreTake(s_media_barrier_mu, portMAX_DELAY);
+}
+
+static void media_barrier_unlock(void)
+{
+    xSemaphoreGive(s_media_barrier_mu);
+}
+
+static void media_barrier_sleep_ms(uint32_t ms)
+{
+    vTaskDelay(pdMS_TO_TICKS(ms));
+}
+#else
+static pthread_mutex_t s_media_barrier_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static void media_barrier_lock(void)   { pthread_mutex_lock(&s_media_barrier_mu); }
+static void media_barrier_unlock(void) { pthread_mutex_unlock(&s_media_barrier_mu); }
+static void media_barrier_sleep_ms(uint32_t ms) { usleep((useconds_t)ms * 1000u); }
+#endif
+
+static bool     s_media_write_frozen = false;
+static uint32_t s_media_active_writers = 0;
+
+void orb_media_write_barrier_begin(void)
+{
+    media_barrier_lock();
+    s_media_write_frozen = true;
+    media_barrier_unlock();
+}
+
+void orb_media_write_barrier_end(void)
+{
+    media_barrier_lock();
+    s_media_write_frozen = false;
+    media_barrier_unlock();
+}
+
+bool orb_media_write_barrier_active(void)
+{
+    media_barrier_lock();
+    bool f = s_media_write_frozen;
+    media_barrier_unlock();
+    return f;
+}
+
+bool orb_media_write_barrier_wait_quiesce(uint32_t timeout_ms)
+{
+    uint32_t waited = 0;
+    for (;;) {
+        media_barrier_lock();
+        uint32_t n = s_media_active_writers;
+        media_barrier_unlock();
+        if (n == 0) return true;
+        if (waited >= timeout_ms) return false;
+        uint32_t step = (timeout_ms - waited > 10u) ? 10u : (timeout_ms - waited);
+        media_barrier_sleep_ms(step);
+        waited += step;
+    }
+}
+
+static bool media_writer_try_enter(void)
+{
+    media_barrier_lock();
+    if (s_media_write_frozen) {
+        media_barrier_unlock();
+        return false;
+    }
+    s_media_active_writers++;
+    media_barrier_unlock();
+    return true;
+}
+
+static void media_writer_leave(void)
+{
+    media_barrier_lock();
+    if (s_media_active_writers > 0) s_media_active_writers--;
+    media_barrier_unlock();
+}
 
 /* ============================================================================
  * Little-Endian Helpers
@@ -1186,6 +1292,9 @@ orb_media_err_t orb_media_write_frames(const char *path,
             return ORB_MEDIA_ERR_FORMAT;
         }
     }
+    if (!media_writer_try_enter()) {
+        return ORB_MEDIA_ERR_IO;
+    }
 
     orb_media_meta_t def_meta;
     if (!meta) {
@@ -1195,15 +1304,20 @@ orb_media_err_t orb_media_write_frames(const char *path,
 
     size_t meta_len = orb_media_format_meta_json(meta, NULL, 0);
     if (meta_len == 0 || meta_len > ORBM_MAX_META_BYTES) {
+        media_writer_leave();
         return ORB_MEDIA_ERR_META;
     }
     char *meta_buf = (char *)malloc(meta_len + 1u);
-    if (!meta_buf) return ORB_MEDIA_ERR_NOMEM;
+    if (!meta_buf) {
+        media_writer_leave();
+        return ORB_MEDIA_ERR_NOMEM;
+    }
     orb_media_format_meta_json(meta, meta_buf, meta_len + 1u);
 
     orb_fs_file_t *f = orb_platform_fs_open(path, "wb");
     if (!f) {
         free(meta_buf);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
 
@@ -1246,8 +1360,10 @@ orb_media_err_t orb_media_write_frames(const char *path,
 
     if (!orb_platform_fs_close(f) || !ok) {
         orb_platform_fs_remove(path);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
+    media_writer_leave();
     return ORB_MEDIA_OK;
 }
 
@@ -1265,19 +1381,25 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
                                        const orb_media_meta_t *new_meta)
 {
     if (!src_path || !dst_path || !new_meta) return ORB_MEDIA_ERR_IO;
+    if (!media_writer_try_enter()) return ORB_MEDIA_ERR_IO;
 
     orb_media_reader_t r;
     orb_media_err_t err = orb_media_open(&r, src_path, false);
-    if (err != ORB_MEDIA_OK) return err;
+    if (err != ORB_MEDIA_OK) {
+        media_writer_leave();
+        return err;
+    }
 
     size_t meta_len = orb_media_format_meta_json(new_meta, NULL, 0);
     if (meta_len == 0 || meta_len > ORBM_MAX_META_BYTES) {
         orb_media_close(&r);
+        media_writer_leave();
         return ORB_MEDIA_ERR_META;
     }
     char *meta_buf = (char *)malloc(meta_len + 1u);
     if (!meta_buf) {
         orb_media_close(&r);
+        media_writer_leave();
         return ORB_MEDIA_ERR_NOMEM;
     }
     orb_media_format_meta_json(new_meta, meta_buf, meta_len + 1u);
@@ -1289,6 +1411,7 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
         if (fout) orb_platform_fs_close(fout);
         free(meta_buf);
         orb_media_close(&r);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
 
@@ -1350,8 +1473,10 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
 
     if (!ok || !closed) {
         orb_platform_fs_remove(dst_path);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
+    media_writer_leave();
     return ORB_MEDIA_OK;
 }
 
@@ -1365,33 +1490,49 @@ orb_media_err_t orb_media_save_current_single(const orb_media_meta_t *meta,
                                               const uint8_t *jpeg_data,
                                               size_t jpeg_size)
 {
+    if (!media_writer_try_enter()) {
+        return ORB_MEDIA_ERR_IO;
+    }
     orb_media_err_t err = orb_media_write_single(ORB_MEDIA_INCOMING_PATH, meta, jpeg_data, jpeg_size);
     if (err != ORB_MEDIA_OK) {
+        media_writer_leave();
         return err;
     }
-    if (!orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH,
+    if (orb_media_write_barrier_active() ||
+        !orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH,
                                         ORB_MEDIA_CURRENT_PATH,
                                         orbm_validator_cb,
                                         NULL)) {
+        orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
+    media_writer_leave();
     return ORB_MEDIA_OK;
 }
 
 orb_media_err_t orb_media_update_current_meta(const orb_media_meta_t *new_meta)
 {
+    if (!media_writer_try_enter()) {
+        return ORB_MEDIA_ERR_IO;
+    }
     orb_media_err_t err = orb_media_rewrite_meta(ORB_MEDIA_CURRENT_PATH,
                                                  ORB_MEDIA_INCOMING_PATH,
                                                  new_meta);
     if (err != ORB_MEDIA_OK) {
+        media_writer_leave();
         return err;
     }
-    if (!orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH,
+    if (orb_media_write_barrier_active() ||
+        !orb_platform_fs_atomic_replace(ORB_MEDIA_INCOMING_PATH,
                                         ORB_MEDIA_CURRENT_PATH,
                                         orbm_validator_cb,
                                         NULL)) {
+        orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
+        media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
+    media_writer_leave();
     return ORB_MEDIA_OK;
 }
 

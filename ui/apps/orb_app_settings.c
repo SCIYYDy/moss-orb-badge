@@ -195,9 +195,24 @@ static void disconnect_active_key_services(void)
 
 static bool kv_erase_i32_checked(const char *key)
 {
-    (void)orb_platform_kv_erase(key);
+    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
+    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) {
+        return false;
+    }
     int32_t dummy = 0;
-    return !orb_platform_kv_get_i32(key, &dummy);
+    return orb_platform_kv_get_i32_ex(key, &dummy) == ORB_KV_NOT_FOUND;
+}
+
+static bool kv_erase_str_checked(const char *key)
+{
+    orb_kv_err_t er = orb_platform_kv_erase_ex(key);
+    if (er != ORB_KV_OK && er != ORB_KV_NOT_FOUND) {
+        return false;
+    }
+    char tmp[8];
+    orb_kv_err_t gr = orb_platform_kv_get_str_ex(key, tmp, sizeof(tmp));
+    memset(tmp, 0, sizeof(tmp));
+    return gr == ORB_KV_NOT_FOUND;
 }
 
 bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
@@ -205,31 +220,49 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
     orb_factory_reset_result_t res;
     memset(&res, 0, sizeof(res));
 
-    /* 1. Engage persistence write barrier & bump invalidation epoch FIRST so no in-flight
-     *    meeting summary can recreate files/KV during erase or the pre-reboot window. */
+    /* 1. Freeze ALL mutating entrypoints & bump generation epochs BEFORE erasing so:
+     *    - New Web/OTA/media writes are rejected immediately (503 / BUSY / IO)
+     *    - Already-validated in-flight Web requests (e.g. /api/setup/key awaiting /v1/models)
+     *      fail their commit epoch check instead of recreating NVS keys
+     *    - Meeting summary writers cannot recreate notes/KV in the pre-reboot window */
+    (void)orb_reset_barrier_begin();
     (void)orb_meeting_persist_barrier_begin();
+    orb_media_write_barrier_begin();
 
     /* 2. Disconnect any active cloud sessions using API Key */
     disconnect_active_key_services();
 
-    /* 3. Erase API Key & Wi-Fi credentials via orb_net cleanup APIs */
-    bool had_key = orb_net_has_api_key();
-    bool key_erased = orb_net_clear_api_key();
-    res.api_key_ok = (key_erased || !had_key) && !orb_net_has_api_key();
+    /* 3. Stop/quiesce active OTA worker, Web writers, and /media writers BEFORE wiping */
+    bool ota_quiesced   = orb_ota_quiesce_for_reset(5000);
+    bool web_quiesced   = orb_reset_barrier_wait_quiesce(5000);
+    bool media_quiesced = orb_media_write_barrier_wait_quiesce(5000);
 
-    res.wifi_ok = orb_net_clear_wifi();
+    /* 4. Erase API Key & Wi-Fi credentials; verify NOT_FOUND (not KV I/O error!) */
+    bool key_cleared = orb_net_clear_api_key();
+    bool key_kv_gone = kv_erase_str_checked("moss_api_key");
+    res.api_key_ok = web_quiesced && key_cleared && key_kv_gone && !orb_net_has_api_key();
 
-    /* 4. Wipe Frame media, Meeting notes (+ mtg_last_* KV), and OTA state (+ ota_* KV)
-     *    using each module's exported cleanup API. */
-    res.media_ok = orb_media_wipe_all();
+    res.wifi_ok = web_quiesced && orb_net_clear_wifi();
+
+    /* 5. Wipe Frame media, Meeting notes (+ verified mtg_last_* NOT_FOUND), and OTA state */
+    res.media_ok = media_quiesced && web_quiesced && orb_media_wipe_all();
     orb_frame_reload_media();
 
-    res.notes_ok = orb_meeting_notes_wipe_all();
+    bool notes_wiped = orb_meeting_notes_wipe_all();
+    static const char *const kMtgKvKeys[] = {
+        "mtg_last_t", "mtg_last_tm", "mtg_last_url",
+        "mtg_last_b0", "mtg_last_b1", "mtg_last_b2",
+    };
+    bool mtg_kv_gone = true;
+    for (size_t i = 0; i < sizeof(kMtgKvKeys) / sizeof(kMtgKvKeys[0]); i++) {
+        mtg_kv_gone &= kv_erase_str_checked(kMtgKvKeys[i]);
+    }
+    res.notes_ok = notes_wiped && mtg_kv_gone;
 
-    res.ota_ok = orb_ota_factory_reset();
+    res.ota_ok = ota_quiesced && web_quiesced && orb_ota_factory_reset();
 
-    /* 5. Reset runtime defaults & erase all remaining app/system KV keys (including
-     *    Hourglass "hg_min", Snake "snake_best", and MOSS "moss_duplex_tip"). */
+    /* 6. Reset runtime defaults & erase all remaining app/system KV keys, explicitly
+     *    distinguishing ORB_KV_NOT_FOUND from ORB_KV_ERR_IO. */
     orb_feedback_set_muted(false);
     orb_platform_set_brightness(ORB_POWER_BRIGHTNESS_DEFAULT);
 
@@ -242,7 +275,7 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
     kv_ok &= kv_erase_i32_checked("moss_duplex_tip");
     res.kv_ok = kv_ok;
 
-    /* 6. Aggregate verification results */
+    /* 7. Aggregate verification results */
     uint32_t mask = 0;
     if (!res.api_key_ok) mask |= (1u << 0);
     if (!res.wifi_ok)    mask |= (1u << 1);
@@ -265,8 +298,10 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
                 first = false;
             }
         }
-        /* Release barrier on failure so user can retry; persist_epoch stays bumped. */
+        /* Release freeze flags on failure so user can retry; bumped epochs stay incremented. */
+        orb_media_write_barrier_end();
         orb_meeting_persist_barrier_end();
+        orb_reset_barrier_end();
     }
 
     if (out_result) {
@@ -300,9 +335,11 @@ static void perform_factory_reset(void)
     (void)orb_ota_request_reboot(800);
 
 #ifndef ESP_PLATFORM
-    /* In simulator, simulated reboot does not exit the process: release barrier after reboot
-     * request (persist_epoch remains bumped) and re-evaluate boot state to enter onboarding. */
+    /* In simulator, simulated reboot does not exit the process: release barriers after reboot
+     * request (epochs remain bumped) and re-evaluate boot state to enter onboarding. */
+    orb_media_write_barrier_end();
     orb_meeting_persist_barrier_end();
+    orb_reset_barrier_end();
     orb_sys_boot_evaluate();
 #endif
 }
