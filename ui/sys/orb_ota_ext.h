@@ -160,6 +160,16 @@ bool orb_ota_factory_reset(void);
  */
 bool orb_platform_fs_init_with_policy(bool allow_format);
 
+/**
+ * Returns true if NVS initialization on this boot had to erase the NVS partition
+ * (`ESP_ERR_NVS_NO_FREE_PAGES` / `ESP_ERR_NVS_NEW_VERSION_FOUND`), losing any
+ * prior `ota_txn` record. Boot recovery uses this to stay on the conservative
+ * path (`allow_format=false`, no destructive assets flash, fail `PENDING_VERIFY`
+ * self-test to trigger rollback).
+ * Implemented in `orb_hal_platform.c` (firmware) and `sim_platform.c` (simulator).
+ */
+bool orb_platform_nvs_was_erased_on_boot(void);
+
 /* ---- Factory-Reset Web/System Write-Freeze & Generation Epoch Coordinator ---- */
 
 /**
@@ -274,6 +284,18 @@ bool sim_ota_test_force_early_boot_switch(void);
 
 /** Inject otadata flash write/erase failures in simulator. */
 void sim_ota_test_set_otadata_write_fail(bool fail);
+
+/**
+ * Simulator-only: inject old-assets partition inspection failures (Flash read I/O / OOM ->
+ * ASSETS_INSPECT_ERR_CHECK). `fail_count`: 0 = off, >0 = fail next N calls, -1 = persistent.
+ */
+void sim_ota_test_set_assets_inspect_fault(int fail_count);
+
+/** Simulator-only: corrupt installed assets partition bytes in-place (simulates confirmed INVALID). */
+void sim_ota_test_corrupt_assets_partition(void);
+
+/** Simulator-only: simulate NVS full-erase during boot initialization (wipes KV + sets boot flag). */
+void sim_kv_test_set_nvs_erased_on_boot(bool erased);
 
 /** Inspect both simulated otadata sectors and the boot slot Bootloader would select. */
 void sim_ota_test_get_otadata(sim_ota_otadata_entry_t out_two[2], int *out_boot_slot);

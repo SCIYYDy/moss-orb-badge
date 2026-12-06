@@ -1,6 +1,7 @@
 #include "orb_hal.h"
 #include "orb_platform.h"
 #include "orb_power.h"
+#include "sys/orb_ota_ext.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -10,6 +11,12 @@
 
 static const char *TAG = "orb_hal";
 static const char *ORB_NVS_NS = "orb";
+static bool s_nvs_erased_on_boot = false;
+
+bool orb_platform_nvs_was_erased_on_boot(void)
+{
+    return s_nvs_erased_on_boot;
+}
 
 static void hal_on_screen_off(bool due_to_facedown)
 {
@@ -35,10 +42,23 @@ static const orb_power_platform_ops_t s_hal_power_ops = {
 
 esp_err_t orb_hal_init(void)
 {
-    /* 1. Initialize NVS for KV storage */
+    /* 1. Initialize NVS for KV storage.
+     * Note: Fresh all-0xFF factory flash returns ESP_OK here; NO_FREE_PAGES /
+     * NEW_VERSION_FOUND indicates an existing NVS image had to be wiped, which
+     * loses any prior ota_txn record. Latch s_nvs_erased_on_boot so OTA boot
+     * recovery enters its conservative path (allow_format=false, no destructive
+     * assets flash, fail PENDING_VERIFY self-test). */
+    s_nvs_erased_on_boot = false;
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_LOGW(TAG, "nvs_flash_init returned %s; erasing NVS and flagging conservative OTA boot",
+                 esp_err_to_name(ret));
+        s_nvs_erased_on_boot = true;
+        ret = nvs_flash_erase();
+        if (ret != ESP_OK) {
+            ESP_LOGE(TAG, "nvs_flash_erase failed: %s", esp_err_to_name(ret));
+            return ret;
+        }
         ret = nvs_flash_init();
     }
     if (ret != ESP_OK) {

@@ -3014,6 +3014,171 @@ static void test_r8_important1_factory_reset_without_key_idempotent(void)
     printf("[PASS] test_r8_important1_factory_reset_without_key_idempotent\n");
 }
 
+/* ---- R8 Important 2: 3-State Old Assets Inspection, Mandatory Combo Backup & NVS-Erase Boot ---- */
+
+static void test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase(void)
+{
+    sim_fs_set_available(true);
+    sim_fs_set_quota(0);
+    sim_fs_set_write_fail(false);
+    sim_fs_set_op_fault(SIM_FS_FAULT_NONE, NULL, 0, 0);
+    sim_kv_test_set_fault(SIM_KV_FAULT_NONE, NULL, 0, 0);
+    sim_kv_test_set_nvs_erased_on_boot(false);
+    sim_ota_test_set_assets_inspect_fault(0);
+    sim_ota_test_set_otadata_write_fail(false);
+    orb_reset_barrier_end();
+    orb_meeting_persist_barrier_end();
+    orb_media_write_barrier_end();
+
+    size_t as_v1_len = 0, as_v2_len = 0;
+    uint32_t as_v1_crc = 0, as_v2_crc = 0;
+    uint8_t *as_v1 = make_fake_orba_assets_ex(1u, 1u, true, 1024u, 0x21u, &as_v1_len, &as_v1_crc);
+    uint8_t *as_v2 = make_fake_orba_assets_ex(1u, 2u, true, 1024u, 0x32u, &as_v2_len, &as_v2_crc);
+    size_t app_len = 4096u;
+    uint8_t *app_v2 = make_fake_esp32s3_app("v2.9.0-r8i2", app_len, 0x7Au);
+    char app_sha[65], as_v2_sha[65];
+    test_sha256_hex(app_v2, app_len, app_sha);
+    test_sha256_hex(as_v2, as_v2_len, as_v2_sha);
+
+    mock_cloud_t mc;
+    memset(&mc, 0, sizeof(mc));
+    mc.app_bin = app_v2; mc.app_len = app_len;
+    mc.assets_bin = as_v1; mc.assets_len = as_v1_len;
+    mc.assets_v2_bin = as_v2; mc.assets_v2_len = as_v2_len;
+    mock_cloud_start(&mc);
+    snprintf(mc.manifest_v2_json, sizeof(mc.manifest_v2_json),
+             "{\"schema_version\":1,\"ota_protocol_version\":2,\"version\":\"v2.9.0-r8i2\","
+             "\"min_assets_version\":2,"
+             "\"app\":{\"url\":\"http://127.0.0.1:%u/orb_badge.bin\",\"size\":%zu,\"sha256\":\"%s\"},"
+             "\"assets\":{\"format_version\":1,\"resource_version\":2,"
+             "\"url\":\"http://127.0.0.1:%u/assets_v2.bin\",\"size\":%zu,\"sha256\":\"%s\",\"crc32\":\"0x%08x\"}}",
+             (unsigned)mc.port, app_len, app_sha,
+             (unsigned)mc.port, as_v2_len, as_v2_sha, (unsigned)as_v2_crc);
+
+    char murl[256], err[96];
+    snprintf(murl, sizeof(murl), "http://127.0.0.1:%u/manifest_v2.json", (unsigned)mc.port);
+
+    orb_ota_self_test_t all_ok = {
+        .display_ok = true, .ui_ok = true, .fonts_ok = true,
+        .net_init_ok = true, .tasks_alive = true, .min_internal_free_bytes = 0
+    };
+    orb_ota_status_t ost;
+    uint32_t fmt = 0, res = 0, crc = 0;
+
+    /* 1. Old assets inspection failure (ASSETS_INSPECT_ERR_CHECK) at combined OTA initiation ->
+     *    MUST reject combined OTA cleanly, leaving v1 assets untouched and no stage file! */
+    sim_ota_test_reset("v1.0.0-r8i2", as_v1, as_v1_len);
+    sim_ota_test_set_assets_inspect_fault(1);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    sim_ota_test_set_assets_inspect_fault(0);
+    CHECK(ost.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    CHECK(strstr(ost.error, "检查当前字库分区失败") != NULL);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH));
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+
+    /* 2. Confirmed INVALID old assets on normally running slot ->
+     *    - Combined OTA MUST be rejected (cannot create mandatory rollback backup).
+     *    - Standalone same-slot assets OTA STILL succeeds to repair blank/invalid assets! */
+    sim_ota_test_reset("v1.0.0-r8i2", NULL, 0);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_ERROR && !orb_ota_can_reboot());
+    CHECK(strstr(ost.error, "回滚备份") != NULL);
+
+    orb_ota_txn_handle_t sh = ORB_OTA_TXN_HANDLE_INVALID;
+    char sver[32] = "", ssha[65] = "";
+    CHECK(orb_ota_stream_begin_ex(ORB_OTA_TARGET_ASSETS, as_v2_len, as_v2_sha, NULL,
+                                  &sh, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_write_ex(sh, as_v2, as_v2_len, err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(orb_ota_stream_end_ex(sh, sver, sizeof(sver), ssha, sizeof(ssha),
+                                err, sizeof(err)) == ORB_OTA_OK);
+    CHECK(sim_ota_test_commit_without_reboot());
+    sim_ota_test_simulate_boot();
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 2u && crc == as_v2_crc);
+
+    /* 3. Old assets inspection failure (ERR_CHECK) at boot apply BEFORE Flash erase ->
+     *    MUST NOT skip backup or erase Flash; self-test MUST fail & roll back to ota_0 with v1 intact! */
+    sim_ota_test_reset("v1.0.0-r8i2", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+
+    sim_ota_test_set_assets_inspect_fault(1);
+    sim_ota_test_simulate_boot();
+    sim_ota_test_set_assets_inspect_fault(0);
+
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+    CHECK(!orb_ota_run_boot_self_test(&all_ok)); /* Triggers rollback to ota_0! */
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8i2") == 0);
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+
+    /* 4. Rollback-capable combined OTA (REQUIRE_BAK): old assets become INVALID before boot apply ->
+     *    MUST refuse to erase without backup and fail self-test to trigger rollback! */
+    sim_ota_test_reset("v1.0.0-r8i2", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+    sim_ota_test_corrupt_assets_partition();
+
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_ota_test_inspect_assets_partition(&fmt, &res, &crc)); /* NOT overwritten with v2! */
+    CHECK(!orb_ota_run_boot_self_test(&all_ok));
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0);
+
+    /* 5a. NVS full-erase during PENDING_VERIFY boot (lost ota_txn):
+     *     MUST mount with allow_format=false, NOT flash staged v2 assets, and fail self-test -> rollback! */
+    sim_ota_test_reset("v1.0.0-r8i2", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+
+    sim_kv_test_set_nvs_erased_on_boot(true);
+    sim_ota_test_simulate_boot();
+    CHECK(!sim_fs_get_last_allow_format());
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+    /* Self-test fails and triggers rollback reboot to ota_0 */
+    sim_kv_test_set_nvs_erased_on_boot(false);
+    CHECK(!orb_ota_run_boot_self_test(&all_ok));
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8i2") == 0);
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+
+    /* 5b. Double-fault: mid-flash power cut leaves torn Flash + backup file, THEN NVS full-erase
+     *     occurs on rolled-back ota_0 boot -> conservative path restores CRC32-validated backup! */
+    sim_ota_test_reset("v1.0.0-r8i2", as_v1, as_v1_len);
+    CHECK(orb_ota_start_online_update(murl, err, sizeof(err)) == ORB_OTA_OK);
+    wait_ota_terminal_state(&ost);
+    CHECK(ost.state == ORB_OTA_STATE_READY_REBOOT);
+    CHECK(sim_ota_test_commit_without_reboot());
+    sim_ota_test_set_fault(SIM_OTA_FAULT_POWER_CUT_DURING_ASSETS_FLASH);
+    sim_ota_test_simulate_boot(); /* ota_1 creates backup then power-cuts mid-flash */
+    CHECK(!sim_ota_test_inspect_assets_partition(&fmt, &res, &crc));
+    CHECK(orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    /* Wipe NVS before rolled-back ota_0 boots */
+    sim_kv_test_set_nvs_erased_on_boot(true);
+    sim_ota_test_simulate_boot(); /* Rolls back to ota_0 with nvs_erased == true */
+    CHECK(!sim_fs_get_last_allow_format());
+    sim_kv_test_set_nvs_erased_on_boot(false);
+
+    orb_ota_get_status(&ost);
+    CHECK(strcmp(ost.running_slot, "ota_0") == 0 && strcmp(ost.running_version, "v1.0.0-r8i2") == 0);
+    CHECK(sim_ota_test_inspect_assets_partition(&fmt, &res, &crc) && res == 1u && crc == as_v1_crc);
+    CHECK(!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH));
+
+    mock_cloud_stop(&mc);
+    free(as_v1); free(as_v2); free(app_v2);
+
+    s_passed++;
+    printf("[PASS] test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase\n");
+}
+
 int main(void)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -3055,6 +3220,7 @@ int main(void)
     test_r8_blocker1_cancel_otadata_two_sector_and_powercut();
     test_r8_blocker2_write_failures_preserve_notes();
     test_r8_important1_factory_reset_without_key_idempotent();
+    test_r8_important2_assets_inspect_err_mandatory_backup_and_nvs_erase();
 
     orb_net_deinit();
     sim_platform_shutdown();

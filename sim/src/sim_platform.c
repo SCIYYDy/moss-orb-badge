@@ -54,6 +54,7 @@ static sim_kv_fault_t  s_kv_fault = SIM_KV_FAULT_NONE;
 static char            s_kv_fault_key[KV_MAX_KEY] = "";
 static int             s_kv_fault_skip = 0;
 static int             s_kv_fault_rem  = 0;
+static bool            s_nvs_erased_on_boot = false;
 
 /* Simulated display & power state */
 static uint8_t  s_brightness = 100;
@@ -105,6 +106,7 @@ void sim_platform_init(bool headless)
     s_kv_fault_key[0] = '\0';
     s_kv_fault_skip = 0;
     s_kv_fault_rem = 0;
+    s_nvs_erased_on_boot = false;
     pthread_mutex_unlock(&s_kv_mu);
     sim_audio_init(headless);
 }
@@ -360,6 +362,25 @@ void sim_kv_test_set_fault(sim_kv_fault_t fault, const char *key_filter,
         }
         s_kv_fault_skip = skip_ops > 0 ? skip_ops : 0;
         s_kv_fault_rem  = fail_ops;
+    }
+    pthread_mutex_unlock(&s_kv_mu);
+}
+
+bool orb_platform_nvs_was_erased_on_boot(void)
+{
+    pthread_mutex_lock(&s_kv_mu);
+    bool v = s_nvs_erased_on_boot;
+    pthread_mutex_unlock(&s_kv_mu);
+    return v;
+}
+
+void sim_kv_test_set_nvs_erased_on_boot(bool erased)
+{
+    pthread_mutex_lock(&s_kv_mu);
+    s_nvs_erased_on_boot = erased;
+    if (erased) {
+        /* Mirror nvs_flash_erase(): wipe all KV entries including ota_txn */
+        memset(s_kv, 0, sizeof(s_kv));
     }
     pthread_mutex_unlock(&s_kv_mu);
 }

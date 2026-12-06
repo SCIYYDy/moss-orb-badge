@@ -55,9 +55,16 @@ typedef enum {
 
 #define SIM_TXN_REC_MAGIC      0x4F54584Eu /* "OTXN" */
 #define SIM_TXN_REC_VER        ORB_OTA_TXN_PROTOCOL_VERSION
-#define SIM_TXN_FLAG_HAS_APP   (1u << 0)
-#define SIM_TXN_FLAG_HAS_AS    (1u << 1)
-#define SIM_TXN_FLAG_HAS_BAK   (1u << 2)
+#define SIM_TXN_FLAG_HAS_APP     (1u << 0)
+#define SIM_TXN_FLAG_HAS_AS      (1u << 1)
+#define SIM_TXN_FLAG_HAS_BAK     (1u << 2)
+#define SIM_TXN_FLAG_REQUIRE_BAK (1u << 3)
+
+typedef enum {
+    ASSETS_INSPECT_VALID = 0,
+    ASSETS_INSPECT_INVALID,
+    ASSETS_INSPECT_ERR_CHECK,
+} assets_inspect_result_t;
 
 /* 168-byte self-checksumming OTA transaction record (matches firmware verbatim). */
 typedef struct {
@@ -275,6 +282,7 @@ static bool                  s_boot_assets_apply_failed = false;
 static bool                  s_boot_media_mount_failed = false;
 static uint32_t              s_sim_txn_proto_ver = ORB_OTA_TXN_PROTOCOL_VERSION;
 static bool                  s_otadata_write_fail = false;
+static int                   s_assets_inspect_fault = 0;
 
 static sim_app_slot_t        s_slots[2] = {
     { .label = "ota_0", .has_image = true,  .version = ORB_APP_VERSION },
@@ -969,31 +977,36 @@ static void compute_buf_sha256(const uint8_t *buf, size_t len, char out_hex[65])
     sha256_hex(dig, out_hex);
 }
 
-static bool inspect_sim_assets_partition_locked(uint32_t *out_fmt, uint32_t *out_res,
-                                                uint32_t *out_crc, size_t *out_sz)
+static assets_inspect_result_t inspect_sim_assets_partition_locked(uint32_t *out_fmt, uint32_t *out_res,
+                                                                   uint32_t *out_crc, size_t *out_sz)
 {
     if (out_fmt) *out_fmt = 0;
     if (out_res) *out_res = 0;
     if (out_crc) *out_crc = 0;
     if (out_sz)  *out_sz  = 0;
 
+    if (s_assets_inspect_fault != 0) {
+        if (s_assets_inspect_fault > 0) s_assets_inspect_fault--;
+        return ASSETS_INSPECT_ERR_CHECK;
+    }
+
     if (!s_sim_assets_populated || !s_sim_assets_part || s_sim_assets_len < 20u) {
-        return false;
+        return ASSETS_INSPECT_INVALID;
     }
     char dummy[64];
     if (!validate_orba_buffer(s_sim_assets_part, s_sim_assets_len, 0, 0, 0,
                               out_fmt, out_res, out_crc, dummy, sizeof(dummy))) {
-        return false;
+        return ASSETS_INSPECT_INVALID;
     }
     if (out_sz) *out_sz = s_sim_assets_len;
-    return true;
+    return ASSETS_INSPECT_VALID;
 }
 
 static bool backup_sim_assets_to_media_locked(char out_sha[65], size_t *out_sz, uint32_t *out_ver)
 {
     uint32_t fmt = 0, res = 0, crc = 0;
     size_t sz = 0;
-    if (!inspect_sim_assets_partition_locked(&fmt, &res, &crc, &sz)) {
+    if (inspect_sim_assets_partition_locked(&fmt, &res, &crc, &sz) != ASSETS_INSPECT_VALID) {
         return false;
     }
     uint64_t total_b = 0, free_b = 0;
@@ -1065,7 +1078,7 @@ static bool flash_sim_assets_from_file_locked(const char *vpath, uint32_t expect
 
     uint32_t fmt = 0, res = 0, crc = 0;
     size_t rsz = 0;
-    if (!inspect_sim_assets_partition_locked(&fmt, &res, &crc, &rsz) ||
+    if (inspect_sim_assets_partition_locked(&fmt, &res, &crc, &rsz) != ASSETS_INSPECT_VALID ||
         rsz != sz || (expect_crc != 0 && crc != expect_crc)) {
         return false;
     }
@@ -1156,7 +1169,7 @@ static void refresh_status_from_slots_locked(void)
     if (s_sim_assets_populated) {
         uint32_t fmt = 0, res = 0, crc = 0;
         size_t sz = 0;
-        s_status.assets_valid   = inspect_sim_assets_partition_locked(&fmt, &res, &crc, &sz);
+        s_status.assets_valid   = (inspect_sim_assets_partition_locked(&fmt, &res, &crc, &sz) == ASSETS_INSPECT_VALID);
         s_status.assets_version = s_status.assets_valid ? res : 0u;
         s_status.assets_crc32   = s_status.assets_valid ? crc : 0u;
     } else {
@@ -1534,12 +1547,19 @@ static int stream_begin_locked(orb_ota_txn_handle_t handle,
         (void)sim_fs_get_space(&total_b, &free_b);
 
         uint64_t need_b = (uint64_t)total_size + SIM_OTA_STAGE_MARGIN;
-        if (defer_commit && s_sim_assets_populated) {
+        if (defer_commit) {
             uint32_t cf = 0, cr = 0, cc = 0;
             size_t cur_sz = 0;
-            if (inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cur_sz)) {
-                need_b = (uint64_t)total_size + (uint64_t)cur_sz + SIM_OTA_COMBO_MARGIN;
+            assets_inspect_result_t ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cur_sz);
+            if (ir == ASSETS_INSPECT_ERR_CHECK) {
+                set_err(err_buf, err_sz, "检查当前字库分区失败，已拒绝组合升级");
+                return ORB_OTA_ERR_IO;
             }
+            if (ir == ASSETS_INSPECT_INVALID) {
+                set_err(err_buf, err_sz, "当前字库无效无法创建回滚备份，请先单独修复字库");
+                return ORB_OTA_ERR_ASSETS_CRC;
+            }
+            need_b = (uint64_t)total_size + (uint64_t)cur_sz + SIM_OTA_COMBO_MARGIN;
         }
         s_st.required_media_bytes = need_b;
 
@@ -1740,7 +1760,7 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
         memset(&pending_rec, 0, sizeof(pending_rec));
         if (was_combo_assets) {
             pending_rec.state = SIM_TXN_COMMITTED;
-            pending_rec.flags = SIM_TXN_FLAG_HAS_APP | SIM_TXN_FLAG_HAS_AS;
+            pending_rec.flags = SIM_TXN_FLAG_HAS_APP | SIM_TXN_FLAG_HAS_AS | SIM_TXN_FLAG_REQUIRE_BAK;
             snprintf(pending_rec.target_slot, sizeof(pending_rec.target_slot), "%.15s", dst->label);
             snprintf(pending_rec.prev_slot, sizeof(pending_rec.prev_slot), "%.15s", cur->label);
             memcpy(pending_rec.app_sha, digest, 32);
@@ -2611,6 +2631,17 @@ static void *sim_online_thread(void *arg)
 
     if (do_assets) {
         pthread_mutex_lock(&s_mu);
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t csz = 0;
+        assets_inspect_result_t ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &csz);
+        if (ir != ASSETS_INSPECT_VALID) {
+            const char *msg = (ir == ASSETS_INSPECT_ERR_CHECK)
+                              ? "检查当前字库分区失败，已拒绝组合升级"
+                              : "当前字库无效无法创建回滚备份，请先单独修复字库";
+            sim_online_finish_locked(handle, false, false, false, "字库检查失败", msg);
+            pthread_mutex_unlock(&s_mu);
+            return NULL;
+        }
         set_status_locked(ORB_OTA_STATE_DOWNLOADING, 5, "正在下载字库", NULL);
         pthread_mutex_unlock(&s_mu);
         rc = sim_download_target(handle, man.assets_url, ORB_OTA_TARGET_ASSETS,
@@ -2741,16 +2772,17 @@ static bool apply_pending_assets_locked(void)
     s_boot_media_mount_failed  = false;
 
     /* 1. Read OTA transaction blob FIRST before mounting /media so we NEVER
-     *    auto-format away a recovery backup when a transaction or KV I/O error exists. */
+     *    auto-format away a recovery backup when a transaction, NVS erase, or KV I/O error exists. */
+    const bool nvs_erased = orb_platform_nvs_was_erased_on_boot();
     bool kv_io_err = false;
     sim_txn_record_t txn;
     bool has_txn = txn_load(&txn, &kv_io_err);
     sim_txn_state_t txn_st = has_txn ? (sim_txn_state_t)txn.state : SIM_TXN_NONE;
 
-    bool allow_format = (!kv_io_err && (!has_txn || txn_st == SIM_TXN_NONE));
+    bool allow_format = (!nvs_erased && !kv_io_err && (!has_txn || txn_st == SIM_TXN_NONE));
     if (!orb_platform_fs_init_with_policy(allow_format)) {
         s_boot_media_mount_failed = true;
-        if (kv_io_err || txn_st != SIM_TXN_NONE) {
+        if (nvs_erased || kv_io_err || txn_st != SIM_TXN_NONE) {
             s_boot_assets_apply_failed = true;
         }
         return false;
@@ -2768,6 +2800,43 @@ static bool apply_pending_assets_locked(void)
     sim_ota_img_state_t run_ota_st = SIM_OTA_IMG_UNDEFINED;
     bool is_pending_verify = sim_otadata_get_slot_state_locked(s_running_slot, &run_ota_st) &&
                              (run_ota_st == SIM_OTA_IMG_PENDING_VERIFY);
+
+    /* Conservative boot path when NVS had to be erased during boot init:
+     *   - Prior ota_txn record was lost; NEVER flash unverified staged assets.
+     *   - On PENDING_VERIFY slot: leave assets untouched, preserve backup, fail self-test.
+     *   - On confirmed/rolled-back slot: keep valid assets; only restore CRC32-validated
+     *     backup if installed assets are confirmed INVALID. */
+    if (nvs_erased) {
+        if (is_pending_verify) {
+            s_boot_assets_apply_failed = true;
+            return false;
+        }
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        assets_inspect_result_t ir = inspect_sim_assets_partition_locked(&cf, &cr, &cc, &cs);
+        if (ir == ASSETS_INSPECT_VALID) {
+            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+            return false;
+        }
+        if (ir == ASSETS_INSPECT_INVALID && orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+            size_t bsz = 0;
+            uint8_t *bbuf = read_media_file_all(ORB_OTA_ASSETS_BACKUP_PATH, &bsz);
+            if (bbuf) {
+                uint32_t bfmt = 0, bres = 0, bcrc = 0;
+                char berr[64] = "";
+                bool bvalid = validate_orba_buffer(bbuf, bsz, 0, 0, 0,
+                                                   &bfmt, &bres, &bcrc, berr, sizeof(berr));
+                free(bbuf);
+                if (bvalid && flash_sim_assets_from_file_locked(ORB_OTA_ASSETS_BACKUP_PATH, bcrc, NULL, true)) {
+                    orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+                    orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     if (txn_st == SIM_TXN_NONE) {
         if (orb_platform_fs_exists(ORB_OTA_ASSETS_STAGE_PATH)) {
@@ -2864,21 +2933,38 @@ static bool apply_pending_assets_locked(void)
         return false;
     }
 
-    /* Blocker 2: Back up old assets AND persist BOTH backup metadata + APPLYING in
-     * ONE atomic readback-verified KV blob commit BEFORE erasing/writing assets! */
+    /* Important 2 & Blocker 2: 3-state old-assets inspection + mandatory rollback backup
+     * for rollback-capable combined OTA BEFORE erasing/writing assets! */
     if (txn_st == SIM_TXN_COMMITTED) {
-        if (slot_changed && s_sim_assets_populated) {
-            char bsha[65] = "";
-            size_t bsz = 0;
-            uint32_t bver = 0;
-            if (!backup_sim_assets_to_media_locked(bsha, &bsz, &bver) ||
-                !hex64_to_bytes(bsha, txn.bak_sha)) {
+        if (slot_changed) {
+            bool backup_mandatory = ((txn.flags & SIM_TXN_FLAG_REQUIRE_BAK) != 0) ||
+                                    ((txn.flags & SIM_TXN_FLAG_HAS_APP) != 0);
+            uint32_t cur_fmt = 0, cur_res = 0, cur_crc = 0;
+            size_t cur_sz = 0;
+            assets_inspect_result_t ir = inspect_sim_assets_partition_locked(
+                &cur_fmt, &cur_res, &cur_crc, &cur_sz);
+            if (ir == ASSETS_INSPECT_ERR_CHECK) {
                 s_boot_assets_apply_failed = true;
                 return false;
             }
-            txn.bak_size = (uint32_t)bsz;
-            txn.bak_ver  = bver;
-            txn.flags   |= SIM_TXN_FLAG_HAS_BAK;
+            if (ir == ASSETS_INSPECT_INVALID) {
+                if (backup_mandatory) {
+                    s_boot_assets_apply_failed = true;
+                    return false;
+                }
+            } else {
+                char bsha[65] = "";
+                size_t bsz = 0;
+                uint32_t bver = 0;
+                if (!backup_sim_assets_to_media_locked(bsha, &bsz, &bver) ||
+                    !hex64_to_bytes(bsha, txn.bak_sha)) {
+                    s_boot_assets_apply_failed = true;
+                    return false;
+                }
+                txn.bak_size = (uint32_t)bsz;
+                txn.bak_ver  = bver;
+                txn.flags   |= SIM_TXN_FLAG_HAS_BAK;
+            }
         }
         txn.state = SIM_TXN_APPLYING;
         if (!txn_save_and_verify(&txn)) {
@@ -3169,6 +3255,7 @@ void sim_ota_test_reset(const char *initial_version,
     atomic_store(&s_cancel_requested, false);
     s_fault = SIM_OTA_FAULT_NONE;
     s_otadata_write_fail  = false;
+    s_assets_inspect_fault = 0;
     s_boot_assets_apply_failed = false;
     s_boot_media_mount_failed  = false;
     s_sim_txn_proto_ver        = ORB_OTA_TXN_PROTOCOL_VERSION;
@@ -3246,7 +3333,7 @@ bool sim_ota_test_inspect_assets_partition(uint32_t *out_format_ver,
 {
     pthread_mutex_lock(&s_mu);
     size_t sz = 0;
-    bool ok = inspect_sim_assets_partition_locked(out_format_ver, out_res_ver, out_crc32, &sz);
+    bool ok = (inspect_sim_assets_partition_locked(out_format_ver, out_res_ver, out_crc32, &sz) == ASSETS_INSPECT_VALID);
     pthread_mutex_unlock(&s_mu);
     return ok;
 }
@@ -3286,6 +3373,23 @@ void sim_ota_test_set_otadata_write_fail(bool fail)
 {
     pthread_mutex_lock(&s_mu);
     s_otadata_write_fail = fail;
+    pthread_mutex_unlock(&s_mu);
+}
+
+void sim_ota_test_set_assets_inspect_fault(int fail_count)
+{
+    pthread_mutex_lock(&s_mu);
+    s_assets_inspect_fault = fail_count;
+    pthread_mutex_unlock(&s_mu);
+}
+
+void sim_ota_test_corrupt_assets_partition(void)
+{
+    pthread_mutex_lock(&s_mu);
+    if (s_sim_assets_part && s_sim_assets_len > 0) {
+        memset(s_sim_assets_part, 0xFF, s_sim_assets_len);
+    }
+    s_status.assets_valid = false;
     pthread_mutex_unlock(&s_mu);
 }
 

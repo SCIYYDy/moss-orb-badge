@@ -64,9 +64,16 @@ typedef enum {
 
 #define OTA_TXN_REC_MAGIC     0x4F54584Eu /* "OTXN" */
 #define OTA_TXN_REC_VER       ORB_OTA_TXN_PROTOCOL_VERSION
-#define OTA_TXN_FLAG_HAS_APP  (1u << 0)
-#define OTA_TXN_FLAG_HAS_AS   (1u << 1)
-#define OTA_TXN_FLAG_HAS_BAK  (1u << 2)
+#define OTA_TXN_FLAG_HAS_APP     (1u << 0)
+#define OTA_TXN_FLAG_HAS_AS      (1u << 1)
+#define OTA_TXN_FLAG_HAS_BAK     (1u << 2)
+#define OTA_TXN_FLAG_REQUIRE_BAK (1u << 3)
+
+typedef enum {
+    ASSETS_INSPECT_VALID = 0,     /* Installed assets verified intact (ORBA magic/table/CRC32/meta) */
+    ASSETS_INSPECT_INVALID,       /* Partition read OK; confirmed absent/blank/corrupt ORBA */
+    ASSETS_INSPECT_ERR_CHECK,     /* Could not inspect (partition missing, Flash I/O error, or OOM) */
+} assets_inspect_result_t;
 
 /* 168-byte self-checksumming OTA transaction record stored in one atomic NVS blob. */
 typedef struct {
@@ -477,16 +484,21 @@ static bool resolve_and_validate_redirect(const char *cur_url, const char *locat
 
 static bool parse_orba_meta_json(const uint8_t *buf, size_t len,
                                  uint32_t hdr_format_ver,
-                                 uint32_t *out_res_ver)
+                                 uint32_t *out_res_ver,
+                                 bool *out_oom)
 {
+    if (out_oom) *out_oom = false;
     if (!buf || len < 2 || len > 1024 || !out_res_ver) return false;
-    char *tmp = (char *)malloc(len + 1);
-    if (!tmp) return false;
+    char *tmp = (char *)orb_net_malloc(len + 1);
+    if (!tmp) {
+        if (out_oom) *out_oom = true;
+        return false;
+    }
     memcpy(tmp, buf, len);
     tmp[len] = '\0';
 
     cJSON *root = cJSON_Parse(tmp);
-    free(tmp);
+    orb_net_free(tmp);
     if (!root || !cJSON_IsObject(root)) {
         if (root) cJSON_Delete(root);
         return false;
@@ -511,10 +523,10 @@ static bool parse_orba_meta_json(const uint8_t *buf, size_t len,
     return true;
 }
 
-static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
-                                               uint32_t *out_res_ver,
-                                               uint32_t *out_crc32,
-                                               size_t   *out_total_size)
+static assets_inspect_result_t inspect_installed_assets_partition(uint32_t *out_format_ver,
+                                                                  uint32_t *out_res_ver,
+                                                                  uint32_t *out_crc32,
+                                                                  size_t   *out_total_size)
 {
     if (out_format_ver) *out_format_ver = 0;
     if (out_res_ver)    *out_res_ver    = 0;
@@ -523,11 +535,11 @@ static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
 
     const esp_partition_t *part = esp_partition_find_first(
         ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_ANY, "assets");
-    if (!part) return false;
+    if (!part) return ASSETS_INSPECT_ERR_CHECK;
 
     uint8_t hdr[20];
     if (esp_partition_read(part, 0, hdr, sizeof(hdr)) != ESP_OK) {
-        return false;
+        return ASSETS_INSPECT_ERR_CHECK;
     }
     uint32_t magic      = rd_u32_le(hdr + 0);
     uint32_t fmt_ver    = rd_u32_le(hdr + 4);
@@ -538,15 +550,15 @@ static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
     if (magic != OTA_ORBA_MAGIC || fmt_ver != ORB_ORBA_FORMAT_VERSION ||
         file_count < 4u || file_count > 32u ||
         total_size < 20u + file_count * 40u || total_size > part->size) {
-        return false;
+        return ASSETS_INSPECT_INVALID;
     }
 
     size_t table_bytes = (size_t)file_count * 40u;
     uint8_t *table = (uint8_t *)orb_net_malloc(table_bytes);
-    if (!table) return false;
+    if (!table) return ASSETS_INSPECT_ERR_CHECK;
     if (esp_partition_read(part, 20u, table, table_bytes) != ESP_OK) {
         orb_net_free(table);
-        return false;
+        return ASSETS_INSPECT_ERR_CHECK;
     }
 
     bool found_meta = false;
@@ -561,7 +573,7 @@ static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
         uint32_t sz  = rd_u32_le(e + 36u);
         if (ofs < 20u + table_bytes || ofs > total_size || sz > total_size - ofs) {
             orb_net_free(table);
-            return false;
+            return ASSETS_INSPECT_INVALID;
         }
         if (strcmp(name, ORB_ORBA_META_ENTRY_NAME) == 0) {
             found_meta = true;
@@ -582,19 +594,19 @@ static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
     orb_net_free(table);
 
     for (int id = 0; id < ORB_FONT_ID_COUNT; id++) {
-        if (!found_fonts[id]) return false;
+        if (!found_fonts[id]) return ASSETS_INSPECT_INVALID;
     }
 
     uint8_t *buf = (uint8_t *)orb_net_malloc(OTA_IO_CHUNK_SIZE);
-    if (!buf) return false;
+    if (!buf) return ASSETS_INSPECT_ERR_CHECK;
 
     size_t pos = 20u + table_bytes;
-    bool ok = true;
+    bool read_ok = true;
     while (pos < total_size) {
         size_t want = total_size - pos;
         if (want > OTA_IO_CHUNK_SIZE) want = OTA_IO_CHUNK_SIZE;
         if (esp_partition_read(part, pos, buf, want) != ESP_OK) {
-            ok = false;
+            read_ok = false;
             break;
         }
         crc = orb_media_crc32_update(crc, buf, want);
@@ -602,26 +614,35 @@ static bool inspect_installed_assets_partition(uint32_t *out_format_ver,
     }
     orb_net_free(buf);
 
-    if (!ok || orb_media_crc32_final(crc) != expect_crc) {
-        return false;
+    if (!read_ok) {
+        return ASSETS_INSPECT_ERR_CHECK;
+    }
+    if (orb_media_crc32_final(crc) != expect_crc) {
+        return ASSETS_INSPECT_INVALID;
     }
 
     uint32_t res_ver = 1u; /* Legacy 4-entry ORBA v1 defaults to resource_version 1 */
     if (found_meta) {
-        if (meta_sz < 2u || meta_sz > 1024u) return false;
-        uint8_t *mbuf = (uint8_t *)malloc(meta_sz);
-        if (!mbuf) return false;
-        bool r_ok = (esp_partition_read(part, meta_ofs, mbuf, meta_sz) == ESP_OK) &&
-                    parse_orba_meta_json(mbuf, meta_sz, fmt_ver, &res_ver);
-        free(mbuf);
-        if (!r_ok) return false;
+        if (meta_sz < 2u || meta_sz > 1024u) return ASSETS_INSPECT_INVALID;
+        uint8_t *mbuf = (uint8_t *)orb_net_malloc(meta_sz);
+        if (!mbuf) return ASSETS_INSPECT_ERR_CHECK;
+        if (esp_partition_read(part, meta_ofs, mbuf, meta_sz) != ESP_OK) {
+            orb_net_free(mbuf);
+            return ASSETS_INSPECT_ERR_CHECK;
+        }
+        bool oom = false;
+        bool mok = parse_orba_meta_json(mbuf, meta_sz, fmt_ver, &res_ver, &oom);
+        orb_net_free(mbuf);
+        if (!mok) {
+            return oom ? ASSETS_INSPECT_ERR_CHECK : ASSETS_INSPECT_INVALID;
+        }
     }
 
     if (out_format_ver) *out_format_ver = fmt_ver;
     if (out_res_ver)    *out_res_ver    = res_ver;
     if (out_crc32)      *out_crc32      = expect_crc;
     if (out_total_size) *out_total_size = total_size;
-    return true;
+    return ASSETS_INSPECT_VALID;
 }
 
 static bool validate_orba_source(bool from_mem, const uint8_t *mem_buf,
@@ -823,7 +844,7 @@ static bool validate_orba_source(bool from_mem, const uint8_t *mem_buf,
 
     uint32_t res_ver = 1u;
     if (found_meta) {
-        bool mok = parse_orba_meta_json(meta_copy, meta_sz, fmt_ver, &res_ver);
+        bool mok = parse_orba_meta_json(meta_copy, meta_sz, fmt_ver, &res_ver, NULL);
         free(meta_copy);
         if (!mok) {
             set_err(err_buf, err_sz, "ORBA 资源版本元数据无效");
@@ -1033,7 +1054,7 @@ static bool flash_assets_partition_from_file(const char *file_path, size_t file_
 
     uint32_t rb_fmt = 0, rb_res = 0, rb_crc = 0;
     size_t rb_sz = 0;
-    if (!inspect_installed_assets_partition(&rb_fmt, &rb_res, &rb_crc, &rb_sz) ||
+    if (inspect_installed_assets_partition(&rb_fmt, &rb_res, &rb_crc, &rb_sz) != ASSETS_INSPECT_VALID ||
         rb_sz != file_size ||
         (expected_crc32 != 0 && rb_crc != expected_crc32)) {
         set_err(err_buf, err_sz, "assets 写入回读 CRC 校验失败");
@@ -1086,7 +1107,7 @@ void orb_ota_init(void)
 
     uint32_t afmt = 0, ares = 0, acrc = 0;
     size_t asz = 0;
-    s_status.assets_valid   = inspect_installed_assets_partition(&afmt, &ares, &acrc, &asz);
+    s_status.assets_valid   = (inspect_installed_assets_partition(&afmt, &ares, &acrc, &asz) == ASSETS_INSPECT_VALID);
     s_status.assets_version = ares;
     s_status.assets_crc32   = acrc;
     s_status.state          = ORB_OTA_STATE_IDLE;
@@ -1481,18 +1502,19 @@ bool orb_ota_apply_pending_assets_on_boot(void)
     s_boot_media_mount_failed  = false;
 
     /* 1. Read OTA transaction from NVS FIRST before touching /media so we NEVER
-     *    auto-format away a rollback backup when recovery or NVS error is present. */
+     *    auto-format away a rollback backup when recovery, NVS erase, or NVS I/O error exists. */
+    const bool nvs_erased = orb_platform_nvs_was_erased_on_boot();
     bool kv_io_err = false;
     ota_txn_record_t txn;
     bool has_txn = txn_load(&txn, &kv_io_err);
     ota_txn_state_t txn_st = has_txn ? (ota_txn_state_t)txn.state : OTA_TXN_NONE;
 
-    bool allow_format = (!kv_io_err && (!has_txn || txn_st == OTA_TXN_NONE));
+    bool allow_format = (!nvs_erased && !kv_io_err && (!has_txn || txn_st == OTA_TXN_NONE));
     if (!orb_platform_fs_init_with_policy(allow_format)) {
-        ESP_LOGE(TAG, "/media mount failed on boot (allow_format=%d, txn_st=%d, kv_io_err=%d)",
-                 (int)allow_format, (int)txn_st, (int)kv_io_err);
+        ESP_LOGE(TAG, "/media mount failed on boot (allow_format=%d, nvs_erased=%d, txn_st=%d, kv_io_err=%d)",
+                 (int)allow_format, (int)nvs_erased, (int)txn_st, (int)kv_io_err);
         s_boot_media_mount_failed = true;
-        if (kv_io_err || txn_st != OTA_TXN_NONE) {
+        if (nvs_erased || kv_io_err || txn_st != OTA_TXN_NONE) {
             s_boot_assets_apply_failed = true;
         }
         return false;
@@ -1517,6 +1539,37 @@ bool orb_ota_apply_pending_assets_on_boot(void)
             st == ESP_OTA_IMG_PENDING_VERIFY) {
             is_pending_verify = true;
         }
+    }
+
+    /* Conservative boot path when NVS had to be erased during orb_hal_init():
+     *   - Prior ota_txn record was lost; NEVER flash unverified staged assets.
+     *   - If on PENDING_VERIFY slot: leave assets untouched, preserve backup, and
+     *     fail self-test so Bootloader rolls back cleanly to the confirmed slot.
+     *   - If on confirmed/rolled-back slot: preserve valid installed assets; only
+     *     restore from CRC32-validated backup if installed assets are confirmed INVALID. */
+    if (nvs_erased) {
+        ESP_LOGW(TAG, "NVS was erased on boot (slot=%s, pending_verify=%d); entering conservative recovery",
+                 run_slot, (int)is_pending_verify);
+        if (is_pending_verify) {
+            s_boot_assets_apply_failed = true;
+            return false;
+        }
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t cs = 0;
+        assets_inspect_result_t ir = inspect_installed_assets_partition(&cf, &cr, &cc, &cs);
+        if (ir == ASSETS_INSPECT_VALID) {
+            orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+            orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+            return false;
+        }
+        if (ir == ASSETS_INSPECT_INVALID && orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH)) {
+            if (restore_assets_from_backup_on_boot(NULL)) {
+                orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
+                orb_platform_fs_remove(ORB_OTA_ASSETS_BACKUP_PATH);
+                return true;
+            }
+        }
+        return false;
     }
 
     if (txn_st == OTA_TXN_NONE) {
@@ -1556,11 +1609,11 @@ bool orb_ota_apply_pending_assets_on_boot(void)
             return true;
         }
 
-        /* If backup missing/corrupt but current assets partition is still valid, clean txn */
+        /* If backup missing/corrupt but current assets partition is confirmed VALID, clean txn */
         uint32_t cf = 0, cr = 0, cc = 0;
         size_t cs = 0;
         if (!orb_platform_fs_exists(ORB_OTA_ASSETS_BACKUP_PATH) &&
-            inspect_installed_assets_partition(&cf, &cr, &cc, &cs)) {
+            inspect_installed_assets_partition(&cf, &cr, &cc, &cs) == ASSETS_INSPECT_VALID) {
             orb_platform_fs_remove(ORB_OTA_ASSETS_STAGE_PATH);
             (void)clear_txn_kv_checked();
         }
@@ -1632,13 +1685,34 @@ bool orb_ota_apply_pending_assets_on_boot(void)
         return false;
     }
 
-    /* Blocker 2: Back up old assets AND persist BOTH backup digest + APPLYING state in
-     * ONE atomic NVS blob commit with immediate readback BEFORE erasing Flash! */
+    /* Important 2 & Blocker 2: Distinguish VALID vs confirmed INVALID vs ERR_CHECK!
+     *   - ERR_CHECK (Flash read I/O error, missing partition, OOM): NEVER skip backup;
+     *     abort BEFORE erasing Flash and fail self-test so Bootloader rolls back.
+     *   - Rollback-capable combined OTA initiated from a normally running slot
+     *     (slot_changed && (HAS_APP || REQUIRE_BAK)): MUST complete backup of old assets
+     *     before Flash erase is permitted.
+     *   - Persist backup metadata + APPLYING in ONE atomic NVS blob commit with readback
+     *     BEFORE touching Flash. */
     if (txn_st == OTA_TXN_COMMITTED) {
         if (slot_changed) {
+            bool backup_mandatory = ((txn.flags & OTA_TXN_FLAG_REQUIRE_BAK) != 0) ||
+                                    ((txn.flags & OTA_TXN_FLAG_HAS_APP) != 0);
             uint32_t cur_fmt = 0, cur_res = 0, cur_crc = 0;
             size_t cur_sz = 0;
-            if (inspect_installed_assets_partition(&cur_fmt, &cur_res, &cur_crc, &cur_sz)) {
+            assets_inspect_result_t ir = inspect_installed_assets_partition(
+                &cur_fmt, &cur_res, &cur_crc, &cur_sz);
+            if (ir == ASSETS_INSPECT_ERR_CHECK) {
+                ESP_LOGE(TAG, "Failed inspecting old assets partition (I/O or OOM); refusing to erase without backup");
+                s_boot_assets_apply_failed = true;
+                return false;
+            }
+            if (ir == ASSETS_INSPECT_INVALID) {
+                if (backup_mandatory) {
+                    ESP_LOGE(TAG, "Old assets confirmed invalid on rollback-capable combined OTA; backup mandatory, aborting before erase");
+                    s_boot_assets_apply_failed = true;
+                    return false;
+                }
+            } else {
                 char bak_sha_hex[65] = "";
                 if (!backup_installed_assets_to_media(cur_sz, bak_sha_hex) ||
                     !hex64_to_bytes(bak_sha_hex, txn.bak_sha)) {
@@ -1883,12 +1957,20 @@ static int stream_begin_locked(orb_ota_txn_handle_t owner_handle,
 
         uint64_t need_b = (uint64_t)total_size + OTA_STAGE_MARGIN_BYTES;
         if (defer_commit) {
-            /* Combined app+assets update also requires space for old-assets rollback backup */
+            /* Combined app+assets update from a confirmed running slot MUST inspect old
+             * assets cleanly and reserve space for mandatory rollback backup. */
             uint32_t cf = 0, cr = 0, cc = 0;
             size_t cur_assets_sz = 0;
-            if (inspect_installed_assets_partition(&cf, &cr, &cc, &cur_assets_sz)) {
-                need_b = (uint64_t)total_size + (uint64_t)cur_assets_sz + OTA_COMBO_MARGIN_BYTES;
+            assets_inspect_result_t ir = inspect_installed_assets_partition(&cf, &cr, &cc, &cur_assets_sz);
+            if (ir == ASSETS_INSPECT_ERR_CHECK) {
+                set_err(err_buf, err_sz, "检查当前字库分区失败，已拒绝组合升级");
+                return ORB_OTA_ERR_IO;
             }
+            if (ir == ASSETS_INSPECT_INVALID) {
+                set_err(err_buf, err_sz, "当前字库无效无法创建回滚备份，请先单独修复字库");
+                return ORB_OTA_ERR_ASSETS_CRC;
+            }
+            need_b = (uint64_t)total_size + (uint64_t)cur_assets_sz + OTA_COMBO_MARGIN_BYTES;
         }
         s_stream.required_media_bytes = need_b;
 
@@ -2134,7 +2216,7 @@ static int stream_end_locked(orb_ota_txn_handle_t handle,
             const esp_partition_t *running = esp_ota_get_running_partition();
             const char *prev_slot = running ? running->label : s_status.running_slot;
             pending_rec.state = OTA_TXN_COMMITTED;
-            pending_rec.flags = OTA_TXN_FLAG_HAS_APP | OTA_TXN_FLAG_HAS_AS;
+            pending_rec.flags = OTA_TXN_FLAG_HAS_APP | OTA_TXN_FLAG_HAS_AS | OTA_TXN_FLAG_REQUIRE_BAK;
             snprintf(pending_rec.target_slot, sizeof(pending_rec.target_slot), "%.15s", s_stream.update_part->label);
             snprintf(pending_rec.prev_slot, sizeof(pending_rec.prev_slot), "%.15s", prev_slot);
             memcpy(pending_rec.app_sha, digest, 32);
@@ -3175,6 +3257,22 @@ static void online_ota_task(void *arg)
 
     /* 1. Stage assets.bin WITHOUT committing NVS or releasing exclusive handle */
     if (do_assets) {
+        /* Important 2: Pre-check old assets BEFORE network download; reject combined OTA
+         * if old assets check fails (I/O/OOM) or cannot provide a mandatory rollback backup. */
+        uint32_t cf = 0, cr = 0, cc = 0;
+        size_t csz = 0;
+        assets_inspect_result_t ir = inspect_installed_assets_partition(&cf, &cr, &cc, &csz);
+        if (ir != ASSETS_INSPECT_VALID) {
+            const char *msg = (ir == ASSETS_INSPECT_ERR_CHECK)
+                              ? "检查当前字库分区失败，已拒绝组合升级"
+                              : "当前字库无效无法创建回滚备份，请先单独修复字库";
+            orb_net_free(man);
+            lock_ota();
+            online_worker_finish_locked(handle, false, false, false, "字库检查失败", msg);
+            unlock_ota();
+            vTaskDelete(NULL);
+            return;
+        }
         lock_ota();
         set_status_locked(ORB_OTA_STATE_DOWNLOADING, 5, "正在下载字库", NULL);
         unlock_ota();
