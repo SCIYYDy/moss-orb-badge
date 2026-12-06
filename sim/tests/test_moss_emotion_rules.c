@@ -1,6 +1,7 @@
 #include "apps/moss/orb_moss.h"
 #include "apps/moss/orb_moss_emotion_rules.h"
 #include "apps/moss/orb_moss_live.h"
+#include "apps/moss/orb_moss_subtitle.h"
 #include "apps/orb_live_async.h"
 #include "orb_platform_audio.h"
 #include "orb_platform_net.h"
@@ -80,8 +81,41 @@ void orb_moss_push_emotion(orb_moss_emotion_t emotion, float intensity)
     s_last_pushed_int = intensity;
 }
 
+typedef struct {
+    lv_async_cb_t cb;
+    void         *ud;
+} deferred_async_t;
+
+static bool             s_defer_async = false;
+static deferred_async_t s_async_q[32];
+static int              s_async_q_count = 0;
+
+static void clear_deferred_async(void)
+{
+    s_async_q_count = 0;
+}
+
+static void run_deferred_async(int idx)
+{
+    if (idx < 0 || idx >= s_async_q_count) return;
+    lv_async_cb_t cb = s_async_q[idx].cb;
+    void *ud = s_async_q[idx].ud;
+    s_async_q[idx].cb = NULL;
+    s_async_q[idx].ud = NULL;
+    if (cb) cb(ud);
+}
+
 bool orb_live_async_call(lv_async_cb_t cb, void *user_data)
 {
+    if (s_defer_async) {
+        if (s_async_q_count < 32) {
+            s_async_q[s_async_q_count].cb = cb;
+            s_async_q[s_async_q_count].ud = user_data;
+            s_async_q_count++;
+            return true;
+        }
+        return false;
+    }
     if (cb) cb(user_data);
     return true;
 }
@@ -469,11 +503,127 @@ static void test_live_state_machine_injected_events(void)
     printf("[PASS] test_live_state_machine_injected_events\n");
 }
 
+static void test_lvgl_emotion_consumer_priority_race(void)
+{
+    printf("=== Testing LVGL Consumer Emotion Priority Arbitration (TOOL > FALLBACK, Newer > Older) ===\n");
+    s_defer_async = false;
+    clear_deferred_async();
+    s_now_ms = 1000;
+    orb_moss_live_test_reset();
+    reset_spies();
+
+    /* Start Round 1 and collect bot text immediately */
+    orb_moss_live_test_inject_audio_started("run-race-1", "1", "speech");
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "我好难过", true);
+    s_now_ms = 1200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "别难过啦，抱抱你，会好起来的！", false);
+
+    /* Enable deferred async delivery to simulate worker/RX enqueue race into LVGL queue */
+    s_defer_async = true;
+    clear_deferred_async();
+
+    /* 1. Worker fires 600ms FALLBACK (enqueued at index 0) */
+    s_now_ms = 1800;
+    orb_moss_live_test_tick(1800);
+    CHECK(s_async_q_count == 1);
+
+    /* 2. RX thread receives late set_emotion TOOL for same round (enqueued at index 1) */
+    s_now_ms = 1805;
+    orb_moss_live_test_inject_emotion("surprised", 0.90f);
+    CHECK(s_async_q_count == 2);
+
+    /* 3. Simulate worst-case race: TOOL executes FIRST on LVGL thread, stale FALLBACK executes SECOND! */
+    run_deferred_async(1); /* TOOL: surprised */
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+    CHECK(fabsf(s_last_pushed_int - 0.90f) < 1e-3f);
+
+    run_deferred_async(0); /* Stale FALLBACK: love/sad -> MUST BE DROPPED */
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+
+    /* 4. Cross-round staleness: Round 1 late TOOL arrives AFTER Round 2 FALLBACK already applied */
+    clear_deferred_async();
+    s_now_ms = 2000;
+    orb_moss_live_test_inject_emotion("angry", 0.80f); /* Round 1 TOOL at idx 0 */
+    CHECK(s_async_q_count == 1);
+
+    s_now_ms = 3000;
+    orb_moss_live_test_inject_audio_started("run-race-2", "2", "speech");
+    s_now_ms = 3100;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "太开心啦哈哈！", false);
+    int r2_fb_idx = s_async_q_count;
+    s_now_ms = 3700;
+    orb_moss_live_test_tick(3700); /* Round 2 FALLBACK (happy) at r2_fb_idx */
+    CHECK(s_async_q_count == r2_fb_idx + 1);
+
+    /* Dispatch Round 2 FALLBACK first, then stale Round 1 TOOL second */
+    run_deferred_async(r2_fb_idx);
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_HAPPY);
+
+    run_deferred_async(0); /* Round 1 TOOL (angry) MUST BE DROPPED because round 2 is newer */
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_HAPPY);
+
+    /* Flush any remaining deferred non-emotion items so their mallocs are freed */
+    for (int i = 0; i < s_async_q_count; i++) {
+        if (s_async_q[i].cb) run_deferred_async(i);
+    }
+    s_defer_async = false;
+    clear_deferred_async();
+    printf("[PASS] test_lvgl_emotion_consumer_priority_race\n");
+}
+
+static void test_subtitle_emoji_filter_and_raw_emotion_preservation(void)
+{
+    printf("=== Testing Subtitle Display-Layer Emoji Filter ===\n");
+    static const struct {
+        const char *input;
+        const char *expected;
+    } cases[] = {
+        { "恭喜你呀！太棒了吧！🎉",          "恭喜你呀！太棒了吧！" },
+        { "你好 😊 世界",                      "你好 世界" },
+        { "😊🎉 你好",                         "你好" },
+        { "完成 ✅ 失败 ❌ 五星 ⭐⭐⭐ ➡️",      "完成 ✓ 失败 × 五星 ★★★ →" },
+        { "箭头 ⬅️⬆️⬇️ 提示 ❗注意❓ ‼️ ⁉️ ⚠️", "箭头 ←↑↓ 提示 ！注意？ ！！ ！？ ！" },
+        { "第 1️⃣ 步、第 2️⃣ 步、#️⃣ 标签",       "第 1 步、第 2 步、# 标签" },
+        { "全家 👨‍👩‍👧‍👦 快乐 👩‍💻 爱 ❤️‍🔥",         "全家 快乐 爱" },
+        { "太赞了 👍🏽 鼓掌 👏🏻",               "太赞了 鼓掌" },
+        { "中国 🇨🇳 欢迎你",                    "中国 欢迎你" },
+        { "符号保留：★☆✓×→←↑↓●○◆◇■□▲△…—℃",  "符号保留：★☆✓×→←↑↓●○◆◇■□▲△…—℃" },
+        { "😊🎉❤️‍🔥👨‍👩‍👧‍👦",                      "" },
+        { "",                                  "" },
+    };
+
+    char out[256];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len = orb_moss_sanitize_subtitle(cases[i].input, out, sizeof(out));
+        if (strcmp(out, cases[i].expected) != 0 || len != strlen(out)) {
+            fprintf(stderr, "FAIL subtitle case #%zu: in=\"%s\" got=\"%s\" exp=\"%s\"\n",
+                    i, cases[i].input, out, cases[i].expected);
+            exit(1);
+        }
+    }
+
+    /* Raw text MUST still feed emotion rules (display filter does NOT strip emotion cues) */
+    orb_moss_emo_eval_t ev;
+    orb_moss_emotion_eval("😢", NULL, &ev);
+    CHECK(ev.matched && ev.emotion == ORB_MOSS_EMO_SAD);
+    orb_moss_sanitize_subtitle("😢", out, sizeof(out));
+    CHECK(strcmp(out, "") == 0);
+
+    printf("[PASS] test_subtitle_emoji_filter_and_raw_emotion_preservation (%zu cases)\n",
+           sizeof(cases) / sizeof(cases[0]));
+}
+
 int main(void)
 {
     test_rule_table_metadata();
     run_accuracy_suite();
     test_live_state_machine_injected_events();
+    test_lvgl_emotion_consumer_priority_race();
+    test_subtitle_emoji_filter_and_raw_emotion_preservation();
     printf("ALL MOSS EMOTION TESTS PASSED\n");
     return 0;
 }
