@@ -87,11 +87,18 @@ void orb_meeting_push_error(const char *message, bool recoverable);
 /** Push normalized microphone input level in [0.0, 1.0]. */
 void orb_meeting_push_mic_level(float level);
 
+/**
+ * Push a restrained live-recording audio drop notice when the local uplink ring
+ * reaches capacity under sustained backpressure. Pass 0 to clear/hide.
+ */
+void orb_meeting_push_audio_drop(uint32_t dropped_frames, uint32_t dropped_ms);
+
 /* ---- Simulator / Demo Controls for Fake Backend ---- */
 
-/** Simulate network disconnect / recovery in fake backend (for testing/demo). */
+/** Simulate network disconnect / recovery / buffer drop in fake backend (for testing/demo). */
 void orb_meeting_fake_trigger_disconnect(bool recoverable);
 void orb_meeting_fake_recover(void);
+void orb_meeting_fake_trigger_drop(uint32_t dropped_frames, uint32_t dropped_ms);
 void orb_meeting_fake_reset(void);
 
 #ifdef __cplusplus

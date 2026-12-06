@@ -33,14 +33,21 @@ static const char *TAG = "orb_meeting_live";
 #define MTG_LOGW(fmt, ...) do { fprintf(stderr, "[meeting-live] WARN: " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
 #endif
 
-#define MTG_UPLINK_RING_BYTES   16384U /* 500 ms @ 16 kHz mono s16le */
-#define MTG_FEED_CHUNK_BYTES    1600U  /* 50 ms chunks matching svc_asr_rt */
-#define MTG_MAX_TRACKED_SEGS    64U
-#define MTG_RECONNECT_MAX_MS    30000U
-#define MTG_TRANSCRIPT_MAX_B    (96U * 1024U)
-#define MTG_WORKER_STACK_BYTES  8192U
-#define MTG_WORKER_PRIO         4
-#define MTG_WORKER_CORE         0
+#define MTG_UPLINK_RING_BYTES     16384U /* 500 ms @ 16 kHz mono s16le */
+#define MTG_FEED_CHUNK_BYTES      1600U  /* 50 ms chunks matching svc_asr_rt */
+#define MTG_MAX_TRACKED_SEGS      64U
+#define MTG_MAX_DROP_GAPS         8U
+#define MTG_STOP_MAX_WIRE_RETRIES 3U
+#define MTG_RECONNECT_MAX_MS      30000U
+#define MTG_TRANSCRIPT_MAX_B      (96U * 1024U)
+#define MTG_WORKER_STACK_BYTES    8192U
+#define MTG_WORKER_PRIO           4
+#define MTG_WORKER_CORE           0
+
+typedef struct {
+    uint32_t start_rel_ms;
+    uint32_t dropped_bytes;
+} mtg_drop_gap_t;
 
 typedef struct {
     bool   used;
@@ -88,12 +95,12 @@ typedef struct {
     atomic_uint persist_epoch;
 
     /* Active session state (worker thread + ASR callbacks) */
-    uint32_t      active_gen;
-    bool          recording;
+    atomic_uint   active_gen;
+    atomic_bool   recording;
     bool          mic_started;
     svc_asr_rt_t *asr;
-    uint32_t      asr_epoch;
-    bool          asr_dropped;
+    atomic_uint   asr_epoch;
+    atomic_bool   asr_dropped;
     bool          reconnecting;
     uint64_t      reconn_start_ms;
     uint64_t      reconn_next_ms;
@@ -106,14 +113,23 @@ typedef struct {
     size_t   uplink_head;
     size_t   uplink_tail;
     size_t   uplink_count;
+    uint64_t uplink_head_seq;
+    uint64_t uplink_pending_drop_b;
 
-    /* Transcript accumulation in PSRAM (protected by data_mu) */
+    /* Transcript accumulation & drop-gap records (protected by data_mu) */
     mtg_seg_track_t *segs;
     size_t           seg_track_count;
     char            *transcript;
     size_t           transcript_len;
     size_t           transcript_cap;
     char             speakers_csv[128];
+    uint32_t         dropped_audio_bytes;
+    uint32_t         dropped_audio_frames;
+    uint32_t         drop_gap_count;
+    uint64_t         last_drop_record_ms;
+    mtg_drop_gap_t   drop_gaps[MTG_MAX_DROP_GAPS];
+    size_t           drop_gap_stored;
+    uint32_t         last_ui_drop_tenths;
 
     volatile bool mic_push_pending;
 
@@ -227,6 +243,7 @@ typedef enum {
     MTG_UI_SPEAKER_UPD,
     MTG_UI_ERROR,
     MTG_UI_MIC_LEVEL,
+    MTG_UI_AUDIO_DROP,
     MTG_UI_SAVE_AND_SUMMARY,
 } mtg_ui_type_t;
 
@@ -236,6 +253,8 @@ typedef struct {
     uint32_t            persist_epoch;
     orb_meeting_state_t state;
     bool                flag;
+    uint32_t            u0;
+    uint32_t            u1;
     float               f0;
     float               f1;
     char                seg_id[48];
@@ -675,6 +694,9 @@ static void mtg_ui_async_cb(void *arg)
         case MTG_UI_MIC_LEVEL:
             orb_meeting_push_mic_level(m->f0);
             break;
+        case MTG_UI_AUDIO_DROP:
+            orb_meeting_push_audio_drop(m->u0, m->u1);
+            break;
         default:
             break;
     }
@@ -719,31 +741,61 @@ static void post_mic_level(uint32_t gen, float lvl)
     }
 }
 
+static void post_audio_drop(uint32_t gen, uint32_t dropped_frames, uint32_t dropped_ms)
+{
+    mtg_ui_msg_t *m = (mtg_ui_msg_t *)orb_net_calloc(1, sizeof(mtg_ui_msg_t));
+    if (!m) return;
+    m->type = MTG_UI_AUDIO_DROP;
+    m->gen  = gen;
+    m->u0   = dropped_frames;
+    m->u1   = dropped_ms;
+    if (!orb_live_async_call(mtg_ui_async_cb, m)) {
+        orb_net_free(m);
+    }
+}
+
 /* ---- Uplink Audio Ring Buffer ---- */
 
 static void uplink_clear(void)
 {
     lock_uplink();
-    s_mtg.uplink_head  = 0;
-    s_mtg.uplink_tail  = 0;
-    s_mtg.uplink_count = 0;
+    s_mtg.uplink_head           = 0;
+    s_mtg.uplink_tail           = 0;
+    s_mtg.uplink_count          = 0;
+    s_mtg.uplink_head_seq       = 0;
+    s_mtg.uplink_pending_drop_b = 0;
     unlock_uplink();
 }
 
 static void meeting_mic_cb(const orb_audio_mic_frame_t *frame, void *user_ctx)
 {
     (void)user_ctx;
-    if (!frame || !frame->pcm || frame->samples == 0 || !s_mtg.recording) return;
+    if (!frame || !frame->pcm || frame->samples == 0 || !atomic_load(&s_mtg.recording)) return;
 
     const uint8_t *src = (const uint8_t *)frame->pcm;
     size_t bytes = frame->samples * sizeof(int16_t);
 
     lock_uplink();
-    if (s_mtg.uplink_ring && bytes <= MTG_UPLINK_RING_BYTES) {
-        if (s_mtg.uplink_count + bytes > MTG_UPLINK_RING_BYTES) {
+    if (s_mtg.uplink_ring) {
+        if (bytes > MTG_UPLINK_RING_BYTES) {
+            size_t excess = bytes - MTG_UPLINK_RING_BYTES;
+            if ((excess & 1U) != 0 && excess < bytes) excess++;
+            size_t drop = s_mtg.uplink_count + excess;
+            s_mtg.uplink_head = 0;
+            s_mtg.uplink_tail = 0;
+            s_mtg.uplink_count = 0;
+            s_mtg.uplink_head_seq += drop;
+            s_mtg.uplink_pending_drop_b += drop;
+            src += excess;
+            bytes -= excess;
+        } else if (s_mtg.uplink_count + bytes > MTG_UPLINK_RING_BYTES) {
             size_t drop = (s_mtg.uplink_count + bytes) - MTG_UPLINK_RING_BYTES;
+            if ((drop & 1U) != 0 && drop < s_mtg.uplink_count) drop++;
+            if (drop > s_mtg.uplink_count) drop = s_mtg.uplink_count;
             s_mtg.uplink_head = (s_mtg.uplink_head + drop) % MTG_UPLINK_RING_BYTES;
             s_mtg.uplink_count -= drop;
+            s_mtg.uplink_head_seq += drop;
+            s_mtg.uplink_pending_drop_b += drop;
         }
         size_t first = MTG_UPLINK_RING_BYTES - s_mtg.uplink_tail;
         if (first > bytes) first = bytes;
@@ -757,26 +809,160 @@ static void meeting_mic_cb(const orb_audio_mic_frame_t *frame, void *user_ctx)
     unlock_uplink();
 }
 
-static size_t uplink_pop(uint8_t *dst, size_t max_bytes)
+static size_t uplink_peek(uint8_t *dst, size_t max_bytes, uint64_t *out_head_seq)
 {
     size_t take = 0;
+    uint64_t seq = 0;
     lock_uplink();
     if (s_mtg.uplink_ring && s_mtg.uplink_count > 0) {
         take = s_mtg.uplink_count < max_bytes ? s_mtg.uplink_count : max_bytes;
+        seq = s_mtg.uplink_head_seq;
         size_t first = MTG_UPLINK_RING_BYTES - s_mtg.uplink_head;
         if (first > take) first = take;
         memcpy(dst, s_mtg.uplink_ring + s_mtg.uplink_head, first);
         if (take > first) {
             memcpy(dst + first, s_mtg.uplink_ring, take - first);
         }
-        s_mtg.uplink_head = (s_mtg.uplink_head + take) % MTG_UPLINK_RING_BYTES;
-        s_mtg.uplink_count -= take;
     }
     unlock_uplink();
+    if (out_head_seq) *out_head_seq = seq;
     return take;
 }
 
+static void uplink_consume(uint64_t peek_seq, size_t sent_bytes)
+{
+    if (sent_bytes == 0) return;
+    lock_uplink();
+    if (s_mtg.uplink_ring) {
+        uint64_t already_evicted = (s_mtg.uplink_head_seq >= peek_seq)
+                                       ? (s_mtg.uplink_head_seq - peek_seq)
+                                       : 0;
+        uint64_t overlap = already_evicted < sent_bytes ? already_evicted : sent_bytes;
+        /* Bytes evicted while this peek was already being enqueued succeeded on wire */
+        if (overlap > 0) {
+            if (s_mtg.uplink_pending_drop_b >= overlap) {
+                s_mtg.uplink_pending_drop_b -= overlap;
+            } else {
+                s_mtg.uplink_pending_drop_b = 0;
+            }
+        }
+        size_t rem = (size_t)(sent_bytes - overlap);
+        if (rem > s_mtg.uplink_count) rem = s_mtg.uplink_count;
+        s_mtg.uplink_head = (s_mtg.uplink_head + rem) % MTG_UPLINK_RING_BYTES;
+        s_mtg.uplink_count -= rem;
+        s_mtg.uplink_head_seq += rem;
+    }
+    unlock_uplink();
+}
+
 /* ---- Transcript & Markdown Summary Helpers ---- */
+
+static void transcript_append_raw_locked(const char *line)
+{
+    if (!line || line[0] == '\0') return;
+    size_t add = strlen(line);
+    if (s_mtg.transcript_len + add + 1 > MTG_TRANSCRIPT_MAX_B) return;
+
+    if (s_mtg.transcript_len + add + 1 > s_mtg.transcript_cap) {
+        size_t ncap = s_mtg.transcript_cap ? s_mtg.transcript_cap * 2 : 4096;
+        while (ncap < s_mtg.transcript_len + add + 1) ncap *= 2;
+        if (ncap > MTG_TRANSCRIPT_MAX_B) ncap = MTG_TRANSCRIPT_MAX_B;
+        char *nb = (char *)orb_net_realloc(s_mtg.transcript, ncap);
+        if (!nb) return;
+        s_mtg.transcript = nb;
+        s_mtg.transcript_cap = ncap;
+    }
+    memcpy(s_mtg.transcript + s_mtg.transcript_len, line, add);
+    s_mtg.transcript_len += add;
+    s_mtg.transcript[s_mtg.transcript_len] = '\0';
+}
+
+static void mtg_account_pending_drops(bool force_ui)
+{
+    lock_uplink();
+    uint64_t delta_b = s_mtg.uplink_pending_drop_b;
+    s_mtg.uplink_pending_drop_b = 0;
+    unlock_uplink();
+
+    if (delta_b == 0) return;
+
+    uint64_t now = orb_net_now_ms();
+    uint32_t cur_rel_ms = rel_ms();
+    uint32_t total_bytes = 0;
+    uint32_t total_frames = 0;
+    uint32_t total_ms = 0;
+    uint32_t gap_count = 0;
+    bool should_push_ui = false;
+
+    lock_data();
+    uint32_t prev_bytes = s_mtg.dropped_audio_bytes;
+    uint64_t sum_b = (uint64_t)s_mtg.dropped_audio_bytes + delta_b;
+    if (sum_b > UINT32_MAX) sum_b = UINT32_MAX;
+    s_mtg.dropped_audio_bytes = (uint32_t)sum_b;
+    s_mtg.dropped_audio_frames = (s_mtg.dropped_audio_bytes + MTG_FEED_CHUNK_BYTES - 1U) /
+                                 MTG_FEED_CHUNK_BYTES;
+    total_bytes = s_mtg.dropped_audio_bytes;
+    total_frames = s_mtg.dropped_audio_frames;
+    total_ms = (uint32_t)(((uint64_t)total_bytes * 1000ULL + 16000ULL) / 32000ULL);
+    if (total_ms == 0 && total_bytes > 0) total_ms = 1;
+
+    if (s_mtg.drop_gap_stored > 0 && now >= s_mtg.last_drop_record_ms &&
+        (now - s_mtg.last_drop_record_ms) <= 2000ULL) {
+        s_mtg.drop_gaps[s_mtg.drop_gap_stored - 1U].dropped_bytes += (uint32_t)delta_b;
+    } else {
+        s_mtg.drop_gap_count++;
+        if (s_mtg.drop_gap_stored < MTG_MAX_DROP_GAPS) {
+            s_mtg.drop_gaps[s_mtg.drop_gap_stored].start_rel_ms = cur_rel_ms;
+            s_mtg.drop_gaps[s_mtg.drop_gap_stored].dropped_bytes = (uint32_t)delta_b;
+            s_mtg.drop_gap_stored++;
+        }
+        uint32_t s_total = cur_rel_ms / 1000U;
+        char gap_line[128];
+        snprintf(gap_line, sizeof(gap_line),
+                 "[录音遗漏 %02u:%02u 缓冲超限，部分语音未录入]\n",
+                 (unsigned)(s_total / 60U), (unsigned)(s_total % 60U));
+        transcript_append_raw_locked(gap_line);
+    }
+    s_mtg.last_drop_record_ms = now;
+    gap_count = s_mtg.drop_gap_count;
+
+    uint32_t disp_tenths = (total_ms + 50U) / 100U;
+    if (disp_tenths < 1U) disp_tenths = 1U;
+    if (force_ui || prev_bytes == 0 || disp_tenths != s_mtg.last_ui_drop_tenths) {
+        s_mtg.last_ui_drop_tenths = disp_tenths;
+        should_push_ui = true;
+    }
+    unlock_data();
+
+    lock_cmd();
+    s_mtg.stats.dropped_audio_bytes  = total_bytes;
+    s_mtg.stats.dropped_audio_frames = total_frames;
+    s_mtg.stats.dropped_audio_ms     = total_ms;
+    s_mtg.stats.drop_gap_count       = gap_count;
+    unlock_cmd();
+
+    MTG_LOGW("t=+%ums uplink ring overflow: +%u B (total=%u B / %u frames / %u ms, gaps=%u)",
+             cur_rel_ms, (unsigned)delta_b, (unsigned)total_bytes,
+             (unsigned)total_frames, (unsigned)total_ms, (unsigned)gap_count);
+
+    if (should_push_ui && atomic_load(&s_mtg.recording)) {
+        post_audio_drop(atomic_load(&s_mtg.active_gen), total_frames, total_ms);
+    }
+}
+
+static void mtg_account_remaining_ring_as_dropped(void)
+{
+    lock_uplink();
+    if (s_mtg.uplink_count > 0) {
+        s_mtg.uplink_head_seq += s_mtg.uplink_count;
+        s_mtg.uplink_pending_drop_b += s_mtg.uplink_count;
+        s_mtg.uplink_head = 0;
+        s_mtg.uplink_tail = 0;
+        s_mtg.uplink_count = 0;
+    }
+    unlock_uplink();
+    mtg_account_pending_drops(false);
+}
 
 static void transcript_append_locked(const char *spk, double start_s, double end_s, const char *text)
 {
@@ -797,21 +983,7 @@ static void transcript_append_locked(const char *spk, double start_s, double end
     char line[400];
     int n = snprintf(line, sizeof(line), "[%s %.2f-%.2fs] %s\n", s, start_s, end_s, text);
     if (n <= 0) return;
-    size_t add = (size_t)n;
-    if (s_mtg.transcript_len + add + 1 > MTG_TRANSCRIPT_MAX_B) return;
-
-    if (s_mtg.transcript_len + add + 1 > s_mtg.transcript_cap) {
-        size_t ncap = s_mtg.transcript_cap ? s_mtg.transcript_cap * 2 : 4096;
-        while (ncap < s_mtg.transcript_len + add + 1) ncap *= 2;
-        if (ncap > MTG_TRANSCRIPT_MAX_B) ncap = MTG_TRANSCRIPT_MAX_B;
-        char *nb = (char *)orb_net_realloc(s_mtg.transcript, ncap);
-        if (!nb) return;
-        s_mtg.transcript = nb;
-        s_mtg.transcript_cap = ncap;
-    }
-    memcpy(s_mtg.transcript + s_mtg.transcript_len, line, add);
-    s_mtg.transcript_len += add;
-    s_mtg.transcript[s_mtg.transcript_len] = '\0';
+    transcript_append_raw_locked(line);
 }
 
 /* Strip inline Markdown markers (**bold**, *italic*, `code`) & copy UTF-8 safely */
@@ -979,11 +1151,11 @@ static void on_asr_ready(const char *session_id, const char *task_id, void *ud)
     (void)task_id;
     (void)ud;
     MTG_LOGI("t=+%ums asr ready session=%.16s (epoch=%u)",
-             rel_ms(), session_id ? session_id : "", (unsigned)s_mtg.asr_epoch);
-    s_mtg.asr_dropped = false;
+             rel_ms(), session_id ? session_id : "", (unsigned)atomic_load(&s_mtg.asr_epoch));
+    atomic_store(&s_mtg.asr_dropped, false);
     if (s_mtg.reconnecting) {
         s_mtg.reconnecting = false;
-        post_state(s_mtg.active_gen, ORB_MEETING_STATE_RECORDING);
+        post_state(atomic_load(&s_mtg.active_gen), ORB_MEETING_STATE_RECORDING);
     }
 }
 
@@ -992,12 +1164,13 @@ static void on_asr_segment(const svc_asr_segment_t *seg, void *ud)
     (void)ud;
     if (!seg || !seg->segment_id[0]) return;
 
+    uint32_t epoch = atomic_load(&s_mtg.asr_epoch);
     char mapped_id[48];
-    if (s_mtg.asr_epoch == 0) {
+    if (epoch == 0) {
         snprintf(mapped_id, sizeof(mapped_id), "%s", seg->segment_id);
     } else {
         snprintf(mapped_id, sizeof(mapped_id), "r%u_%s",
-                 (unsigned)s_mtg.asr_epoch, seg->segment_id);
+                 (unsigned)epoch, seg->segment_id);
     }
 
     bool speaker_changed = false;
@@ -1059,7 +1232,7 @@ static void on_asr_segment(const svc_asr_segment_t *seg, void *ud)
         mtg_ui_msg_t *sm = (mtg_ui_msg_t *)orb_net_calloc(1, sizeof(mtg_ui_msg_t));
         if (sm) {
             sm->type = MTG_UI_SPEAKER_UPD;
-            sm->gen  = s_mtg.active_gen;
+            sm->gen  = atomic_load(&s_mtg.active_gen);
             snprintf(sm->seg_id, sizeof(sm->seg_id), "%s", mapped_id);
             snprintf(sm->speaker, sizeof(sm->speaker), "%s", seg->speaker);
             if (!orb_live_async_call(mtg_ui_async_cb, sm)) orb_net_free(sm);
@@ -1069,7 +1242,7 @@ static void on_asr_segment(const svc_asr_segment_t *seg, void *ud)
     mtg_ui_msg_t *m = (mtg_ui_msg_t *)orb_net_calloc(1, sizeof(mtg_ui_msg_t));
     if (m) {
         m->type = MTG_UI_SEGMENT;
-        m->gen  = s_mtg.active_gen;
+        m->gen  = atomic_load(&s_mtg.active_gen);
         m->flag = seg->is_final;
         m->f0   = (float)seg->start_s;
         m->f1   = (float)seg->end_s;
@@ -1096,8 +1269,8 @@ static void on_asr_closed(uint16_t code, const char *reason, void *ud)
 {
     (void)ud;
     MTG_LOGI("t=+%ums asr closed code=%u reason=\"%s\"", rel_ms(), code, reason ? reason : "");
-    if (s_mtg.recording) {
-        s_mtg.asr_dropped = true;
+    if (atomic_load(&s_mtg.recording)) {
+        atomic_store(&s_mtg.asr_dropped, true);
     }
 }
 
@@ -1127,6 +1300,75 @@ static bool llm_md_chunk_cb(const char *delta, size_t len, void *ud)
     b->len += len;
     b->buf[b->len] = '\0';
     return true;
+}
+
+static void append_summary_gap_notice(md_buf_t *md)
+{
+    if (!md || !md->buf || md->len == 0) return;
+
+    uint32_t drop_bytes = 0;
+    uint32_t drop_frames = 0;
+    uint32_t gap_count = 0;
+    mtg_drop_gap_t gaps[MTG_MAX_DROP_GAPS];
+    size_t gap_stored = 0;
+
+    lock_data();
+    drop_bytes = s_mtg.dropped_audio_bytes;
+    drop_frames = s_mtg.dropped_audio_frames;
+    gap_count = s_mtg.drop_gap_count;
+    gap_stored = s_mtg.drop_gap_stored;
+    if (gap_stored > MTG_MAX_DROP_GAPS) gap_stored = MTG_MAX_DROP_GAPS;
+    if (gap_stored > 0) {
+        memcpy(gaps, s_mtg.drop_gaps, gap_stored * sizeof(mtg_drop_gap_t));
+    }
+    unlock_data();
+
+    if (drop_bytes == 0 && drop_frames == 0) return;
+
+    uint32_t drop_ms = (uint32_t)(((uint64_t)drop_bytes * 1000ULL + 16000ULL) / 32000ULL);
+    if (drop_ms == 0) drop_ms = 1;
+    double drop_sec = (double)drop_ms / 1000.0;
+    if (drop_sec < 0.1) drop_sec = 0.1;
+    if (gap_count == 0) gap_count = 1;
+
+    char note[512];
+    int pos = snprintf(note, sizeof(note),
+                       "\n\n## 录音遗漏标记\n\n"
+                       "- 录音缓冲超限，累计遗漏 %.1f 秒语音（%u 次，%u 段），对应时段内容可能不完整。\n",
+                       drop_sec, (unsigned)gap_count, (unsigned)drop_frames);
+    if (pos < 0) return;
+    if ((size_t)pos < sizeof(note) && gap_stored > 0) {
+        int n = snprintf(note + pos, sizeof(note) - (size_t)pos, "- 遗漏时段：");
+        if (n > 0) pos += n;
+        for (size_t i = 0; i < gap_stored && (size_t)pos + 24 < sizeof(note); i++) {
+            uint32_t s_total = gaps[i].start_rel_ms / 1000U;
+            uint32_t g_ms = (uint32_t)(((uint64_t)gaps[i].dropped_bytes * 1000ULL + 16000ULL) / 32000ULL);
+            double g_sec = (double)(g_ms ? g_ms : 1U) / 1000.0;
+            if (g_sec < 0.1) g_sec = 0.1;
+            n = snprintf(note + pos, sizeof(note) - (size_t)pos,
+                         "%s%02u:%02u（%.1f 秒）",
+                         i > 0 ? "、" : "",
+                         (unsigned)(s_total / 60U),
+                         (unsigned)(s_total % 60U),
+                         g_sec);
+            if (n > 0) pos += n;
+        }
+        if ((size_t)pos + 2 < sizeof(note)) {
+            note[pos++] = '\n';
+            note[pos] = '\0';
+        }
+    }
+
+    size_t add = strlen(note);
+    if (md->len + add + 1 > md->cap) {
+        size_t ncap = md->len + add + 1;
+        char *nb = (char *)orb_net_realloc(md->buf, ncap);
+        if (!nb) return;
+        md->buf = nb;
+        md->cap = ncap;
+    }
+    memcpy(md->buf + md->len, note, add + 1);
+    md->len += add;
 }
 
 static svc_asr_rt_t *open_asr_session(const char *api_key)
@@ -1172,7 +1414,7 @@ static void build_note_url(const char *note_id, char *out, size_t out_cap)
 
 static void worker_abort_recording(void)
 {
-    s_mtg.recording    = false;
+    atomic_store(&s_mtg.recording, false);
     s_mtg.reconnecting = false;
     if (s_mtg.mic_started) {
         orb_audio_mic_stop();
@@ -1208,10 +1450,17 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
 
     lock_data();
     memset(s_mtg.segs, 0, MTG_MAX_TRACKED_SEGS * sizeof(mtg_seg_track_t));
-    s_mtg.seg_track_count = 0;
-    s_mtg.transcript_len  = 0;
+    s_mtg.seg_track_count     = 0;
+    s_mtg.transcript_len      = 0;
     if (s_mtg.transcript) s_mtg.transcript[0] = '\0';
-    s_mtg.speakers_csv[0] = '\0';
+    s_mtg.speakers_csv[0]     = '\0';
+    s_mtg.dropped_audio_bytes = 0;
+    s_mtg.dropped_audio_frames = 0;
+    s_mtg.drop_gap_count      = 0;
+    s_mtg.last_drop_record_ms = 0;
+    s_mtg.drop_gap_stored     = 0;
+    s_mtg.last_ui_drop_tenths = 0;
+    memset(s_mtg.drop_gaps, 0, sizeof(s_mtg.drop_gaps));
     unlock_data();
 
     lock_cmd();
@@ -1219,9 +1468,9 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
     s_mtg.stats.ui_state = ORB_MEETING_STATE_RECORDING;
     unlock_cmd();
 
-    s_mtg.active_gen    = gen;
-    s_mtg.asr_epoch     = 0;
-    s_mtg.asr_dropped   = false;
+    atomic_store(&s_mtg.active_gen, gen);
+    atomic_store(&s_mtg.asr_epoch, 0u);
+    atomic_store(&s_mtg.asr_dropped, false);
     s_mtg.reconnecting  = false;
     s_mtg.session_t0_ms = orb_net_now_ms();
     uplink_clear();
@@ -1232,7 +1481,7 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
         return;
     }
 
-    s_mtg.recording = true;
+    atomic_store(&s_mtg.recording, true);
     orb_audio_mic_cfg_t mcfg = ORB_AUDIO_MIC_CFG_DEFAULT();
     mcfg.enable_aec = false;
     mcfg.enable_ns  = true;
@@ -1246,13 +1495,131 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
     MTG_LOGI("t=+0ms recording started (gen=%u, mic=%d)", (unsigned)gen, s_mtg.mic_started ? 1 : 0);
 }
 
+static void mtg_finish_asr_session(uint8_t *tail_buf, size_t tail_cap)
+{
+    if (!s_mtg.asr) {
+        mtg_account_remaining_ring_as_dropped();
+        uplink_clear();
+        return;
+    }
+
+    if (svc_asr_rt_is_ready(s_mtg.asr)) {
+        /* 1. Flush remaining buffered mic audio with peek+consume so QUEUE_FULL never drops tail */
+        uint64_t flush_deadline = orb_net_now_ms() + 3000;
+        while (true) {
+            uint64_t peek_seq = 0;
+            size_t got = uplink_peek(tail_buf, tail_cap, &peek_seq);
+            if (got == 0) break;
+            int frc = ORB_NET_OK;
+            while ((frc = svc_asr_rt_feed_pcm(s_mtg.asr, tail_buf, got)) == ORB_NET_ERR_QUEUE_FULL &&
+                   !svc_asr_rt_is_closed(s_mtg.asr) &&
+                   orb_net_now_ms() < flush_deadline) {
+                orb_net_sleep_ms(20);
+            }
+            if (frc != ORB_NET_OK) {
+                MTG_LOGW("t=+%ums tail PCM flush failed (rc=%d)", rel_ms(), frc);
+                break;
+            }
+            uplink_consume(peek_seq, got);
+        }
+        mtg_account_remaining_ring_as_dropped();
+
+        /* 2. Send session.stop and confirm actual wire write (distinguishing ENQUEUED vs SENT).
+         *    Retry on QUEUE_FULL or wire write failure while socket stays open; abort promptly
+         *    on disconnect/drop instead of hanging 10s waiting for session.completed. */
+        MTG_LOGI("t=+%ums sending session.stop (no event_id)", rel_ms());
+        uint64_t stop_deadline = orb_net_now_ms() + 3000;
+        uint32_t wire_retries = 0;
+        bool stop_wire_confirmed = false;
+
+        while (orb_net_now_ms() < stop_deadline) {
+            if (svc_asr_rt_is_completed(s_mtg.asr)) {
+                stop_wire_confirmed = true;
+                break;
+            }
+            svc_asr_stop_state_t sst = svc_asr_rt_stop_state(s_mtg.asr);
+            if (sst == SVC_ASR_STOP_SENT) {
+                stop_wire_confirmed = true;
+                break;
+            }
+            if (sst == SVC_ASR_STOP_ENQUEUED) {
+                if (svc_asr_rt_is_closed(s_mtg.asr)) {
+                    MTG_LOGW("t=+%ums WS closed while session.stop queued -> abort wait", rel_ms());
+                    break;
+                }
+                orb_net_sleep_ms(20);
+                continue;
+            }
+            if (svc_asr_rt_is_closed(s_mtg.asr) || !svc_asr_rt_is_ready(s_mtg.asr)) {
+                MTG_LOGW("t=+%ums WS disconnected before session.stop confirmed -> abort wait", rel_ms());
+                break;
+            }
+            if (sst == SVC_ASR_STOP_FAILED) {
+                if (wire_retries >= MTG_STOP_MAX_WIRE_RETRIES) {
+                    MTG_LOGW("t=+%ums session.stop wire write failed after %u retries -> treat as disconnect",
+                             rel_ms(), (unsigned)wire_retries);
+                    break;
+                }
+                wire_retries++;
+                MTG_LOGW("t=+%ums session.stop wire write failed, retrying (%u/%u)",
+                         rel_ms(), (unsigned)wire_retries, (unsigned)MTG_STOP_MAX_WIRE_RETRIES);
+            }
+
+            int src = svc_asr_rt_stop(s_mtg.asr);
+            if (src == ORB_NET_OK) {
+                if (svc_asr_rt_stop_state(s_mtg.asr) == SVC_ASR_STOP_SENT ||
+                    svc_asr_rt_is_completed(s_mtg.asr)) {
+                    stop_wire_confirmed = true;
+                    break;
+                }
+                orb_net_sleep_ms(20);
+                continue;
+            }
+            if (src == ORB_NET_ERR_QUEUE_FULL) {
+                orb_net_sleep_ms(20);
+                continue;
+            }
+            if (src == ORB_NET_ERR_CLOSED || svc_asr_rt_is_closed(s_mtg.asr) ||
+                !svc_asr_rt_is_ready(s_mtg.asr)) {
+                MTG_LOGW("t=+%ums session.stop aborted on closed WS (rc=%d)", rel_ms(), src);
+                break;
+            }
+            orb_net_sleep_ms(20);
+        }
+
+        /* 3. Only wait for session.completed after wire write confirmation, exiting early on close */
+        if (stop_wire_confirmed) {
+            uint64_t wait_end = orb_net_now_ms() + 10000;
+            while (!svc_asr_rt_is_completed(s_mtg.asr) &&
+                   !svc_asr_rt_is_closed(s_mtg.asr) &&
+                   orb_net_now_ms() < wait_end) {
+                orb_net_sleep_ms(30);
+            }
+            if (svc_asr_rt_is_completed(s_mtg.asr)) {
+                orb_net_sleep_ms(120);
+            } else {
+                MTG_LOGW("t=+%ums stopped waiting for session.completed (closed=%d)",
+                         rel_ms(), svc_asr_rt_is_closed(s_mtg.asr) ? 1 : 0);
+            }
+        } else {
+            MTG_LOGW("t=+%ums session.stop not confirmed on wire; skipping session.completed wait", rel_ms());
+        }
+    } else {
+        mtg_account_remaining_ring_as_dropped();
+    }
+
+    svc_asr_rt_destroy(s_mtg.asr);
+    s_mtg.asr = NULL;
+    uplink_clear();
+}
+
 static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
                                       const char *api_key,
                                       const char *time_str, const char *note_id)
 {
     uint8_t tail_buf[MTG_FEED_CHUNK_BYTES];
 
-    s_mtg.recording    = false;
+    atomic_store(&s_mtg.recording, false);
     s_mtg.reconnecting = false;
 
     if (s_mtg.mic_started) {
@@ -1267,43 +1634,7 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
     }
 
     /* Flush remaining buffered mic audio and gracefully finish ASR */
-    if (s_mtg.asr) {
-        if (svc_asr_rt_is_ready(s_mtg.asr)) {
-            uint64_t flush_deadline = orb_net_now_ms() + 3000;
-            size_t got;
-            while ((got = uplink_pop(tail_buf, sizeof(tail_buf))) > 0) {
-                int frc = ORB_NET_OK;
-                while ((frc = svc_asr_rt_feed_pcm(s_mtg.asr, tail_buf, got)) == ORB_NET_ERR_QUEUE_FULL &&
-                       orb_net_now_ms() < flush_deadline) {
-                    orb_net_sleep_ms(20);
-                }
-                if (frc != ORB_NET_OK) {
-                    MTG_LOGW("t=+%ums tail PCM flush failed (rc=%d)", rel_ms(), frc);
-                    break;
-                }
-            }
-            MTG_LOGI("t=+%ums sending session.stop (no event_id)", rel_ms());
-            uint64_t stop_deadline = orb_net_now_ms() + 3000;
-            int src = ORB_NET_ERR_QUEUE_FULL;
-            while ((src = svc_asr_rt_stop(s_mtg.asr)) == ORB_NET_ERR_QUEUE_FULL &&
-                   orb_net_now_ms() < stop_deadline) {
-                orb_net_sleep_ms(20);
-            }
-
-            if (src == ORB_NET_OK) {
-                uint64_t wait_end = orb_net_now_ms() + 10000;
-                while (!svc_asr_rt_is_completed(s_mtg.asr) && orb_net_now_ms() < wait_end) {
-                    orb_net_sleep_ms(30);
-                }
-                orb_net_sleep_ms(120);
-            } else {
-                MTG_LOGW("t=+%ums session.stop failed (rc=%d)", rel_ms(), src);
-            }
-        }
-        svc_asr_rt_destroy(s_mtg.asr);
-        s_mtg.asr = NULL;
-    }
-    uplink_clear();
+    mtg_finish_asr_session(tail_buf, sizeof(tail_buf));
 
     /* Collect any unfinalized partial segments as fallback so text is never lost */
     lock_data();
@@ -1369,6 +1700,7 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
         size_t need = strlen(tr) + 256;
         md.buf = (char *)orb_net_malloc(need);
         if (md.buf) {
+            md.cap = need;
             int n = snprintf(md.buf, need,
                              "# 会议记录（%s）\n\n"
                              "## 基本信息\n\n"
@@ -1382,6 +1714,9 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
         }
     }
     orb_net_free(transcript_copy);
+
+    /* Always mark any real uplink buffer-limit audio drops in the generated Markdown summary */
+    append_summary_gap_notice(&md);
 
     if (atomic_load(&s_mtg.persist_barrier) ||
         atomic_load(&s_mtg.persist_epoch) != persist_epoch) {
@@ -1412,6 +1747,33 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
         orb_net_free(msg->md_data);
         orb_net_free(msg);
     }
+}
+
+static void mtg_drain_recording_uplink(uint8_t *pcm_buf, size_t pcm_cap)
+{
+    if (s_mtg.asr && svc_asr_rt_is_ready(s_mtg.asr)) {
+        /* Drain 50 ms PCM frames into ASR WebSocket; advance ring head ONLY after
+         * svc_asr_rt_feed_pcm() accepts the frame so transient QUEUE_FULL never loses audio. */
+        int burst = 0;
+        while (burst < 4) {
+            uint64_t peek_seq = 0;
+            size_t got = uplink_peek(pcm_buf, pcm_cap, &peek_seq);
+            if (got == 0) break;
+            int frc = svc_asr_rt_feed_pcm(s_mtg.asr, pcm_buf, got);
+            if (frc == ORB_NET_ERR_QUEUE_FULL) {
+                /* Transient WS audio backpressure: preserve frame at ring head for next cycle */
+                break;
+            }
+            if (frc != ORB_NET_OK) {
+                atomic_store(&s_mtg.asr_dropped, true);
+                break;
+            }
+            uplink_consume(peek_seq, got);
+            burst++;
+        }
+    }
+    /* Account any genuine ring-buffer limit overflows after consuming sent bytes */
+    mtg_account_pending_drops(false);
 }
 
 static void mtg_worker_loop(void)
@@ -1460,7 +1822,7 @@ static void mtg_worker_loop(void)
             worker_start_recording(gen, cur_key);
         }
         if (do_stop) {
-            if (s_mtg.recording || s_mtg.asr) {
+            if (atomic_load(&s_mtg.recording) || s_mtg.asr) {
                 if (!atomic_load(&s_mtg.persist_barrier) &&
                     atomic_load(&s_mtg.persist_epoch) == cur_persist_epoch &&
                     cur_key[0] != '\0' && orb_net_has_api_key()) {
@@ -1472,12 +1834,11 @@ static void mtg_worker_loop(void)
             memset(cur_key, 0, sizeof(cur_key));
         }
 
-        if (s_mtg.recording) {
+        if (atomic_load(&s_mtg.recording)) {
             uint64_t now = orb_net_now_ms();
 
             /* Handle unexpected WS drop -> reconnect up to 30s with segment offset */
-            if (s_mtg.asr_dropped) {
-                s_mtg.asr_dropped = false;
+            if (atomic_exchange(&s_mtg.asr_dropped, false)) {
                 if (s_mtg.asr) {
                     svc_asr_rt_destroy(s_mtg.asr);
                     s_mtg.asr = NULL;
@@ -1487,7 +1848,7 @@ static void mtg_worker_loop(void)
                     s_mtg.reconn_start_ms   = now;
                     s_mtg.reconn_backoff_ms = 1000;
                     s_mtg.reconn_next_ms    = now + s_mtg.reconn_backoff_ms;
-                    post_error(s_mtg.active_gen, "网络已断开", true);
+                    post_error(atomic_load(&s_mtg.active_gen), "网络已断开", true);
                 } else {
                     s_mtg.reconn_next_ms = now + s_mtg.reconn_backoff_ms;
                     if (s_mtg.reconn_backoff_ms < 8000) s_mtg.reconn_backoff_ms *= 2;
@@ -1498,38 +1859,24 @@ static void mtg_worker_loop(void)
                 if (now - s_mtg.reconn_start_ms >= MTG_RECONNECT_MAX_MS) {
                     MTG_LOGW("t=+%ums reconnect exceeded 30s -> ERROR", rel_ms());
                     worker_abort_recording();
-                    post_error(s_mtg.active_gen, "网络未恢复", false);
+                    post_error(atomic_load(&s_mtg.active_gen), "网络未恢复", false);
                 } else if (!s_mtg.asr && now >= s_mtg.reconn_next_ms) {
-                    s_mtg.asr_epoch++;
-                    MTG_LOGI("t=+%ums reconnecting ASR (epoch=%u)", rel_ms(), (unsigned)s_mtg.asr_epoch);
+                    uint32_t next_ep = atomic_fetch_add(&s_mtg.asr_epoch, 1u) + 1u;
+                    MTG_LOGI("t=+%ums reconnecting ASR (epoch=%u)", rel_ms(), (unsigned)next_ep);
                     s_mtg.asr = open_asr_session(cur_key);
                     if (!s_mtg.asr) {
                         s_mtg.reconn_next_ms = now + s_mtg.reconn_backoff_ms;
                         if (s_mtg.reconn_backoff_ms < 8000) s_mtg.reconn_backoff_ms *= 2;
                     }
                 }
-            } else if (s_mtg.asr && svc_asr_rt_is_ready(s_mtg.asr)) {
-                /* Drain 50 ms PCM frames into ASR WebSocket */
-                int burst = 0;
-                while (burst < 4) {
-                    size_t got = uplink_pop(pcm_buf, sizeof(pcm_buf));
-                    if (got == 0) break;
-                    int frc = svc_asr_rt_feed_pcm(s_mtg.asr, pcm_buf, got);
-                    if (frc == ORB_NET_ERR_QUEUE_FULL) {
-                        /* Transient WS audio backpressure: pause burst without tearing down WS */
-                        break;
-                    }
-                    if (frc != ORB_NET_OK) {
-                        s_mtg.asr_dropped = true;
-                        break;
-                    }
-                    burst++;
-                }
+                mtg_account_pending_drops(false);
+            } else {
+                mtg_drain_recording_uplink(pcm_buf, sizeof(pcm_buf));
             }
 
             if (now - s_mtg.last_mic_push_ms >= 60) {
                 s_mtg.last_mic_push_ms = now;
-                post_mic_level(s_mtg.active_gen, orb_live_rms_to_level(orb_audio_mic_get_rms()));
+                post_mic_level(atomic_load(&s_mtg.active_gen), orb_live_rms_to_level(orb_audio_mic_get_rms()));
             }
 
             wait_worker_ms(20);
@@ -1722,3 +2069,90 @@ void orb_meeting_live_shutdown(void)
     unlock_cmd();
 #endif
 }
+
+#ifdef ORB_MEETING_LIVE_TESTING
+void orb_meeting_live_test_reset(void)
+{
+    if (!s_mtg.sync_inited) {
+        pthread_mutex_init(&s_mtg.cmd_mu, NULL);
+        pthread_mutex_init(&s_mtg.uplink_mu, NULL);
+        pthread_mutex_init(&s_mtg.data_mu, NULL);
+        pthread_cond_init(&s_mtg.wake_cv, NULL);
+        s_mtg.sync_inited = true;
+    }
+    worker_abort_recording();
+    orb_net_free(s_mtg.uplink_ring);
+    orb_net_free(s_mtg.segs);
+    orb_net_free(s_mtg.transcript);
+    s_mtg.uplink_ring = NULL;
+    s_mtg.segs = NULL;
+    s_mtg.transcript = NULL;
+    s_mtg.transcript_len = 0;
+    s_mtg.transcript_cap = 0;
+    s_mtg.seg_track_count = 0;
+    s_mtg.speakers_csv[0] = '\0';
+    s_mtg.session_gen = 1;
+    atomic_store(&s_mtg.active_gen, 1u);
+    atomic_store(&s_mtg.asr_epoch, 0u);
+    atomic_store(&s_mtg.asr_dropped, false);
+    s_mtg.reconnecting = false;
+    s_mtg.dropped_audio_bytes = 0;
+    s_mtg.dropped_audio_frames = 0;
+    s_mtg.drop_gap_count = 0;
+    s_mtg.last_drop_record_ms = 0;
+    s_mtg.drop_gap_stored = 0;
+    s_mtg.last_ui_drop_tenths = 0;
+    memset(s_mtg.drop_gaps, 0, sizeof(s_mtg.drop_gaps));
+    memset(&s_mtg.stats, 0, sizeof(s_mtg.stats));
+    atomic_store(&s_mtg.persist_barrier, false);
+    atomic_store(&s_mtg.persist_epoch, 0u);
+}
+
+void orb_meeting_live_test_start_recording(const char *api_key)
+{
+    worker_start_recording(1, api_key);
+}
+
+void orb_meeting_live_test_push_mic_pcm(const int16_t *pcm, size_t samples)
+{
+    orb_audio_mic_frame_t frame;
+    memset(&frame, 0, sizeof(frame));
+    frame.pcm = pcm;
+    frame.samples = samples;
+    meeting_mic_cb(&frame, &s_mtg);
+}
+
+void orb_meeting_live_test_drain_once(void)
+{
+    uint8_t pcm_buf[MTG_FEED_CHUNK_BYTES];
+    mtg_drain_recording_uplink(pcm_buf, sizeof(pcm_buf));
+}
+
+void orb_meeting_live_test_stop_and_summarize(const char *api_key,
+                                              const char *time_str,
+                                              const char *note_id)
+{
+    worker_stop_and_summarize(1, atomic_load(&s_mtg.persist_epoch), api_key, time_str, note_id);
+}
+
+bool orb_meeting_live_test_asr_dropped(void)
+{
+    return atomic_load(&s_mtg.asr_dropped);
+}
+
+size_t orb_meeting_live_test_uplink_count(void)
+{
+    lock_uplink();
+    size_t c = s_mtg.uplink_count;
+    unlock_uplink();
+    return c;
+}
+
+void orb_meeting_live_test_get_stats(orb_meeting_live_stats_t *out)
+{
+    if (!out) return;
+    lock_cmd();
+    *out = s_mtg.stats;
+    unlock_cmd();
+}
+#endif /* ORB_MEETING_LIVE_TESTING */

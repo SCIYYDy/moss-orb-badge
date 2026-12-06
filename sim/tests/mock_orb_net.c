@@ -24,6 +24,8 @@ struct orb_ws {
 };
 
 static uint64_t  s_now_ms = 1000;
+static void (*s_sleep_hook)(uint32_t ms, void *ud) = NULL;
+static void *s_sleep_hook_ud = NULL;
 static orb_ws_t *s_active_ws = NULL;
 static char      s_last_url[1024];
 
@@ -69,6 +71,8 @@ void mock_net_reset(void)
 {
     mock_ws_clear_tx();
     s_now_ms = 1000;
+    s_sleep_hook = NULL;
+    s_sleep_hook_ud = NULL;
     s_active_ws = NULL;
     s_last_url[0] = '\0';
     s_sent_close_code = 0;
@@ -93,6 +97,11 @@ void mock_net_reset(void)
 
 void mock_net_set_now_ms(uint64_t ms) { s_now_ms = ms; }
 void mock_net_advance_ms(uint64_t delta_ms) { s_now_ms += delta_ms; }
+void mock_net_set_sleep_hook(void (*hook)(uint32_t ms, void *ud), void *ud)
+{
+    s_sleep_hook = hook;
+    s_sleep_hook_ud = ud;
+}
 
 const char       *mock_ws_last_url(void) { return s_last_url; }
 size_t            mock_ws_tx_count(void) { return s_tx_count; }
@@ -259,7 +268,13 @@ void *orb_net_realloc(void *ptr, size_t size) { return realloc(ptr, size); }
 void  orb_net_free(void *ptr) { free(ptr); }
 
 uint64_t orb_net_now_ms(void) { return s_now_ms; }
-void     orb_net_sleep_ms(uint32_t ms) { s_now_ms += ms; }
+void     orb_net_sleep_ms(uint32_t ms)
+{
+    s_now_ms += ms;
+    if (s_sleep_hook) {
+        s_sleep_hook(ms, s_sleep_hook_ud);
+    }
+}
 
 bool orb_net_get_api_key(char *buf, size_t buf_size)
 {

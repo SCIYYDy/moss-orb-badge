@@ -126,6 +126,8 @@ static struct {
     uint32_t    gen_start_ms;
     uint32_t    last_mic_ms;
     size_t      next_idx;
+    uint32_t    dropped_frames;
+    uint32_t    dropped_ms;
     char        last_spk[FAKE_MAX_SEGS][8];
 } s_fake;
 
@@ -253,9 +255,27 @@ void orb_meeting_fake_recover(void)
 {
     if (!s_fake.disconnected) return;
     uint32_t now_ms = orb_platform_uptime_ms();
-    s_fake.paused_total_ms += (now_ms - s_fake.pause_started_ms);
+    uint32_t pause_ms = (now_ms >= s_fake.pause_started_ms)
+                            ? (now_ms - s_fake.pause_started_ms)
+                            : 0u;
+    s_fake.paused_total_ms += pause_ms;
     s_fake.disconnected = false;
     orb_meeting_push_state(ORB_MEETING_STATE_RECORDING);
+    if (pause_ms > 500u) {
+        uint32_t drop_ms = pause_ms - 500u;
+        uint32_t drop_frames = (drop_ms + 49u) / 50u;
+        s_fake.dropped_ms += drop_ms;
+        s_fake.dropped_frames += drop_frames;
+        orb_meeting_push_audio_drop(s_fake.dropped_frames, s_fake.dropped_ms);
+    }
+}
+
+void orb_meeting_fake_trigger_drop(uint32_t dropped_frames, uint32_t dropped_ms)
+{
+    if (!s_fake.running) return;
+    s_fake.dropped_frames = dropped_frames;
+    s_fake.dropped_ms = dropped_ms;
+    orb_meeting_push_audio_drop(dropped_frames, dropped_ms);
 }
 
 void orb_meeting_fake_reset(void)

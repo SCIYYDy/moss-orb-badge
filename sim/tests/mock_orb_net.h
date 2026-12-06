@@ -18,6 +18,7 @@ extern "C" {
 void     mock_net_reset(void);
 void     mock_net_set_now_ms(uint64_t ms);
 void     mock_net_advance_ms(uint64_t delta_ms);
+void     mock_net_set_sleep_hook(void (*hook)(uint32_t ms, void *ud), void *ud);
 
 /* Inspect captured WebSocket state & outbound frames */
 const char       *mock_ws_last_url(void);

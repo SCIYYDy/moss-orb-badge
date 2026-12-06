@@ -41,6 +41,10 @@ typedef struct {
     uint32_t            llm_elapsed_ms;
     uint32_t            llm_ttft_content_ms;
     size_t              md_bytes;
+    uint32_t            dropped_audio_frames;
+    uint32_t            dropped_audio_bytes;
+    uint32_t            dropped_audio_ms;
+    uint32_t            drop_gap_count;
     char                last_note_id[64];
     char                last_note_path[128];
     char                last_note_url[192];

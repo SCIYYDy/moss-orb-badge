@@ -964,6 +964,9 @@ static int lws_client_cb(struct lws *wsi, enum lws_callback_reasons reason,
                 } else {
                     if (node->tx_class == ORB_WS_TX_AUDIO) ws->tx_stats.failed_audio++;
                     else ws->tx_stats.failed_control++;
+                    ws->connected = false;
+                    ws->closing = false;
+                    ws->stop_requested = true;
                     if (ws->last_close_code == 0) {
                         ws->last_close_code = 1006;
                     }

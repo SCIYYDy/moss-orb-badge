@@ -112,6 +112,11 @@ typedef struct {
     lv_obj_t *live_status_pill;
     lv_obj_t *live_status_dot;
     lv_obj_t *live_status_lbl;
+    lv_obj_t *live_drop_pill;
+    lv_obj_t *live_drop_dot;
+    lv_obj_t *live_drop_lbl;
+    uint32_t  dropped_frames;
+    uint32_t  dropped_ms;
     lv_obj_t *live_cap_box;
     lv_obj_t *live_caret;
 
@@ -573,6 +578,21 @@ static void show_qr_zoom(bool zoomed)
     }
 }
 
+static void update_drop_pill_visibility(void)
+{
+    if (!s_mt.active || !s_mt.live_drop_pill) return;
+    bool hint_busy = s_mt.stop_holding ||
+                     (s_mt.stop_hint_until_ms > 0 && s_mt.elapsed_ms < s_mt.stop_hint_until_ms);
+    bool show = (s_mt.state == ORB_MEETING_STATE_RECORDING) &&
+                (s_mt.dropped_frames > 0 || s_mt.dropped_ms > 0) &&
+                !hint_busy;
+    if (show) {
+        lv_obj_remove_flag(s_mt.live_drop_pill, LV_OBJ_FLAG_HIDDEN);
+    } else {
+        lv_obj_add_flag(s_mt.live_drop_pill, LV_OBJ_FLAG_HIDDEN);
+    }
+}
+
 static void apply_ui_state(orb_meeting_state_t next)
 {
     if (!s_mt.active) return;
@@ -601,6 +621,8 @@ static void apply_ui_state(orb_meeting_state_t next)
                 clear_live_segments();
                 s_mt.rec_ms = 0;
                 s_mt.last_sec_shown = -1;
+                s_mt.dropped_frames = 0;
+                s_mt.dropped_ms = 0;
             }
             s_mt.reconnect_ms = 0;
             s_mt.stop_holding = false;
@@ -614,6 +636,7 @@ static void apply_ui_state(orb_meeting_state_t next)
             lv_obj_add_flag(s_mt.live_status_pill, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(s_mt.stop_wrap, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_mt.err_wrap, LV_OBJ_FLAG_HIDDEN);
+            update_drop_pill_visibility();
             update_live_caret();
             break;
 
@@ -634,6 +657,7 @@ static void apply_ui_state(orb_meeting_state_t next)
             lv_obj_set_style_text_color(s_mt.stop_hint, orb_color_hex(0xFCD34D), 0);
             lv_obj_remove_flag(s_mt.stop_hint, LV_OBJ_FLAG_HIDDEN);
             lv_obj_add_flag(s_mt.err_wrap, LV_OBJ_FLAG_HIDDEN);
+            update_drop_pill_visibility();
             update_live_caret();
             break;
 
@@ -654,6 +678,7 @@ static void apply_ui_state(orb_meeting_state_t next)
                 snprintf(hbuf, sizeof(hbuf), "已保留 %u 段识别文字", (unsigned)s_mt.seg_count);
                 lv_label_set_text(s_mt.err_hint_lbl, hbuf);
             }
+            update_drop_pill_visibility();
             update_live_caret();
             break;
 
@@ -711,6 +736,7 @@ static void on_stop_touch_event(lv_event_t *e)
         lv_label_set_text(s_mt.stop_hint, "长按停止");
         lv_obj_set_style_text_color(s_mt.stop_hint, orb_color_hex(0xFF8A95), 0);
         lv_obj_remove_flag(s_mt.stop_hint, LV_OBJ_FLAG_HIDDEN);
+        update_drop_pill_visibility();
     } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         if (s_mt.stop_holding && !s_mt.stop_triggered) {
             s_mt.stop_holding = false;
@@ -720,6 +746,7 @@ static void on_stop_touch_event(lv_event_t *e)
             lv_obj_set_style_text_color(s_mt.stop_hint, orb_color_hex(0xB8B8C4), 0);
             lv_obj_remove_flag(s_mt.stop_hint, LV_OBJ_FLAG_HIDDEN);
             s_mt.stop_hint_until_ms = s_mt.elapsed_ms + 1500u;
+            update_drop_pill_visibility();
         }
     }
 }
@@ -1029,6 +1056,37 @@ static void build_live_page(lv_obj_t *parent)
     lv_obj_set_style_bg_opa(s_mt.live_caret, LV_OPA_COVER, 0);
     lv_obj_remove_flag(s_mt.live_caret, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_mt.live_caret, LV_OBJ_FLAG_HIDDEN);
+
+    /* Restrained audio-drop hint pill (shown only if local ring hits limit) */
+    s_mt.live_drop_pill = lv_obj_create(s_mt.page_live);
+    orb_theme_style_clean(s_mt.live_drop_pill);
+    lv_obj_set_size(s_mt.live_drop_pill, 248, 28);
+    lv_obj_set_pos(s_mt.live_drop_pill, (ORB_SCREEN_W - 248) / 2, 339);
+    lv_obj_set_style_radius(s_mt.live_drop_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_mt.live_drop_pill, orb_color_hex(0x1F150A), 0);
+    lv_obj_set_style_bg_opa(s_mt.live_drop_pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_mt.live_drop_pill, 1, 0);
+    lv_obj_set_style_border_color(s_mt.live_drop_pill, orb_color_hex(0xF59E0B), 0);
+    lv_obj_set_style_border_opa(s_mt.live_drop_pill, 0x90, 0);
+    lv_obj_remove_flag(s_mt.live_drop_pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_flag(s_mt.live_drop_pill, LV_OBJ_FLAG_HIDDEN);
+
+    s_mt.live_drop_dot = lv_obj_create(s_mt.live_drop_pill);
+    orb_theme_style_clean(s_mt.live_drop_dot);
+    lv_obj_set_size(s_mt.live_drop_dot, 7, 7);
+    lv_obj_set_pos(s_mt.live_drop_dot, 13, 10);
+    lv_obj_set_style_radius(s_mt.live_drop_dot, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_mt.live_drop_dot, orb_color_hex(0xF59E0B), 0);
+    lv_obj_set_style_bg_opa(s_mt.live_drop_dot, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(s_mt.live_drop_dot, LV_OBJ_FLAG_CLICKABLE);
+
+    s_mt.live_drop_lbl = lv_label_create(s_mt.live_drop_pill);
+    lv_obj_set_width(s_mt.live_drop_lbl, 214);
+    lv_obj_set_pos(s_mt.live_drop_lbl, 24, 2);
+    lv_obj_set_style_text_align(s_mt.live_drop_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_mt.live_drop_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_mt.live_drop_lbl, orb_color_hex(0xFDE68A), 0);
+    lv_label_set_text(s_mt.live_drop_lbl, "缓冲超限 · 遗漏 0.1 秒");
 
     /* Bottom single stop button with 1-second circular hold progress */
     s_mt.stop_wrap = lv_obj_create(s_mt.page_live);
@@ -1469,6 +1527,26 @@ void orb_meeting_push_mic_level(float level)
     s_mt.mic_level = clampf_mt(level, 0.0f, 1.0f);
 }
 
+void orb_meeting_push_audio_drop(uint32_t dropped_frames, uint32_t dropped_ms)
+{
+    if (!s_mt.active || !s_mt.live_drop_pill || !s_mt.live_drop_lbl) return;
+    bool first_drop = (s_mt.dropped_frames == 0 && s_mt.dropped_ms == 0) &&
+                      (dropped_frames > 0 || dropped_ms > 0);
+    s_mt.dropped_frames = dropped_frames;
+    s_mt.dropped_ms = dropped_ms;
+    if (dropped_frames > 0 || dropped_ms > 0) {
+        float sec = (float)dropped_ms * 0.001f;
+        if (sec < 0.1f) sec = 0.1f;
+        char dbuf[48];
+        snprintf(dbuf, sizeof(dbuf), "缓冲超限 · 遗漏 %.1f 秒", (double)sec);
+        lv_label_set_text(s_mt.live_drop_lbl, dbuf);
+    }
+    update_drop_pill_visibility();
+    if (first_drop && s_mt.state == ORB_MEETING_STATE_RECORDING) {
+        orb_feedback(ORB_FB_WARN, s_mt.live_drop_pill);
+    }
+}
+
 /* ---- orb_app_desc_t Lifecycle ---- */
 
 static void meeting_on_enter(lv_obj_t *parent)
@@ -1627,6 +1705,7 @@ static void tick_live(uint32_t dt_ms)
         s_mt.stop_hint_until_ms = 0;
         if (s_mt.state == ORB_MEETING_STATE_RECORDING) {
             lv_obj_add_flag(s_mt.stop_hint, LV_OBJ_FLAG_HIDDEN);
+            update_drop_pill_visibility();
         }
     }
 }

@@ -356,3 +356,61 @@ target_sources(test_moss_emotion_rules PRIVATE ../ui/apps/moss/orb_moss_subtitle
 
 # R9: link pthreads into test_svc_asr_rt for mutex-protected ASR state & firmware WS host tests
 target_link_libraries(test_svc_asr_rt PRIVATE Threads::Threads)
+
+# R9: Meeting Live uplink backpressure, overflow drop/summary gap & session.stop retry tests
+add_executable(test_meeting_live
+    tests/test_meeting_live.c
+    tests/mock_orb_net.c
+    ../ui/apps/meeting/orb_meeting_live.c
+    ../svc/svc_asr_rt.c
+    ../svc/svc_base64.c
+)
+target_compile_definitions(test_meeting_live PRIVATE ORB_MEETING_LIVE_TESTING)
+target_include_directories(test_meeting_live PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_meeting_live PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_meeting_live PRIVATE lvgl ${CJSON_LIBRARIES} Threads::Threads m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_meeting_live PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME meeting_live COMMAND test_meeting_live WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+# R9: Simulator sim_net.c WS send return-0/short-write & incomplete-close loopback test
+add_executable(test_sim_net_ws
+    tests/test_meeting_live.c
+    src/sim_net.c
+)
+target_compile_definitions(test_sim_net_ws PRIVATE ORB_TEST_SIM_NET_WS ORB_SIM_WS_TEST_HOOKS)
+target_include_directories(test_sim_net_ws PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    ${LWS_INCLUDE_DIRS}
+    ${JPEG_INCLUDE_DIRS}
+)
+target_link_directories(test_sim_net_ws PRIVATE ${LWS_LIBRARY_DIRS})
+target_link_libraries(test_sim_net_ws PRIVATE
+    PNG::PNG
+    CURL::libcurl
+    JPEG::JPEG
+    ${LWS_LIBRARIES}
+    Threads::Threads
+    m
+)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_sim_net_ws PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME sim_net_ws COMMAND test_sim_net_ws WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+set_tests_properties(
+    meeting_live
+    sim_net_ws
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)
