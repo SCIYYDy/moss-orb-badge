@@ -235,5 +235,7 @@ MOSS Live 采用**持续上行、服务端判停与打断**的全双工架构：
 ### 7.3 打断与拒识的音频边界
 
 - **本地绝不因 VAD 停播**：`moss_mic_cb()` 仅将回声消除后的 20 ms 帧写入 32 KB PSRAM 上行环，不检查 `frame->vad_speech` 做本地停播。
-- **仅服务端 `response.audio.stop` 停播**：收到 `input.speech.started` 时播放继续，仅在外圈叠加随麦克风音量起伏的细微青绿「在听」光环；若随后收到 `input.speech.stopped` 而无 `response.audio.stop`（拒识），光环 360 ms 平滑淡出、MOSS 继续说完；仅收到 `response.audio.stop` 才立即调用 `orb_audio_play_flush()`、回传 `playback.stopped`、切换至听的状态并触发 `orb_feedback`。
-- **上行非阻塞调度**：`orb_moss_live.c` 上行环由 16 KB 扩至 **32 KB PSRAM**（1.0 s），取消每轮 4 帧发送上限（扩至 32 帧全量排空），在工作线程每轮下行处理（`drain_downlink_stage` / 有界 4 帧 `drain_completed_chunks`）**前后各排空一次上行**，轮询间隔由 16 ms 收紧至 10 ms；同时 `svc_live.c` 收窄 `live->mu` 锁域（不持锁执行回调与发送），实测所有 SPEAKING 期间上行丢字节数为 **0 B**。
+- **语音打断仅由服务端 `response.audio.stop` 停播**（本条限定为**语音打断**）：收到 `input.speech.started` 时播放继续，仅在外圈叠加随麦克风音量起伏的细微青绿「在听」光环；若随后收到 `input.speech.stopped` 而无 `response.audio.stop`（拒识），光环 360 ms 平滑淡出、MOSS 继续说完，且该被拒识 `turn` 的尾包 `input.transcript.done`（即便跨越 `SPEAKING → READY` 边界才到达）不会覆盖字幕、`pending_user_text` 或误武装 10 秒看门狗；仅收到 `response.audio.stop` 才立即调用 `orb_audio_play_flush()`、经单一有界 PSRAM 回执队列有序回传 `playback.chunk.completed` 与 `playback.stopped`、切换至听的状态并触发 `orb_feedback`。
+- **点按人脸打断为本地立即停播**：区别于上述语音打断规则，用户在 `SPEAKING` 状态主动点按屏幕人脸属于显式本地中断手势，工作线程立即调用 `orb_audio_play_flush()` 停播，经同一条单一有界回执队列（`ack_q`，无栈上大数组）按序发送已完成分块的 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，切回 `LISTENING` 且持续保持上行麦克风流。
+- **断线代次清理与单一 WebSocket 发送线程**：任意建连/断线终止均经 `ORB_WS_EVT_CLOSED` 通知状态机并递增连接代次 `conn_gen`，立即停播并清空下行暂存环、分块队列、待发回执、字幕与看门狗；ESP32-S3 端 `orb_net_ws.c` 将 PCM 上行与控制回执统一入队，由单一 `orb_ws_tx` 任务串行发送，消除回调与发送路径之间的锁反序。
+- **上行非阻塞调度**：`orb_moss_live.c` 上行环由 16 KB 扩至 **32 KB PSRAM**（1.0 s），取消每轮 4 帧发送上限（扩至 32 帧全量排空），在工作线程每轮下行处理（`drain_downlink_stage` / 有界回执排空 `drain_ack_queue`）**前后各排空一次上行**，轮询间隔由 16 ms 收紧至 10 ms；同时 `svc_live.c` 收窄 `live->mu` 锁域（不持锁执行回调与发送），实测所有 SPEAKING 期间上行丢字节数为 **0 B**。

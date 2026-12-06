@@ -217,12 +217,13 @@
    - Live：保存 `session_attached.data.session_id`；遇到非主动断线（或 `1013`）时采用指数退避（1s → 2s → 4s → 8s，上限 30s），重连后先尝试 `{"action": "attach_session", "session_id": "<saved>"}`，若返回失效错误再以 `session_id: null` 新建会话；**重连后必须重新发送 `session.update`（如需要）和 `media.configure` + `mic_state`**。
    - ASR：服务端明确不承诺断线续传；重连视为新会话，本地用递增 `segment_id` 偏移拼接已确认文本，避免覆盖旧会议内容。
    - 注意 Live 单连接最长 60 分钟且按连接时长计费（¥0.15/分钟）：固件仅在用户进入语音对话页/按住或开启对话模式时建立连接，退回表盘/待机或超过空闲阈值（例如 60s 无交互）应主动 `ws.close(1000)` 省钱。
-5. **打断处理（Barge-in）**：
-   - 收到 `response.audio.stop`（匹配当前 `run_id`/`turn_id`）时：
-     1. 立即停止当前 I2S/播放队列并丢弃该 `run_id` 未播音频；
-     2. 若当前队首 chunk 正在播放中，计算已送入 DAC 播放完的毫秒数 `played_audio_ms`（未开始填 `0`）；已完整播完的 chunk 需先发过 `playback.chunk.completed`；
-     3. 立即发送 `playback.stopped`；
+5. **打断处理（语音打断 vs 点按人脸打断）**：
+   - **语音打断（Voice Barge-in，仅服务端停播）**：客户端绝不因本地 VAD 或 `input.speech.started` 本地停播；仅在收到服务端 `response.audio.stop`（匹配当前 `run_id`/`turn_id`）时：
+     1. 立即调用 `orb_audio_play_flush()` 停播并清空该 `run_id` 的下行暂存；
+     2. 计算已完整播完的 chunk 与当前正在播 chunk 的已播毫秒数 `played_audio_ms`（未开始填 `0`），按序压入单一有界 PSRAM 回执队列（`on_audio_stop` 回调返回 `-1` 并唤醒工作线程，不在 WS RX 回调或栈上直接发包）；
+     3. 工作线程先发已完成 chunk 的 `playback.chunk.completed`，再发 `playback.stopped`；
      4. 收到 `response.interrupted` 后清理本轮状态，继续保持上行麦克风流，等待下一轮回复（配合 10s 看门狗防静默）。
+   - **点按人脸打断（Tap-on-Face Interrupt，显式本地立即停播）**：用户在 `SPEAKING` 状态主动点击屏幕人脸属于显式用户中断手势，工作线程立即本地调用 `orb_audio_play_flush()` 停播，经同一条单一有界回执队列按序发送已完成分块的 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，切回 `LISTENING` 并保持麦克风上行不中断。
 6. **情绪事件处理 (`set_emotion`)**：
    - 收到 `response.function_call_arguments.done`（按 `call_id` 去重，忽略 `response.done` 中的重复项）：
      1. 立刻解析 `arguments` 中的 `emotion`（8 选 1）与 `intensity`（0–1），向 LVGL UI 任务投递表情切换事件（不阻塞 WS 收包线程）；
@@ -318,8 +319,9 @@
 2. **600 ms 首字计时器**：以该轮首段非空 `output.transcript.updated` 到达时刻为 `t0`。工作线程每 `16 ms` 轮询检查：若 `now - t0 >= 600 ms` 且仍未收到本轮 `set_emotion`（且未发生 `barge-in` 打断），调用 `orb_moss_emotion_eval(bot_text, user_text, &ev)` 做本地规则判定：
    - **命中非 `neutral` 情绪**（`ev.matched == true`）：推送该情绪与强度到 UI，记为 `fallback`；
    - **未命中 / 保持 `neutral`**：不推送情绪切换（保持上一表情，记为 `保持`）；若直到 `output.transcript.done` 仍无 `set_emotion` 且此前 600 ms 尚处于 `保持`，对完整回复再复核一次以捕捉句尾情绪词。
-3. **迟到工具调用覆盖**：若 600 ms 推送了 `fallback` 后同一轮又收到服务端 `set_emotion`，立即以服务端工具调用的 `emotion` 与 `intensity` 覆盖 UI，并在统计中记录 `tool(override)`。
-4. **会话统计**：每轮结算打印情绪来源（`tool` / `fallback` / `保持` / `tool(override)`），退出会话（`worker_stop_session`）时打印本会话总轮数与工具调用率 `tool_rate`。
+3. **迟到工具调用覆盖与 LVGL 消费端仲裁**：若 600 ms 推送了 `fallback` 后同一轮又收到服务端 `set_emotion`，立即以服务端工具调用的 `emotion` 与 `intensity` 覆盖 UI，并在统计中记录 `tool(override)`。为消除工作线程（兜底）与 WS RX 线程（工具）并发投递 `lv_async_call` 的入队竞态，LVGL 消费端回调 `moss_ui_async_cb` 按 `(conn_gen, round_seq, emo_src)` 仲裁优先级：同轮次内 **`TOOL` 永远压过 `FALLBACK`**，且旧轮次消息绝不覆盖已应用的新轮次表情。
+4. **显示层字幕 Emoji 过滤与原始文本保留**：`orb_moss_emotion_eval()` 始终消费服务端原始文本（保留 `😢`/`🎉`/`❤️` 等强情绪信号）；仅在 `orb_app_moss.c` 字幕显示层通过 `orb_moss_sanitize_subtitle()` 按 UTF-8 字素过滤无字形 Emoji（含 ZWJ 组合、肤色修饰、国旗序列、键帽数字），并将常见语义符号映射到字体已有字形（`✅/✔️`→`✓`、`❌/✖️`→`×`、`⭐/✨`→`★`、`➡️/⬅️/⬆️/⬇️`→`→/←/↑/↓`、`❗/⚠️`→`！`、`❓`→`？`）。
+5. **会话统计**：每轮结算打印情绪来源（`tool` / `fallback` / `保持` / `tool(override)`），退出会话（`worker_stop_session`）时打印本会话总轮数与工具调用率 `tool_rate`。
 
 ### 9.2 数据驱动本地规则引擎 (`ui/apps/moss/orb_moss_emotion_rules.c/.h`)
 
@@ -344,9 +346,10 @@
 |---|---|---|
 | `input.speech.started` | `{"action":"input.speech.started","data":{}}` | 经 `on_input_speech(true)` 通知后端；**绝不本地停播**。若当前处于 `SPEAKING`，调用 `orb_moss_push_user_speaking(true)` 在外圈叠加细微的麦克风音量光环，同时保持说话表情与嘴形动画。 |
 | `input.speech.stopped` | `{"action":"input.speech.stopped","data":{}}` | 经 `on_input_speech(false)` 通知后端。若仍处于 `SPEAKING` 且未收到 `response.audio.stop`，即判定为**服务端拒识**：记录 `barge_in_rejections++`，调用 `orb_moss_push_user_speaking(false)` 平滑淡出外圈光环与瞬态未定稿用户字幕，MOSS 继续播完当前回复。 |
-| `input.transcript.revised` | `{"action":"input.transcript.revised","data":{"text":"...","stable_text":"...","turn":"..."}}` | 经 `on_transcript_revised`（未注册时自动回退 `on_transcript(USER, ..., is_final=false)`）实时刷新用户字幕行，不切换说话状态。 |
-| `input.transcript.done`（在 `SPEAKING` 期间到达） | `{"action":"input.transcript.done","data":{"text":"...","turn":"2"}}` | **关键边界**：服务端拒识后仍可能对干扰语音下发 `input.transcript.done`；`svc_live` 仅在 `state == SVC_LIVE_STATE_READY` 时启动 10 秒回复看门狗，`SPEAKING` 期间收到的 `input.transcript.done` 不得误触发看门狗。 |
-| `response.audio.stop` + `response.interrupted` | `{"action":"response.audio.stop","data":{"reason":"barge-in","run_id":"...","turn_id":"1"}}` | **唯一真打断触发源**：立即 `orb_audio_play_flush()`，回传已完成分块 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，关闭并发光环、切换至 `LISTENING` 并触发 `orb_feedback(ORB_FB_TICK)`，同时保持上行不中断。 |
+| `input.transcript.revised` | `{"action":"input.transcript.revised","data":{"text":"...","stable_text":"...","turn":"..."}}` | 经 `on_transcript_revised`（未注册时自动回退 `on_transcript_ex` / `on_transcript`）实时刷新用户字幕行，不切换说话状态；`SPEAKING` 期间暂存并发文本与 `turn`，**绝不提前覆盖 `pending_user_text`**（直到服务端真打断才晋升）。 |
+| `input.transcript.done`（含 `SPEAKING → READY` 跨态尾包） | `{"action":"input.transcript.done","data":{"text":"...","turn":"2"}}` | **Turn 关联拒识边界**：服务端实测常先发 `input.speech.stopped` 再发 `input.transcript.done`，若二者之间播完切回 `READY`，仅靠当前状态判别仍会误放行。`svc_live` 与 `orb_moss_live` 按 `turn`（及无前置 partial 时的匿名拒识计数）关联拒识记录：命中拒识的尾包即使在 `READY` 到达，也**不写用户字幕、不覆盖 `pending_user_text` / `last_user_text`、不切 `THINKING`、且不武装 10 秒看门狗**。 |
+| `response.audio.stop` + `response.interrupted` | `{"action":"response.audio.stop","data":{"reason":"barge-in","run_id":"...","turn_id":"1"}}` | **语音打断的唯一停播触发源**：立即 `orb_audio_play_flush()`，将已完成分块 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)` 压入单一有界回执队列由工作线程有序发送（不在 WS RX 回调直接发包），关闭并发光环、切换至 `LISTENING` 并触发 `orb_feedback(ORB_FB_TICK)`，同时保持上行不中断。 |
+| 本地手势：点按人脸（仅 `SPEAKING` 时） | 客户端显式交互（无前置服务端事件） | **点按人脸打断为本地立即停播**：区别于「仅服务端停播」的语音打断规则，用户主动点脸立即调用 `orb_audio_play_flush()` 停播，经同一条单一有界回执队列按序发送 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，切回 `LISTENING` 且上行不中断。 |
 
 ### 10.2 模拟器 `--live --mic-file` 实测结果（1 条真打断 + 3 条拒识干扰）
 

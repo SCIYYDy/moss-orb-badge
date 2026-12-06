@@ -151,12 +151,50 @@
 | `orb_audio_play`（`orb_hal_audio.c`） | `4 KB` | **PSRAM 栈**（`xTaskCreatePinnedToCoreWithCaps`） | 仅做混音、I2S TX DMA、PA GPIO，零 Flash/NVS 访问 |
 | `orb_audio_cli`（`orb_hal_audio.c`） | `3 KB` | **PSRAM 栈**（`xTaskCreatePinnedToCoreWithCaps`） | 仅读 stdin 与触发音频自检，零 Flash/NVS 访问 |
 | `orb_afe_feed`（`orb_hal_audio.c`） | `4 KB` | **PSRAM 栈**（`xTaskCreateStaticPinnedToCore`，内部 TCB + PSRAM 栈） | 仅做 I2S RX TDM 读与 `afe->feed()`，零 Flash/NVS 访问 |
+| `orb_moss_live`（`orb_moss_live.c`） | `6 KB` | **PSRAM 栈**（`xTaskCreateWithCaps`） | 仅做音频上下行搬运、情绪兜底与有界回执队列消费（API Key 经 `orb_ws_connect` 前完成读取，无直接 Flash 擦写） |
 | `orb_afe_fetch` / `orb_mic_raw` | `4 KB` | **片内 SRAM 栈** | 触发上层 `orb_audio_mic_cb_t`，防止未来回调触及 NVS/FS |
 | `esp_lv_adapter`（LVGL UI 主任务） | `8 KB` | **片内 SRAM 栈**（`stack_in_psram=false`） | UI 回调执行 NVS KV 读写与 `/media/current.orbm` 读取 |
 | `lv_draw_sw`（1 个绘制单元） | `8 KB` | **片内 SRAM 栈** | LVGL 内部绘制任务（已从 2 个缩为 1 个，省 8 KB） |
-| `orb_ws`（`esp_websocket_client`） | `6 KB` | **片内 SRAM 栈** | 事件回调可能读写 NVS Key 或触发会议纪要存储 |
+| `orb_ws` / `websocket_task`（`esp_websocket_client`） | `6 KB` | **片内 SRAM 栈** | 事件回调可能读写 NVS Key 或触发会议纪要存储 |
+| `orb_ws_tx`（`orb_net_ws.c` 单一发送任务） | `5 KB` | **片内 SRAM 栈**（Core 0, Prio 5） | 独占消费有界发送队列消除锁反序；写失败触发 `esp_websocket_client_abort_connection` 会在发送者栈上分发事件回调，故必须留在片内 SRAM |
 | `orb_prefetch`（挂画多帧预解） | `6 KB` | **片内 SRAM 栈** | 直接从内部 Flash FATFS 读取 `/media/current.orbm` |
 | `httpd`（`orb_web`） | `8 KB` | **片内 SRAM 栈** | 写入 `/media/incoming.orbm` 与读取 `/media/notes/*.md` |
+
+### 3.7 MOSS Live 与 WebSocket Xtensa 栈帧剖析与最坏调用链预算（任务 R2）
+
+审查发现旧版 `flush_playback_and_ack_completed()` 在栈上分配了 `moss_play_chunk_t done_list[32]`（单帧 `0x1550` = `5,456 B`），叠加 `moss_worker_loop()`（`0x0a80` = `2,688 B`）与 `moss_worker_task_fn()`（`32 B`），点按打断路径静态栈深度即达 **`8,176 B`**，直接冲破 `6,144 B`（6 KiB）任务栈；同时服务端 `response.audio.stop` 路径也在 `6 KiB` 的 `websocket_task` 栈上触发同一 5.4 KiB 大帧。
+
+**重构措施**：
+1. 删除栈上 `done_list[32]`，将工作线程与回调中的大数组（PCM 暂存、音频块元数据、情绪摘要与 `live_open_ws` 认证缓冲）全部移入 PSRAM 分配的 `moss_live_scratch_t`（约 `3.7 KiB`）或结构体堆缓冲；
+2. 新增单一有界 PSRAM 回执队列 `ack_q`（容量 64 条，优先保底 `playback.stopped`），点按打断与服务端 `response.audio.stop`（回调返回 `-1` 并唤醒工作线程）共用 `flush_playback_and_enqueue_acks()` + `drain_ack_queue()`，彻底消除 WS RX 回调直接发包；
+3. `orb_net_ws.c` 改为回调/调用方仅入队（叶锁 `q_mu` 绝不跨越 `esp_websocket_client_*`），由单一 `orb_ws_tx` 任务串行发送 PCM 与控制消息（有界 48 项 / 96 KiB PSRAM，为文本控制帧保留 16 槽防 PCM 饥饿）。
+
+#### 关键函数 Xtensa `entry` 栈帧改前改后实测（`xtensa-esp32s3-elf-objdump -d firmware/build/orb_badge.elf`）
+
+| 函数 | 改前栈帧 | 改后栈帧 | 降幅 |
+|---|---:|---:|---:|
+| `flush_playback_and_ack_completed` → `flush_playback_and_enqueue_acks` | `5,456 B` (`0x1550`) | **`64 B`** (`0x0040`) | **`-98.8%`** |
+| `moss_worker_task_fn` + `moss_worker_loop`（内联后） | `2,720 B` (`0x0aa0`) | **`208 B`** (`0x00d0`) | **`-92.4%`** |
+| `worker_stop_session` | `896 B` (`0x0380`) | **`304 B`** (`0x0130`) | `-66.1%` |
+| `run_emotion_fallback_if_due` | `832 B` (`0x0340`) | **`112 B`** (`0x0070`) | `-86.5%` |
+| `on_live_audio_started` | `832 B` (`0x0340`) | **`224 B`** (`0x00e0`) | `-73.1%` |
+| `live_open_ws` | `624 B` (`0x0270`) | **`96 B`** (`0x0060`) | `-84.6%` |
+| `on_live_raw_event` | `560 B` (`0x0230`) | **`48 B`** (`0x0030`) | `-91.4%` |
+
+#### 最坏调用链栈深表（基线 `p2pre` + R2，经 `tools/stack/check_stack_frames.py` 自动核算）
+
+| 调用链 | 所在任务（栈配置） | 静态 `entry` 累加 | 叶函数/RTOS 预留 | 最坏总栈深 | 剩余余量 | 状态 |
+|---|---|---:|---:|---:|---:|---|
+| MOSS 点按打断（`flush` + 回执入队） | `orb_moss_live` (`6144 B` PSRAM) | **`352 B`** | `1536 B` | **`1888 B`** | `+4256 B` | PASS |
+| MOSS 工作线程排空回执 → WS TX 入队 | `orb_moss_live` (`6144 B` PSRAM) | **`528 B`** | `1536 B` | **`2064 B`** | `+4080 B` | PASS |
+| MOSS 会话启动 / 重连建连 | `orb_moss_live` (`6144 B` PSRAM) | **`656 B`** | `2048 B` | **`2704 B`** | `+3440 B` | PASS |
+| MOSS 结束会话 / 600ms 情绪兜底 | `orb_moss_live` (`6144 B` PSRAM) | **`608 B`** | `1536 B` | **`2144 B`** | `+4000 B` | PASS |
+| WS RX 服务端 `response.audio.stop` | `websocket_task` (`6144 B` 片内 SRAM) | **`848 B`** | `2048 B` | **`2896 B`** | `+3248 B` | PASS |
+| WS RX 断线按连接代次清理（`on_live_state`） | `websocket_task` (`6144 B` 片内 SRAM) | **`960 B`** | `2048 B` | **`3008 B`** | `+3136 B` | PASS |
+| WS RX 字幕定稿 → 句尾情绪兜底 | `websocket_task` (`6144 B` 片内 SRAM) | **`1040 B`** | `2048 B` | **`3088 B`** | `+3056 B` | PASS |
+| WS TX 单一发送线程 + 写失败断线分发 | `orb_ws_tx` (`5120 B` 片内 SRAM) | **`992 B`** | `2560 B` | **`3552 B`** | `+1568 B` | PASS |
+
+> **自动化门禁**：仓库新增 CI 可执行的 [`tools/stack/check_stack_frames.py`](../tools/stack/check_stack_frames.py)，在 `idf.py build` 后运行 `python3 tools/stack/check_stack_frames.py` 即可解析 `xtensa-esp32s3-elf-objdump -d` 的 `entry a1, ...` 指令（兼容十六进制/十进制与 GCC `$isra`/`$constprop` 后缀，同时检测动态 SP 调整），超过单函数或调用链阈值时直接非零退出。
 
 ---
 
@@ -197,14 +235,29 @@
 | **系统基础设施**（`main` 3.5 KB + `esp_timer` 4 KB + `sys_evt` 3 KB + `Tmr Svc` 2 KB + Idle×2 3 KB + NVS/FATFS 缓存） | 片内 SRAM | `26 KB` | `0 KB` | 系统常驻任务栈与互斥锁 |
 | **LVGL + 显示驱动**（`esp_lv_adapter` 栈 8 KB + 1×Draw 栈 8 KB + 对象树/样式缓存 ~10 KB + QSPI DMA 描述符 ~2 KB） | 片内 + PSRAM | `28 KB` | `2,550 KB` | 双绘制缓冲 91 KB + 预渲染艺术位图 ~2.4 MB 全在 PSRAM |
 | **Wi-Fi STA + LwIP**（`wifi` 任务栈 6.5 KB + `tiT` LwIP 栈 3 KB + 6×1.6 KB 静态 RX DMA 缓冲 9.6 KB + 控制块 ~10 KB） | 片内 + PSRAM | `29 KB` | `70 KB` | `TRY_ALLOCATE_WIFI_LWIP=y` 将动态 RX/TX 与 PBUF 放 PSRAM |
-| **TLS 握手 + WSS/HTTPS**（`orb_ws` 任务栈 6 KB + 硬件 AES/MPI/SHA 临时状态 ~4 KB + socket/小对象 ~4 KB） | 片内 + PSRAM | `14 KB` | `130 KB` | `MBEDTLS_EXTERNAL_MEM_ALLOC=y` + `ALWAYSINTERNAL=2048` 将 TLS 40–65 KB 握手缓冲与 WS 64 KB 重组缓冲全放 PSRAM |
+| **TLS 握手 + WSS/HTTPS**（`orb_ws` 任务栈 6 KB + `orb_ws_tx` 单发送任务栈 5 KB + 硬件 AES/MPI/SHA 临时状态 ~4 KB + socket/小对象 ~4 KB） | 片内 + PSRAM | `19 KB` | `226 KB` | `MBEDTLS_EXTERNAL_MEM_ALLOC=y` + `ALWAYSINTERNAL=2048` 将 TLS 握手缓冲、WS 64 KB 重组缓冲及 `orb_ws_tx` 有界发送队列（≤96 KB）全放 PSRAM |
 | **ESP-SR AFE `"MMR"` + I2S1 全双工**（I2S TX+RX DMA 15.4 KB + `afe_fetch` 栈 4 KB + AFE 内部任务栈/快速 DSP FFT 临时区 35–45 KB） | 片内 + PSRAM | `62 KB` | `590 KB` | `orb_audio_play`/`cli`/`afe_feed` 11 KB 栈 + 128 KB 播放环 + 8 KB SFX + AFE 主体 450 KB 全在 PSRAM |
+| **MOSS Live 会话缓冲**（仅在 MOSS 对话活跃期持有；退出会话立即回收） | PSRAM | `0 KB` | `608 KB` | `orb_moss_live` 6 KB PSRAM 栈 + 3.7 KB 暂存区 + 512 KB 下行环 + 32 KB 上行环 + 43 KB 分块队列 + 11 KB 回执队列（见 §5.3） |
 | **本地 `orb_web` HTTP 服务**（仅挂画上传/纪要扫码期间活跃，8 KB 栈 + 小句柄） | 片内 + PSRAM | `10 KB` | `8 KB` | 非音频通话并发，计入最坏同时开启场景 |
 | **堆碎片与突发抖动余量**（10% 冗余） | 片内 SRAM | `17 KB` | — | 对抗长时运行碎片化 |
-| **片内 SRAM 运行期峰值合计** | — | **`~186 KB`** | **`~3.35 MB` / 8 MB** | 含 `orb_web` 同时开启的最严苛叠加 |
-| **预计片内 SRAM 最低剩余堆（`min_free`）** | — | **`~71 KB`（稳态 ~85–100 KB）** | **`~4.65 MB` free** | **超过 `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=48 KB` 安全线，满足稳定运行** |
+| **片内 SRAM 运行期峰值合计** | — | **`~191 KB`** | **`~4.05 MB` / 8 MB**（不含 XIP） | 含 `orb_web` 同时开启的最严苛叠加 |
+| **预计片内 SRAM 最低剩余堆（`min_free`）** | — | **`~66 KB`（稳态 ~80–95 KB）** | **动态堆余 ~1.3 MB（MOSS 期间）** | **超过 `CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=48 KB` 安全线，满足稳定运行** |
 
-> **挂画生图/转码场景补充**：`svc_imagegen`（770 KB 原始 PNG + 768 KB RGB888 + 256 KB JPEG 输出 + `orb_frame_player` 2×512 KB 帧缓冲 + `orb_frame_fx` 640 KB 雾效/丝带表 ≈ **~3.5 MB PSRAM**）全部通过 `orb_net_malloc` / `orb_frame_psram_malloc` / `heap_caps_aligned_alloc(MALLOC_CAP_SPIRAM)` 分配在 8 MB PSRAM，与预渲染艺术（2.4 MB）叠加仍小于 `6.2 MB / 8 MB`，片内 SRAM 增量仅约 `4–6 KB`（小结构体）。
+### 5.3 MOSS Live 512 KiB 下行缓冲生命周期决策（任务 R2）
+
+**结论：会话结束时主动回收全部 MOSS 会话大缓冲（约 `598 KiB` PSRAM），下次进入 MOSS 会话时再按需分配。**
+
+1. **8 MB PSRAM 实际可用动态堆核算**：
+   - 开机 XIP 映射（`CONFIG_SPIRAM_FETCH_INSTRUCTIONS=y` + `CONFIG_SPIRAM_RODATA=y`）：`.text` `2,094,708 B`（`2.00 MiB`）+ `.rodata` `479,752 B`（`0.46 MiB`）+ 静态 `.ext_ram.bss` `80,044 B`（`0.08 MiB`）≈ **`2.54 MiB`** 在 `app_main()` 之前即被占据；
+   - UI 预渲染艺术位图（`~2.40 MiB`）+ LVGL 双局部绘制缓冲（`91 KiB`）≈ **`2.49 MiB`**；
+   - 因此进入稳态桌面后，动态 PSRAM 堆仅剩 **`~2.97 MiB`**；
+   - 切入挂画应用执行 `svc_imagegen` + `orb_frame_player` + `orb_frame_fx` 瞬时峰值需 **`~2.5–3.5 MiB`**（在 8 MB 边缘运行）。
+2. **为什么不常驻保留 512 KiB**：
+   - 若退出 MOSS 后继续把 `downlink_stage`（`512 KiB`）+ `uplink_ring`（`32 KiB`）+ `chunk_q`（`43 KiB`）+ `ack_q`（`11 KiB`）合计 **`598 KiB`** 永久锁死在 PSRAM 中，将直接削去挂画生图与会议转写近 20% 的动态堆余量，极大提高多次切换应用后 PSRAM 碎片化与 OOM 风险；
+   - 相反，在 `worker_stop_session()`（麦克风已停止、WebSocket 回调已销毁、所有并发访问结束）调用 `free_session_buffers()` 完整回收这 `598 KiB`，并在下次 `worker_start_session()` 重新分配：单次 `heap_caps_malloc` 耗时 `< 0.2 ms`，相对 WSS + TLS 握手耗时（`~477 ms`）完全可忽略；
+   - 仅保留轻量 `moss_live_scratch_t`（`~3.7 KiB`）复用，避免频繁小块分配。
+
+> **挂画生图/转码场景补充**：`svc_imagegen`（770 KB 原始 PNG + 768 KB RGB888 + 256 KB JPEG 输出 + `orb_frame_player` 2×512 KB 帧缓冲 + `orb_frame_fx` 640 KB 雾效/丝带表 ≈ **~3.5 MB PSRAM**）全部通过 `orb_net_malloc` / `orb_frame_psram_malloc` / `heap_caps_aligned_alloc(MALLOC_CAP_SPIRAM)` 分配在 8 MB PSRAM；由于 MOSS Live 退出时已回收 `598 KiB` 会话大缓冲且两应用互斥，挂画峰值片内 SRAM 增量仅约 `4–6 KB`（小结构体），PSRAM 堆峰值可安全收敛在 8 MB 内。
 
 > **BLE 配网阶段补充**：配网仅发生在首启/重配网期间，此时不运行 ESP-SR AFE 与云端 WSS/TLS，且 `BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y` 将 NimBLE Host 缓冲迁入 PSRAM，配网期间片内可用堆仍超过 `150 KB`。配网结束后立即释放 BLE 控制器内存进入上表稳态。
 
@@ -238,7 +291,9 @@
   - 同时运行：Wi-Fi STA + MOSS Live WSS（含 TLS 握手）+ ESP-SR AFE `"MMR"` 采集与播放 + LVGL 表情动画（持续 ≥ 3 分钟），确认 `MALLOC_CAP_INTERNAL` 的 **`minimum_free_size ≥ 45 KB`** 且 **`largest_free_block ≥ 20 KB`**。
   - 若 `min_free < 35 KB`，按优先级降级：① `orb_hal_audio.c` 将 `ORB_AUDIO_AFE_DUAL_MIC` 设为 `0`（退至单麦 `"MR"`，立即省 ~20 KB 片内 RAM）；② 检查 `orb_web` 是否按需启停（仅在打开上传/纪要二维码页时 `orb_web_start()`，退出即 `orb_web_stop()`，可常驻再省 ~10 KB）。
 - [ ] **3. PSRAM 栈安全与任务高水位核对**：
-  - 验证 `orb_audio_play`、`orb_audio_cli`、`orb_afe_feed` 在 PSRAM 栈上运行 `audio_selftest` 与长时通话无 `Cache disabled` 断言或栈溢出（实测 `uxTaskGetStackHighWaterMark` 均 `> 512 B`）。
+  - 验证 `orb_audio_play`、`orb_audio_cli`、`orb_afe_feed`、`orb_moss_live` 在 PSRAM 栈上运行 `audio_selftest` 与长时通话（含连续点按打断与语音打断）无 `Cache disabled` 断言或栈溢出（实测 `uxTaskGetStackHighWaterMark` 均 `> 1,024 B`）；同时确认 `orb_ws_tx` 与 `websocket_task` 片内栈高水位 `> 1,024 B`。
+- [ ] **3.1 MOSS 退出回收与挂画生图 PSRAM 峰谷核对**：
+  - 验证进入 MOSS → 通话 30 s → 退出 MOSS 后 `heap_caps_get_free_size(MALLOC_CAP_SPIRAM)` 立即回升约 `~598 KB`（`downlink_stage` + `uplink_ring` + `chunk_q` + `ack_q` 完整释放），随后进入挂画生图 3 次确认 PSRAM `minimum_free_size` 始终有正余量且无分配失败。
 - [ ] **4. 关闭 `LV_ATTRIBUTE_FAST_MEM_USE_IRAM` 与 `DRAW_UNIT_CNT=1` 后的实板帧率**：
   - 实测主页轮播滑页、右滑返回、挂画动态特效、MOSS 表情切换帧率是否稳定 **≥ 25–30 fps**。
 - [ ] **5. `CONFIG_ESP_WIFI_IRAM_OPT=n` 下的 Wi-Fi 吞吐与音频抖动**：
