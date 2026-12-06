@@ -118,3 +118,43 @@ cmake --build sim/build -j
 3. **ESP32-S3 上 PNG→JPEG 转码实测耗时与 PSRAM 峰值**：在实板 240 MHz + 80 MHz Octal PSRAM 上测量 `orb_net_png_to_jpeg()`（`espressif/libpng` + `espressif/esp_new_jpeg`）处理 770 KB 512×512 PNG 的真实耗时与并发 Wi-Fi/LVGL 时的帧率表现。
 4. **BLE 释放后内部 SRAM 回收确认**：确认 `WIFI_PROV_SCHEME_BLE_EVENT_HANDLER_FREE_BTDM` 在配网完成后正确释放 BLE 控制器 SRAM，保证后续 WSS + TLS + I2S 音频并发运行不发生内存碎片或分配失败。
 5. **“鑫”字形补齐（可选）**：若产品要求配网提示必须显示“用乐鑫 App 扫码配网”，需在集成阶段向 `tools/fonts/charset_cjk_common.txt` 补充“鑫”字并重跑 `./tools/fonts/generate_fonts.sh`。
+6. **弱网 WS 背压与慢关闭实板复核**：在弱 Wi-Fi / 高丢包环境下实测 MOSS Live 与会议实时转写的 WS TX 背压退让（确认音频突发时不挤占控制帧配额、`playback.stopped` 与 `session.stop` 可重试送达），以及关闭连接耗时 > 1 s 时无 watchdog 告警或异常复位。
+
+---
+
+## 7. WebSocket TX 背压治理、控制帧预留与慢网络关闭（p2pre R6）
+
+### 7.1 平台接口扩展（`ui/orb_platform_net.h`）
+
+在保持原有 `orb_ws_send_text`（默认 `ORB_WS_TX_CONTROL`）与 `orb_ws_send_binary`（默认 `ORB_WS_TX_AUDIO`）语义不变的前提下，新增：
+
+- **显式背压返回码**：`ORB_NET_ERR_QUEUE_FULL = -9`，区分「已入队（`ORB_NET_OK`）」、「队列满（`ORB_NET_ERR_QUEUE_FULL`）」与「连接未就绪/已关闭（`ORB_NET_ERR_CLOSED`）」。
+- **分级发送接口**：`orb_ws_send_text_ex(ws, text, len, tx_class)` 与 `orb_ws_send_binary_ex(ws, data, len, tx_class)`，允许 `svc_asr_rt` 将 Base64 文本音频帧归入 `ORB_WS_TX_AUDIO`，避免挤占控制帧配额。
+- **写出结果回报与统计**：`orb_ws_config_t.on_tx_result`（回报每帧实际写出结果 `ORB_WS_TX_OUTCOME_SENT` / `FAILED` / `DROPPED`，在释放 `q_mu` 后触发且销毁期静默）与 `orb_ws_get_tx_stats()`（查询累计入队/写出/失败/关闭丢弃与当前排队计数）。
+
+### 7.2 FIFO 分级配额（`firmware/components/orb_net/orb_net_ws.c`、`sim/src/sim_net.c`）
+
+- 总容量：`48` 项 / `96 KiB`。
+- 音频上限（`ORB_WS_TX_AUDIO`，含 Live Binary PCM 与 ASR Base64 文本音频）：`32` 项 / `72 KiB`。
+- 控制帧专属预留（`ORB_WS_TX_CONTROL`）：至少 **`16` 项** 与 **`24 KiB`**（且允许在未达总上限时使用剩余空间），保证高吞吐音频满载时 `playback.chunk.completed` / `playback.completed` / `playback.stopped` / `ping` / `session.stop` 仍有专属容量。
+
+### 7.3 协议层与业务层背压不丢失保证
+
+- **`svc_live.c`**：`svc_live_chunk_played()`、`try_send_playback_completed()`、`svc_live_playback_stopped()` 仅在 WS 入队返回 `ORB_NET_OK` 后才推进 `chunks_played` / `completed_sent` / `stopped_sent`；未成功入队的 `playback.completed` 与 `playback.stopped` 标记为待重试，由 `svc_live_poll()` 补发；`ping` 仅在入队成功后更新 `last_ping_ms`；控制帧底层写出失败通过 `on_tx_result` 经 `on_error("ws_tx_failed", ...)` 上报。
+- **`ui/apps/moss/orb_moss_live.c`**：`ack_q` 出队发送遇到背压（`ORB_NET_ERR_QUEUE_FULL` / `TIMEOUT` / `NOMEM`）时通过 `ack_q_push_front_locked()` 放回队头等待下一拍重试，绝不更新已完成统计或误打 `(tx)` 日志；队列满时停止从 `chunk_q` 拉取，且必要时仅淘汰较旧分块回执以保留 `playback.stopped`。
+- **`svc_asr_rt.c` + `ui/apps/meeting/orb_meeting_live.c`**：Base64 音频帧经 `ORB_WS_TX_AUDIO` 入队，失败时不推进 `event_seq` 且保留 `pcm_buf`；`svc_asr_rt_stop()` 仅在尾帧与纯 `{"type":"session.stop"}` 全部成功入队后才置位 `stop_sent = true`，若底层写出失败在 `asr_ws_tx_result_cb` 复位 `stop_sent` 并回调 `on_error`；`orb_meeting_live.c` 遇到 `ORB_NET_ERR_QUEUE_FULL` 时不误标 `asr_dropped`，停止阶段对尾帧和 `session.stop` 进行有界退避重试。
+
+### 7.4 慢网络关闭与释放顺序（> 1 s）
+
+- 结合 `esp_websocket_client.c`（`send_close` 写帧 `portMAX_DELAY`，随后等待 `STOPPED_BIT` 超时后设 `REQUESTED_STOP_BIT` 并再等 `websocket_task` 完成 1 s `poll_read` / 1 s `poll_connection_closed`），将 `ORB_WS_TX_CLOSE_TIMEOUT_MS` 由 `1000 ms` 提升至 `2000 ms`（`svc_live` / `svc_asr_rt` 优雅关闭等待由 `120 ms` 放宽至 `250 ms`）。
+- 拥有者 `orb_ws_destroy()` 始终严格执行 **`join TX 任务（portMAX_DELAY）→ esp_websocket_client_stop() → esp_websocket_client_destroy() → 释放 ws 结构体`**；进入销毁前即在 `q_mu` 下置位 `destroying` 并抑制迟到回调与 `rx_buf` 再分配。
+- 主机测试（`firmware/components/orb_net/orb_net_ws_host_test.h` + `test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf`）直接编译固件 `orb_net_ws.c`，模拟 1.1 s close 发送延迟 + 超 2 s `STOPPED` 等待 + 迟到 RX 事件，在 ASan/UBSan 与 TSan 下均验证顺序严格满足且零 UAF、零数据竞争。
+
+### 7.5 p2pre R6 固件体积复核（`idf.py size`）
+
+对比 `p2pre` 基线（`80142b8`）与 R6 修复后（ESP32-S3）：
+
+| 指标 | `p2pre` 基线 (`80142b8`) | R6 构建结果 | 增量 |
+| --- | ---: | ---: | ---: |
+| `orb_badge.bin` | 2,745,856 B（剩余 924,160 B / 25.18%） | 2,749,136 B（剩余 920,880 B / 25.09%） | **+3,280 B (+3.2 KB)** |
+| DIRAM (`.text` + `.data` + `.bss` + `.vectors`) | 169,879 B (49.71%, 剩余 171,881 B) | 169,879 B (49.71%, 剩余 171,881 B) | **0 B** |

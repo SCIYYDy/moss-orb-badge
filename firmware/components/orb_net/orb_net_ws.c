@@ -27,7 +27,7 @@ static const char *TAG = "orb_net_ws";
 #define ORB_WS_TX_SEND_TIMEOUT_MS    2000U
 /* Give SDK close handshake (>= 1s poll_read + close wait) clean headroom before forced stop */
 #define ORB_WS_TX_CLOSE_TIMEOUT_MS   2000U
-#define ORB_WS_TX_TASK_STACK         5120U /* Internal SRAM: send errors may dispatch callbacks */
+#define ORB_WS_TX_TASK_STACK        5120U /* Internal SRAM: send errors may dispatch callbacks */
 #define ORB_WS_TX_TASK_PRIO          5
 #define ORB_WS_TX_TASK_CORE          0
 
