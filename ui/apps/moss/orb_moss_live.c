@@ -237,6 +237,7 @@ typedef struct {
     /* Turn-correlated concurrent speech & server-rejection tracking (protected by cmd_mu) */
     bool     in_user_speech;
     bool     user_speech_during_speaking;
+    bool     speech_barge_in_accepted;
     bool     speech_done_seen;
     char     concurrent_speech_turn[32];
     char     concurrent_user_text[192];
@@ -968,6 +969,7 @@ static void moss_reset_rejection_state_locked(void)
 {
     s_ml.in_user_speech              = false;
     s_ml.user_speech_during_speaking = false;
+    s_ml.speech_barge_in_accepted    = false;
     s_ml.speech_done_seen            = false;
     s_ml.concurrent_speech_turn[0]   = '\0';
     s_ml.concurrent_user_text[0]     = '\0';
@@ -979,6 +981,7 @@ static void moss_reset_rejection_state_locked(void)
 static bool moss_check_or_bind_rejected_locked(const char *turn_id, bool is_final,
                                                svc_live_state_t lst)
 {
+    (void)lst;
     if (turn_id && turn_id[0] && moss_is_turn_rejected_locked(turn_id)) {
         return true;
     }
@@ -991,7 +994,7 @@ static bool moss_check_or_bind_rejected_locked(const char *turn_id, bool is_fina
         }
         return true;
     }
-    if (is_final && lst == SVC_LIVE_STATE_SPEAKING && s_ml.user_speech_during_speaking) {
+    if (is_final && s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
         if (turn_id && turn_id[0]) {
             moss_mark_turn_rejected_locked(turn_id);
             if (!s_ml.concurrent_speech_turn[0]) {
@@ -1313,7 +1316,9 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
 
     lock_cmd();
     cgen = s_ml.ui_conn_gen;
-    s_ml.user_speech_during_speaking = false;
+    if (!s_ml.in_user_speech) {
+        s_ml.user_speech_during_speaking = false;
+    }
     if (s_ml.emo_round.active) {
         if (!s_ml.emo_round.audio_started_seen && s_ml.emo_round.run_id[0] == '\0') {
             /* Pre-audio tool call or early transcript belongs to this newly started run */
@@ -1455,6 +1460,7 @@ static int32_t on_live_audio_stop(const char *run_id, const char *turn_id,
     uint32_t cgen = 0;
     lock_cmd();
     cgen = s_ml.ui_conn_gen;
+    s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
     if (s_ml.concurrent_user_text[0] != '\0') {
@@ -1493,6 +1499,7 @@ static void on_live_interrupted(const char *run_id, const char *turn_id,
     uint32_t cgen = 0;
     lock_cmd();
     cgen = s_ml.ui_conn_gen;
+    s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
     s_ml.stats.interrupted_events++;
@@ -1553,8 +1560,8 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
             /* Rejected concurrent speech tail: NEVER overwrite subtitle, pending_user_text,
              * or enter THINKING (even if playback finished and state returned to READY). */
             suppress_ui = true;
-        } else if (s_ml.user_speech_during_speaking && lst == SVC_LIVE_STATE_SPEAKING) {
-            /* Live concurrent partial during SPEAKING before barge-in/rejection is decided:
+        } else if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
+            /* Live concurrent partial during overlapping speech before barge-in/rejection is decided:
              * remember turn_id + stash text without touching pending_user_text. */
             if (turn_id && turn_id[0]) {
                 snprintf(s_ml.concurrent_speech_turn, sizeof(s_ml.concurrent_speech_turn),
@@ -1655,7 +1662,12 @@ static void on_live_input_speech(bool started, void *ud)
     cgen = s_ml.ui_conn_gen;
     if (started) {
         s_ml.stats.input_speech_started++;
+        if (s_ml.in_user_speech && s_ml.user_speech_during_speaking &&
+            !s_ml.speech_barge_in_accepted && s_ml.concurrent_speech_turn[0] != '\0') {
+            moss_mark_turn_rejected_locked(s_ml.concurrent_speech_turn);
+        }
         s_ml.in_user_speech = true;
+        s_ml.speech_barge_in_accepted = false;
         s_ml.speech_done_seen = false;
         if (lst == SVC_LIVE_STATE_SPEAKING) {
             s_ml.user_speech_during_speaking = true;
@@ -1667,7 +1679,7 @@ static void on_live_input_speech(bool started, void *ud)
         }
     } else {
         s_ml.stats.input_speech_stopped++;
-        if (s_ml.user_speech_during_speaking && lst == SVC_LIVE_STATE_SPEAKING) {
+        if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
             s_ml.stats.barge_in_rejections++;
             rejected = true;
             if (s_ml.concurrent_speech_turn[0] != '\0') {
@@ -1713,7 +1725,7 @@ static void on_live_transcript_revised(const char *text, const char *stable_text
         suppress_ui = true;
     } else {
         s_ml.stats.transcript_revised++;
-        if (s_ml.user_speech_during_speaking && lst == SVC_LIVE_STATE_SPEAKING) {
+        if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
             /* Keep pending_user_text clean during concurrent speech until barge-in is accepted */
             if (turn_id && turn_id[0]) {
                 snprintf(s_ml.concurrent_speech_turn, sizeof(s_ml.concurrent_speech_turn),
@@ -2038,6 +2050,7 @@ static void worker_handle_user_interrupt(void)
     uint32_t cgen = 0;
     lock_cmd();
     cgen = s_ml.ui_conn_gen;
+    s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
     s_ml.stats.barge_in_stops++;

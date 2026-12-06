@@ -511,6 +511,10 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         void *ud = NULL;
         live_lock(live);
         if (started) {
+            if (live->in_user_speech && live->speech_during_speaking &&
+                !live->speech_barge_in_accepted && live->cur_speech_turn[0]) {
+                mark_turn_rejected_locked(live, live->cur_speech_turn);
+            }
             live->in_user_speech = true;
             live->speech_barge_in_accepted = false;
             live->speech_done_seen = false;
@@ -524,9 +528,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             if (trn[0] && !live->cur_speech_turn[0]) {
                 snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             }
-            if (live->speech_during_speaking &&
-                live->state == SVC_LIVE_STATE_SPEAKING &&
-                !live->speech_barge_in_accepted) {
+            if (live->speech_during_speaking && !live->speech_barge_in_accepted) {
                 if (live->cur_speech_turn[0]) {
                     mark_turn_rejected_locked(live, live->cur_speech_turn);
                 } else if (!live->speech_done_seen) {
@@ -747,8 +749,12 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             } else if (is_final) {
                 live->rejected_anon_pending--;
             }
-        } else if (is_final && live->state == SVC_LIVE_STATE_SPEAKING && !live->speech_barge_in_accepted) {
-            /* Reverse order: input.transcript.done arrived during SPEAKING without audio.stop */
+        } else if (is_final &&
+                   ((live->speech_during_speaking && !live->speech_barge_in_accepted) ||
+                    (!live->in_user_speech && live->state == SVC_LIVE_STATE_SPEAKING &&
+                     !live->speech_barge_in_accepted))) {
+            /* Overlapping speech without response.audio.stop (even if playback finished
+             * before speech.stopped / transcript.done), or unsolicited final during SPEAKING */
             rejected = true;
             if (trn[0]) {
                 mark_turn_rejected_locked(live, trn);
