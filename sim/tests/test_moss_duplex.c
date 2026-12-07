@@ -35,6 +35,7 @@ void orb_moss_live_test_inject_response_ended(const char *run_id, const char *tu
 void orb_moss_live_test_inject_audio_done(const char *run_id, const char *turn_id);
 void orb_moss_live_test_tick_align(uint64_t now_ms);
 size_t orb_moss_live_test_align_char_count(void);
+bool orb_moss_live_test_align_active(void);
 float orb_moss_live_test_align_rate_wps(void);
 uint32_t orb_moss_live_test_align_recv_ms(void);
 bool orb_moss_live_test_align_audio_dropped(void);
@@ -1071,20 +1072,14 @@ static void test_b2_early_text_before_audio_and_text_only_after_stop(void)
     ORB_TEST_EQ_STR(s_last_bot_text, "嗯");
     ORB_TEST_EQ_INT(s_bot_text_pushes, text_pushes_after_stop + 1);
 
-    /* 3. Text-only reply without response.ended -> promoted after 350 ms grace timer */
-    int starts_before_grace = s_bot_start_count;
+    /* 3. response.ended arriving BEFORE trailing output.transcript.done still promotes directly */
+    int starts_before_oob = s_bot_start_count;
     s_now_ms += 100;
-    orb_moss_live_test_inject_output_transcript("run-b2-grace", "4", "好的", true);
-    s_now_ms += 100; /* 100 ms < 350 ms */
-    orb_moss_live_test_tick_align(s_now_ms);
+    orb_moss_live_test_inject_response_ended("run-b2-oob", "4", "completed");
+    orb_moss_live_test_inject_output_transcript("run-b2-oob", "4", "好的", true);
     drain_async_all();
-    ORB_TEST_EQ_INT(s_bot_start_count, starts_before_grace);
-
-    s_now_ms += 300; /* 400 ms >= 350 ms */
-    orb_moss_live_test_tick_align(s_now_ms);
-    drain_async_all();
-    ORB_TEST_EQ_INT(s_bot_start_count, starts_before_grace + 1);
-    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-b2-grace");
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before_oob + 1);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-b2-oob");
     ORB_TEST_CHECK(!s_last_bot_progressive);
     ORB_TEST_EQ_STR(s_last_bot_text, "好的");
 }
@@ -1495,6 +1490,102 @@ static void test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses(v
     ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 1);
 }
 
+static void test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_truncates(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms */
+    memset(pcm, 0x05, sizeof(pcm));
+
+    /* 1. Final transcript arrives early; >350ms (400ms) passes with no audio and no response.ended.
+     *    Conservative staging MUST NOT prematurely promote to direct text-only display. */
+    set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
+    s_played_samples = 0;
+
+    orb_moss_live_test_inject_output_transcript("run-r23-late", "1", "早到的完整文本", true);
+    s_now_ms += 400;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 0);
+
+    /* 2. Same-run audio.started arrives after +400ms -> MUST enter progressive alignment mode */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r23-late", "1", "speech");
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-r23-late", "1", "1", pcm, 3200);
+    }
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_CHECK(s_last_bot_progressive);
+    ORB_TEST_CHECK(orb_moss_live_test_align_active());
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "早到的完整文本");
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_char_count(), 7);
+
+    /* 3. Playback advances 200ms -> progressive reveal constrained strictly by playback (< 7) */
+    step_playback_ms(200, 50, true);
+    ORB_TEST_CHECK(s_bot_progress_count >= 1);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1 && s_last_bot_spoken_chars < 7);
+
+    /* 4. Mid-sentence barge-in interrupt MUST freeze & clamp to spoken prefix */
+    orb_moss_live_test_inject_audio_stop("run-r23-late", "1");
+    orb_moss_live_test_inject_interrupted("run-r23-late", "1", "早");
+    drain_async_all();
+    ORB_TEST_CHECK(s_bot_freeze_count >= 1);
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 1);
+
+    /* 5. Explicit no-audio terminal state (response.ended status=completed) displays text-only */
+    int starts_before = s_bot_start_count;
+    orb_moss_live_test_inject_output_transcript("run-r23-text", "2", "好的", true);
+    orb_moss_live_test_inject_response_ended("run-r23-text", "2", "completed");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before + 1);
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_text, "好的");
+
+    /* 6. Cancelled response.ended MUST discard staged text instead of showing it */
+    starts_before = s_bot_start_count;
+    orb_moss_live_test_inject_output_transcript("run-r23-cancel", "3", "不该显示的取消文本", true);
+    orb_moss_live_test_inject_response_ended("run-r23-cancel", "3", "cancelled");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before);
+
+    /* 7. Defensive recovery: even if audio.started arrives after direct display on the same run,
+     *    alignment MUST reactivate, switch to progressive reveal, and respect subsequent barge-in. */
+    starts_before = s_bot_start_count;
+    orb_moss_live_test_inject_output_transcript("run-r23-recover", "4", "延迟到达的同轮语音", true);
+    orb_moss_live_test_inject_response_ended("run-r23-recover", "4", "completed");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before + 1);
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_CHECK(!orb_moss_live_test_align_active());
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r23-recover", "4", "speech");
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-r23-recover", "4", "1", pcm, 3200);
+    }
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before + 2);
+    ORB_TEST_CHECK(s_last_bot_progressive);
+    ORB_TEST_CHECK(orb_moss_live_test_align_active());
+    ORB_TEST_EQ_STR(s_last_bot_text, "延迟到达的同轮语音");
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_char_count(), 9);
+
+    int prog_before = s_bot_progress_count;
+    step_playback_ms(200, 50, true);
+    ORB_TEST_CHECK(s_bot_progress_count > prog_before);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1 && s_last_bot_spoken_chars < 9);
+    orb_moss_live_test_inject_audio_stop("run-r23-recover", "4");
+    orb_moss_live_test_inject_interrupted("run-r23-recover", "4", "延迟");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 2);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1511,5 +1602,6 @@ int main(void)
     ORB_TEST_RUN(test_i4_stage_overflow_excludes_dropped_duration_and_ema);
     ORB_TEST_RUN(test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same_frame);
     ORB_TEST_RUN(test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses);
+    ORB_TEST_RUN(test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_truncates);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }
