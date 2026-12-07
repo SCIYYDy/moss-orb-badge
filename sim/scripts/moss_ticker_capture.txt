@@ -24,16 +24,22 @@ tap 233 210 64
 wait 6600
 assert_app moss
 assert_state awake non_black
+assert_moss_sub user vis=10 x>0 fade=0 opa>0 prefix=小圆，今天心情超好， save
+assert_rect_non_black 75 326 316 28 20
 shot 01_user_input_short.png
 
 wait 600
 assert_app moss
 assert_state awake non_black
+assert_moss_sub user vis=22 vis_gt_saved x<0 x_lt_saved fade>0 opa>0 prefix=小圆，今天心情超好，能不能讲一个 save
+assert_rect_non_black 75 326 316 28 20
 shot 02_user_input_mid.png
 
 wait 800
 assert_app moss
 assert_state awake non_black
+assert_moss_sub user vis=35 vis_gt_saved x<0 x_lt_saved fade>0 opa>0 prefix=小圆，今天心情超好，能不能讲一个关于宇宙星辰
+assert_rect_non_black 75 326 316 28 20
 shot 03_user_input_long.png
 
 # Advance into Step 5 (91-char long MOSS reply starting at t=8400 ms, ~4.5 chars/s)
@@ -41,41 +47,59 @@ shot 03_user_input_long.png
 wait 2200
 assert_app moss
 assert_state awake non_black
+assert_moss_sub bot total=91 vis>=5 vis_lt_total x>0 fade=0 frozen=0 opa>0 prefix=好呀！那我 save
+assert_rect_non_black 95 360 276 28 20
 shot 04_bot_reply_01.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total frozen=0 opa>0 save
 shot 05_bot_reply_02.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total frozen=0 opa>0 save
 shot 06_bot_reply_03.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total frozen=0 opa>0 save
 shot 07_bot_reply_04.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total frozen=0 opa>0 save
 shot 08_bot_reply_05.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total frozen=0 opa>0 save
 shot 09_bot_reply_06.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 save
 shot 10_bot_reply_07.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 save
 shot 11_bot_reply_08.png
 
 wait 300
+assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 save
 shot 12_bot_reply_09.png
 
 wait 300
 assert_app moss
 assert_state awake non_black
+assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 prefix=好呀！那我就讲一个暖心的小故事吧。 save
+assert_rect_non_black 95 360 276 28 20
 shot 13_bot_reply_10.png
 
-# Tap face mid-sentence to interrupt -> bot subtitle must freeze at spoken position
+# Tap face mid-sentence to interrupt -> bot subtitle must freeze at spoken position (never jump to unspoken tail)
 wait 400
 tap 233 210 64
 wait 160
 assert_app moss
 assert_state awake non_black
+assert_moss_sub bot frozen=1 vis>=18 vis_lt_total opa>0 prefix=好呀！那我就讲一个暖心的小故事吧。 save
+assert_rect_non_black 95 360 276 28 20
 shot 14_interrupt_freeze.png
+
+# Hold for another 500 ms after interrupt: frozen prefix MUST stay bit-for-bit identical
+wait 500
+assert_moss_sub bot frozen=1 eq_saved prefix=好呀！那我就讲一个暖心的小故事吧。

@@ -6,6 +6,7 @@
 #include "orb_theme.h"
 #include "orb_ui.h"
 #include "orb_platform_ota.h"
+#include "apps/moss/orb_moss.h"
 #include "apps/settings/orb_settings.h"
 #include "sys/orb_sys_prov.h"
 #include "sys/orb_sys_setup.h"
@@ -346,6 +347,230 @@ static bool check_script_assert_state(const char *spec, int line_no)
     return false;
 }
 
+static orb_moss_subtitle_info_t s_sub_saved[2];
+static bool                     s_sub_has_saved[2];
+
+static bool check_script_assert_moss_sub(const char *args, int line_no)
+{
+    char line_name[16] = {0};
+    int n = 0;
+    if (sscanf(args, "%15s%n", line_name, &n) != 1) {
+        fprintf(stderr, "orb_sim: line %d invalid args for 'assert_moss_sub'\n", line_no);
+        return false;
+    }
+
+    bool is_bot = false;
+    if (strcmp(line_name, "bot") == 0) {
+        is_bot = true;
+    } else if (strcmp(line_name, "user") == 0) {
+        is_bot = false;
+    } else {
+        fprintf(stderr, "orb_sim: line %d assert_moss_sub expected 'user' or 'bot', got '%s'\n",
+                line_no, line_name);
+        return false;
+    }
+
+    sim_live_lvgl_lock(UINT32_MAX);
+    lv_refr_now(NULL);
+    orb_moss_subtitle_info_t info;
+    bool ok_info = orb_moss_get_subtitle_info(is_bot, &info);
+    sim_live_lvgl_unlock();
+
+    if (!ok_info) {
+        fprintf(stderr, "orb_sim: line %d assert_moss_sub '%s' failed (MOSS app not active)\n",
+                line_no, line_name);
+        return false;
+    }
+
+    int slot = is_bot ? 1 : 0;
+    const char *cur = args + n;
+    int checked = 0;
+    while (*cur) {
+        while (*cur && isspace((unsigned char)*cur)) cur++;
+        if (*cur == '\0') break;
+        char tok[192] = {0};
+        int tn = 0;
+        if (sscanf(cur, "%191s%n", tok, &tn) != 1) break;
+        cur += tn;
+        checked++;
+
+        if (strcmp(tok, "save") == 0) {
+            s_sub_saved[slot] = info;
+            s_sub_has_saved[slot] = true;
+        } else if (strcmp(tok, "x>0") == 0) {
+            if (!(info.drawn_x > 0)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'x>0' failed (drawn_x=%d)\n",
+                        line_no, line_name, (int)info.drawn_x);
+                return false;
+            }
+        } else if (strcmp(tok, "x<0") == 0) {
+            if (!(info.drawn_x < 0)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'x<0' failed (drawn_x=%d)\n",
+                        line_no, line_name, (int)info.drawn_x);
+                return false;
+            }
+        } else if (strcmp(tok, "x_lt_saved") == 0) {
+            if (!s_sub_has_saved[slot] || !(info.drawn_x < s_sub_saved[slot].drawn_x)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'x_lt_saved' failed (cur=%d, saved=%d)\n",
+                        line_no, line_name, (int)info.drawn_x,
+                        s_sub_has_saved[slot] ? (int)s_sub_saved[slot].drawn_x : 0);
+                return false;
+            }
+        } else if (strcmp(tok, "fade=0") == 0) {
+            if (info.fade_opa != 0) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'fade=0' failed (fade_opa=%u)\n",
+                        line_no, line_name, (unsigned)info.fade_opa);
+                return false;
+            }
+        } else if (strcmp(tok, "fade>0") == 0) {
+            if (!(info.fade_opa > 0)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'fade>0' failed (fade_opa=%u)\n",
+                        line_no, line_name, (unsigned)info.fade_opa);
+                return false;
+            }
+        } else if (strncmp(tok, "fade>=", 6) == 0) {
+            unsigned want = (unsigned)strtoul(tok + 6, NULL, 10);
+            if (info.fade_opa < want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (fade_opa=%u)\n",
+                        line_no, line_name, tok, (unsigned)info.fade_opa);
+                return false;
+            }
+        } else if (strcmp(tok, "opa>0") == 0) {
+            if (!(info.opa > 0)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'opa>0' failed (opa=%u)\n",
+                        line_no, line_name, (unsigned)info.opa);
+                return false;
+            }
+        } else if (strcmp(tok, "frozen=0") == 0) {
+            if (info.frozen) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'frozen=0' failed\n",
+                        line_no, line_name);
+                return false;
+            }
+        } else if (strcmp(tok, "frozen=1") == 0) {
+            if (!info.frozen) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'frozen=1' failed\n",
+                        line_no, line_name);
+                return false;
+            }
+        } else if (strcmp(tok, "vis_lt_total") == 0) {
+            if (!(info.visible_chars < info.total_chars)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'vis_lt_total' failed (vis=%zu, total=%zu)\n",
+                        line_no, line_name, info.visible_chars, info.total_chars);
+                return false;
+            }
+        } else if (strcmp(tok, "vis_gt_saved") == 0) {
+            if (!s_sub_has_saved[slot] || !(info.visible_chars > s_sub_saved[slot].visible_chars)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'vis_gt_saved' failed (cur=%zu, saved=%zu)\n",
+                        line_no, line_name, info.visible_chars,
+                        s_sub_has_saved[slot] ? s_sub_saved[slot].visible_chars : 0U);
+                return false;
+            }
+        } else if (strcmp(tok, "eq_saved") == 0) {
+            if (!s_sub_has_saved[slot] ||
+                info.visible_chars != s_sub_saved[slot].visible_chars ||
+                strcmp(info.visible_text, s_sub_saved[slot].visible_text) != 0) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s 'eq_saved' failed (cur=%zu:'%s', saved=%zu:'%s')\n",
+                        line_no, line_name, info.visible_chars, info.visible_text,
+                        s_sub_has_saved[slot] ? s_sub_saved[slot].visible_chars : 0U,
+                        s_sub_has_saved[slot] ? s_sub_saved[slot].visible_text : "");
+                return false;
+            }
+        } else if (strncmp(tok, "vis>=", 5) == 0) {
+            size_t want = (size_t)strtoull(tok + 5, NULL, 10);
+            if (info.visible_chars < want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (vis=%zu)\n",
+                        line_no, line_name, tok, info.visible_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "vis<=", 5) == 0) {
+            size_t want = (size_t)strtoull(tok + 5, NULL, 10);
+            if (info.visible_chars > want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (vis=%zu)\n",
+                        line_no, line_name, tok, info.visible_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "vis=", 4) == 0) {
+            size_t want = (size_t)strtoull(tok + 4, NULL, 10);
+            if (info.visible_chars != want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (vis=%zu)\n",
+                        line_no, line_name, tok, info.visible_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "vis<", 4) == 0) {
+            size_t want = (size_t)strtoull(tok + 4, NULL, 10);
+            if (!(info.visible_chars < want)) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (vis=%zu)\n",
+                        line_no, line_name, tok, info.visible_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "total>=", 7) == 0) {
+            size_t want = (size_t)strtoull(tok + 7, NULL, 10);
+            if (info.total_chars < want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (total=%zu)\n",
+                        line_no, line_name, tok, info.total_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "total=", 6) == 0) {
+            size_t want = (size_t)strtoull(tok + 6, NULL, 10);
+            if (info.total_chars != want) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (total=%zu)\n",
+                        line_no, line_name, tok, info.total_chars);
+                return false;
+            }
+        } else if (strncmp(tok, "prefix=", 7) == 0) {
+            const char *pfx = tok + 7;
+            size_t plen = strlen(pfx);
+            if (strncmp(info.visible_text, pfx, plen) != 0) {
+                fprintf(stderr, "orb_sim: line %d assert_moss_sub %s '%s' failed (vis_text='%s')\n",
+                        line_no, line_name, tok, info.visible_text);
+                return false;
+            }
+        } else {
+            fprintf(stderr, "orb_sim: line %d unknown assert_moss_sub check '%s'\n", line_no, tok);
+            return false;
+        }
+    }
+
+    if (checked == 0) {
+        fprintf(stderr, "orb_sim: line %d assert_moss_sub requires at least one check\n", line_no);
+        return false;
+    }
+    return true;
+}
+
+static bool check_script_assert_rect_non_black(const char *args, int line_no)
+{
+    int x = 0, y = 0, w = 0, h = 0, min_px = 1;
+    int cnt = sscanf(args, "%d %d %d %d %d", &x, &y, &w, &h, &min_px);
+    if (cnt < 4 || w <= 0 || h <= 0 || min_px < 1) {
+        fprintf(stderr, "orb_sim: line %d invalid args for 'assert_rect_non_black'\n", line_no);
+        return false;
+    }
+    sim_live_lvgl_lock(UINT32_MAX);
+    lv_refr_now(NULL);
+    sim_live_lvgl_unlock();
+
+    int x0 = (x < 0) ? 0 : x;
+    int y0 = (y < 0) ? 0 : y;
+    int x1 = (x + w > SIM_W) ? SIM_W : (x + w);
+    int y1 = (y + h > SIM_H) ? SIM_H : (y + h);
+    int lit = 0;
+    for (int py = y0; py < y1; py++) {
+        for (int px = x0; px < x1; px++) {
+            if (s_panel_fb[py * SIM_W + px] != 0) {
+                lit++;
+            }
+        }
+    }
+    if (lit < min_px) {
+        fprintf(stderr, "orb_sim: line %d assert_rect_non_black (%d,%d %dx%d) failed: lit=%d < %d\n",
+                line_no, x, y, w, h, lit, min_px);
+        return false;
+    }
+    return true;
+}
+
 static int run_headless_script(const char *script_path, const char *out_dir,
                                bool live_mode, uint16_t web_port)
 {
@@ -355,6 +580,8 @@ static int run_headless_script(const char *script_path, const char *out_dir,
         return 1;
     }
 
+    memset(s_sub_saved, 0, sizeof(s_sub_saved));
+    memset(s_sub_has_saved, 0, sizeof(s_sub_has_saved));
     mkdir_p(out_dir);
     s_headless_realtime = live_mode;
     sim_platform_init(true);
@@ -535,6 +762,16 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             }
             if (checked == 0) {
                 fprintf(stderr, "orb_sim: line %d invalid args for 'assert_state'\n", line_no);
+                fclose(fp);
+                return 1;
+            }
+        } else if (strcmp(cmd, "assert_moss_sub") == 0) {
+            if (!check_script_assert_moss_sub(args, line_no)) {
+                fclose(fp);
+                return 1;
+            }
+        } else if (strcmp(cmd, "assert_rect_non_black") == 0) {
+            if (!check_script_assert_rect_non_black(args, line_no)) {
                 fclose(fp);
                 return 1;
             }
