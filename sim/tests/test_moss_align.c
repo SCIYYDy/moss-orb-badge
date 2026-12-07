@@ -287,8 +287,8 @@ static void test_live_probe_barge_in_freeze(void)
                 orb_moss_align_on_text(&align, e->run_id, e->text, e->type == EV_TEXT_DONE);
                 break;
             case EV_AUDIO_STOP:
-                /* Simulate device only played 600 ms when barge-in stop arrived */
-                frozen_pos = orb_moss_align_freeze(&align, e->run_id, 600U);
+                /* Simulate device only played 300 ms when barge-in stop arrived */
+                frozen_pos = orb_moss_align_freeze(&align, e->run_id, 300U);
                 stopped = true;
                 break;
             case EV_INTERRUPTED: {
@@ -305,7 +305,7 @@ static void test_live_probe_barge_in_freeze(void)
 
     ORB_TEST_CHECK(stopped);
     ORB_TEST_CHECK_MSG(frozen_pos >= 1 && frozen_pos < 3,
-                       "expected frozen between 1..2 chars at 600ms, got %zu", frozen_pos);
+                       "expected frozen between 1..2 chars at 300ms, got %zu", frozen_pos);
 
     /* Subsequent ticks and late text updates must keep position strictly frozen */
     orb_moss_align_on_text(&align, rid, "那我再讲一个超长笑话吧", true);
@@ -416,6 +416,190 @@ static void test_run_switch_and_reset(void)
     ORB_TEST_EQ_INT(orb_moss_align_update(&align, 1000U, 100U), 0);
 }
 
+static size_t copy_utf8_prefix(const char *src, size_t max_chars, char *dst, size_t dst_cap)
+{
+    size_t chars = 0;
+    size_t i = 0;
+    while (src[i] != '\0' && chars < max_chars) {
+        unsigned char c = (unsigned char)src[i];
+        size_t step = (c < 0x80U) ? 1U
+                    : ((c & 0xE0U) == 0xC0U) ? 2U
+                    : ((c & 0xF0U) == 0xE0U) ? 3U
+                    : ((c & 0xF8U) == 0xF0U) ? 4U : 1U;
+        if (i + step >= dst_cap) break;
+        memcpy(dst + i, src + i, step);
+        i += step;
+        chars++;
+    }
+    dst[i] = '\0';
+    return chars;
+}
+
+static size_t ground_truth_char_idx(const orb_moss_align_t *ref, uint32_t played_ms, uint32_t total_ms)
+{
+    if (ref->char_count == 0 || total_ms == 0 || played_ms == 0) return 0;
+    if (played_ms >= total_ms) return ref->char_count;
+    float w = ((float)played_ms / (float)total_ms) * ref->total_w;
+    size_t idx = 0;
+    for (size_t i = 1; i <= ref->char_count; i++) {
+        if (ref->cum_w[i - 1U] < w - 1e-4f) {
+            idx = i;
+        } else {
+            break;
+        }
+    }
+    return idx;
+}
+
+static void test_real_live_log_accuracy_regression(void)
+{
+    /* Real MOSS Live run-df8fcdc5 (107 chars, 24,080 ms audio) 500 ms telemetry replay */
+    static const char *const k_full_text =
+        "好呀，那我讲一个暖暖的企鹅故事。在南极的冰雪上，有只小企鹅叫豆豆。"
+        "天黑了，他找不到妈妈，急得直掉眼泪。这时一颗星星落下来，轻轻盖在他身上，"
+        "像一条暖暖的被子。豆豆闭上眼睛，梦见妈妈正抱着他，一起数天上的星星。晚安呀。";
+    const uint32_t k_total_audio_ms = 24080U;
+
+    typedef struct {
+        uint32_t t_ms;
+        uint32_t played_ms;
+        uint32_t recv_ms;
+        size_t   arrived_chars;
+        uint8_t  audio_done;
+    } live_sample_t;
+
+    static const live_sample_t k_samples[] = {
+        {17797, 360, 1735, 1, 0}, {18338, 700, 2600, 4, 0}, {18856, 1020, 2800, 5, 0},
+        {19393, 1360, 3300, 8, 0}, {19941, 1720, 3600, 9, 0}, {20492, 2080, 4035, 12, 0},
+        {21011, 2420, 4336, 14, 0}, {21560, 2800, 4700, 16, 0}, {22068, 3140, 5057, 17, 0},
+        {22572, 3460, 5400, 18, 0}, {23122, 3820, 5735, 21, 0}, {23664, 4160, 6035, 22, 0},
+        {24208, 4520, 6436, 24, 0}, {24754, 4880, 6800, 25, 0}, {25305, 5280, 7200, 27, 0},
+        {25818, 5600, 7500, 28, 0}, {26326, 5940, 7835, 29, 0}, {26835, 6300, 8235, 31, 0},
+        {27379, 6640, 8600, 33, 0}, {27900, 6980, 8900, 33, 0}, {28403, 7300, 9200, 33, 0},
+        {28952, 7680, 9600, 35, 0}, {29505, 8020, 9935, 37, 0}, {30042, 8360, 10300, 38, 0},
+        {30587, 8720, 10600, 40, 0}, {31134, 9100, 11000, 42, 0}, {31679, 9460, 11400, 44, 0},
+        {32217, 9840, 11735, 45, 0}, {32723, 10200, 12035, 47, 0}, {33251, 10560, 12500, 49, 0},
+        {33776, 10960, 12800, 51, 0}, {34281, 11280, 13200, 51, 0}, {34816, 11640, 13600, 53, 0},
+        {35351, 12000, 13935, 55, 0}, {35891, 12360, 14300, 57, 0}, {36395, 12720, 14600, 58, 0},
+        {36931, 13080, 15000, 61, 0}, {37431, 13420, 15300, 61, 0}, {37975, 13800, 15735, 63, 0},
+        {38523, 14160, 16035, 65, 0}, {39029, 14480, 16436, 67, 0}, {39575, 14840, 16800, 69, 0},
+        {40116, 15200, 17157, 69, 0}, {40664, 15540, 17500, 71, 0}, {41167, 15880, 17735, 72, 0},
+        {41676, 16180, 18035, 75, 0}, {42213, 16540, 18500, 76, 0}, {42763, 16900, 18800, 78, 0},
+        {43303, 17240, 19200, 78, 0}, {43814, 17520, 19500, 79, 0}, {44374, 17880, 19835, 81, 0},
+        {44909, 18240, 20135, 82, 0}, {45464, 18560, 20500, 85, 0}, {45972, 18880, 20800, 85, 0},
+        {46472, 19200, 21157, 87, 0}, {47013, 19580, 21500, 89, 0}, {47548, 19920, 21835, 90, 0},
+        {48089, 20300, 22235, 92, 0}, {48608, 20640, 22500, 94, 0}, {49141, 20980, 22900, 94, 0},
+        {49680, 21340, 23300, 96, 0}, {50232, 21720, 23600, 97, 0}, {50792, 22060, 23935, 98, 0},
+        {51301, 22360, 24080, 100, 1}, {51842, 22720, 24080, 101, 1}, {52343, 23040, 24080, 103, 1},
+        {52893, 23440, 24080, 103, 1}, {53446, 23800, 24080, 105, 1}, {54003, 24080, 24080, 107, 1},
+    };
+    const size_t n_samples = sizeof(k_samples) / sizeof(k_samples[0]);
+
+    /* Precompute full-text cumulative weight reference for ground truth */
+    orb_moss_align_t ref;
+    orb_moss_align_reset(&ref);
+    orb_moss_align_start_run(&ref, "ref");
+    orb_moss_align_on_text(&ref, "ref", k_full_text, true);
+    ORB_TEST_EQ_INT(ref.char_count, 107);
+
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+    orb_moss_align_start_run(&align, "run-df8fcdc5");
+
+    uint32_t prev_t = 0;
+    uint32_t prev_recv = 0;
+    bool sent_done = false;
+    size_t prev_spoken = 0;
+    double abs_err_sum = 0.0;
+    size_t mid_count = 0;
+    int max_lag = 0;
+    char prefix_buf[512];
+
+    for (size_t i = 0; i < n_samples; i++) {
+        const live_sample_t *s = &k_samples[i];
+        uint32_t dt_ms = (i == 0) ? 500U : (s->t_ms - prev_t);
+        prev_t = s->t_ms;
+
+        if (s->recv_ms > prev_recv) {
+            orb_moss_align_on_audio_chunk(&align, "run-df8fcdc5", s->recv_ms - prev_recv);
+            prev_recv = s->recv_ms;
+        }
+        if (s->audio_done && !sent_done) {
+            orb_moss_align_on_audio_done(&align, "run-df8fcdc5");
+            sent_done = true;
+        }
+        size_t got = copy_utf8_prefix(k_full_text, s->arrived_chars, prefix_buf, sizeof(prefix_buf));
+        ORB_TEST_EQ_INT(got, s->arrived_chars);
+        orb_moss_align_on_text(&align, "run-df8fcdc5", prefix_buf, s->arrived_chars == 107U);
+
+        size_t spoken = orb_moss_align_update(&align, s->played_ms, dt_ms);
+
+        /* Strict invariants: monotonic & never ahead of arrived text */
+        ORB_TEST_CHECK_MSG(spoken >= prev_spoken,
+                           "i=%zu spoken=%zu < prev=%zu", i, spoken, prev_spoken);
+        ORB_TEST_CHECK_MSG(spoken <= s->arrived_chars,
+                           "i=%zu spoken=%zu > arrived=%zu", i, spoken, s->arrived_chars);
+        prev_spoken = spoken;
+
+        if (s->played_ms > 0 && s->played_ms < k_total_audio_ms) {
+            size_t gt = ground_truth_char_idx(&ref, s->played_ms, k_total_audio_ms);
+            int lag = (int)gt - (int)spoken;
+            if (lag > max_lag) max_lag = lag;
+            abs_err_sum += fabs((double)spoken - (double)gt);
+            mid_count++;
+        }
+    }
+
+    double mean_abs_err = abs_err_sum / (double)mid_count;
+    printf("  [run-df8fcdc5 regression] mean_abs_err=%.2f chars (<=2.0), max_lag=%d chars (<=4)\n",
+           mean_abs_err, max_lag);
+
+    ORB_TEST_CHECK_MSG(mean_abs_err <= 2.0,
+                       "mean_abs_err=%.2f exceeded 2.0 chars", mean_abs_err);
+    ORB_TEST_CHECK_MSG(max_lag <= 4,
+                       "max_lag=%d exceeded 4 chars", max_lag);
+    ORB_TEST_EQ_INT(prev_spoken, 107);
+}
+
+static void test_session_rate_ema_update(void)
+{
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+
+    /* Round 1: slower speaker (20 Hanzi = 20.0 W over 5000 ms -> observed 4.0 w/s) */
+    orb_moss_align_start_run(&align, "run-r1");
+    orb_moss_align_on_audio_chunk(&align, "run-r1", 5000U);
+    orb_moss_align_on_text(&align, "run-r1", "一二三四五六七八九十一二三四五六七八九十", true);
+    orb_moss_align_on_audio_done(&align, "run-r1");
+
+    float expected_r1 = (1.0f - ORB_MOSS_ALIGN_RATE_EMA_ALPHA) * ORB_MOSS_ALIGN_DEFAULT_RATE_WPS
+                      + ORB_MOSS_ALIGN_RATE_EMA_ALPHA * 4.0f;
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Next run in same session preserves updated EMA rate */
+    orb_moss_align_start_run(&align, "run-r2");
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Short backchannel (< 1500 ms) must NOT pollute session rate */
+    orb_moss_align_on_audio_chunk(&align, "run-r2", 560U);
+    orb_moss_align_on_text(&align, "run-r2", "嗯", true);
+    orb_moss_align_on_audio_done(&align, "run-r2");
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Interrupted run must NOT pollute session rate */
+    orb_moss_align_start_run(&align, "run-r3");
+    orb_moss_align_on_audio_chunk(&align, "run-r3", 3000U);
+    orb_moss_align_on_text(&align, "run-r3", "被打断的一段话", false);
+    (void)orb_moss_align_freeze(&align, "run-r3", 1000U);
+    orb_moss_align_on_audio_done(&align, "run-r3");
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Session reset restores default initial rate */
+    orb_moss_align_reset(&align);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_char_weights);
@@ -424,5 +608,7 @@ int main(void)
     ORB_TEST_RUN(test_revision_shortening);
     ORB_TEST_RUN(test_rate_limit_and_underrun_pause);
     ORB_TEST_RUN(test_run_switch_and_reset);
+    ORB_TEST_RUN(test_real_live_log_accuracy_regression);
+    ORB_TEST_RUN(test_session_rate_ema_update);
     ORB_TEST_SUMMARY("test_moss_align");
 }

@@ -79,48 +79,6 @@ static size_t weight_to_char_idx(const orb_moss_align_t *a, float w)
     return idx;
 }
 
-static float interpolate_anchors(const orb_moss_align_t *a, uint32_t played_ms)
-{
-    if (!a || a->anchor_count == 0) return 0.0f;
-    if (a->anchor_count == 1) {
-        if (a->total_w > 0.0f && a->recv_audio_ms > 0U) {
-            if (played_ms >= a->recv_audio_ms) return a->total_w;
-            return ((float)played_ms / (float)a->recv_audio_ms) * a->total_w;
-        }
-        return 0.0f;
-    }
-
-    if (played_ms <= a->anchors[0].audio_ms) {
-        return a->anchors[0].w_text;
-    }
-    size_t last = a->anchor_count - 1U;
-    if (played_ms >= a->anchors[last].audio_ms) {
-        return a->anchors[last].w_text;
-    }
-
-    /* Binary search for interval [i, i + 1] containing played_ms */
-    size_t lo = 0;
-    size_t hi = last;
-    while (lo + 1U < hi) {
-        size_t mid = lo + (hi - lo) / 2U;
-        if (a->anchors[mid].audio_ms <= played_ms) {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-
-    uint32_t a0 = a->anchors[lo].audio_ms;
-    uint32_t a1 = a->anchors[lo + 1U].audio_ms;
-    float w0 = a->anchors[lo].w_text;
-    float w1 = a->anchors[lo + 1U].w_text;
-    if (a1 <= a0) {
-        return w1;
-    }
-    float t = (float)(played_ms - a0) / (float)(a1 - a0);
-    return w0 + t * (w1 - w0);
-}
-
 static void compact_anchors(orb_moss_align_t *a)
 {
     if (a->anchor_count < ORB_MOSS_ALIGN_MAX_ANCHORS) return;
@@ -131,6 +89,37 @@ static void compact_anchors(orb_moss_align_t *a)
     }
     a->anchors[dst++] = a->anchors[a->anchor_count - 1U];
     a->anchor_count = dst;
+}
+
+static void maybe_update_session_rate(orb_moss_align_t *a)
+{
+    if (!a || !a->active || a->frozen || a->rate_updated_for_run) return;
+    if (!a->audio_done || !a->text_done) return;
+    if (a->total_audio_ms < ORB_MOSS_ALIGN_MIN_RATE_SAMPLE_MS || a->total_w < 4.0f) {
+        return;
+    }
+
+    float observed = a->total_w / ((float)a->total_audio_ms * 0.001f);
+    if (observed < ORB_MOSS_ALIGN_MIN_RATE_WPS) {
+        observed = ORB_MOSS_ALIGN_MIN_RATE_WPS;
+    }
+    if (observed > ORB_MOSS_ALIGN_MAX_EST_RATE_WPS) {
+        observed = ORB_MOSS_ALIGN_MAX_EST_RATE_WPS;
+    }
+
+    float cur = a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+    a->rate_wps = (1.0f - ORB_MOSS_ALIGN_RATE_EMA_ALPHA) * cur
+                + ORB_MOSS_ALIGN_RATE_EMA_ALPHA * observed;
+    a->rate_inited          = true;
+    a->rate_updated_for_run = true;
+}
+
+float orb_moss_align_get_rate_wps(const orb_moss_align_t *a)
+{
+    if (!a || !a->rate_inited) {
+        return ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+    }
+    return a->rate_wps;
 }
 
 float orb_moss_align_codepoint_weight(uint32_t cp)
@@ -207,13 +196,18 @@ void orb_moss_align_reset(orb_moss_align_t *a)
 {
     if (!a) return;
     memset(a, 0, sizeof(*a));
+    a->rate_wps    = ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+    a->rate_inited = true;
 }
 
 void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id)
 {
     if (!a) return;
+    float saved_rate = a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
     memset(a, 0, sizeof(*a));
-    a->active = true;
+    a->rate_wps    = saved_rate;
+    a->rate_inited = true;
+    a->active      = true;
     if (run_id && run_id[0] != '\0') {
         snprintf(a->run_id, sizeof(a->run_id), "%s", run_id);
     }
@@ -244,6 +238,7 @@ void orb_moss_align_on_audio_done(orb_moss_align_t *a, const char *run_id)
         a->played_at_audio_done_ms  = a->has_last_played ? a->last_played_ms : 0U;
         a->has_played_at_audio_done = true;
     }
+    maybe_update_session_rate(a);
 }
 
 void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
@@ -280,7 +275,7 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
         a->text_done = true;
     }
 
-    /* Record or update (A_recv, W_text) anchor */
+    /* Maintain auxiliary (A_recv, W_text) anchors (never used to drag position backward) */
     if (a->anchor_count == 0) {
         a->anchors[0].audio_ms = 0;
         a->anchors[0].w_text   = 0.0f;
@@ -290,7 +285,7 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
     uint32_t cur_a = a->recv_audio_ms;
     orb_moss_align_anchor_t *last = &a->anchors[a->anchor_count - 1U];
     if (cur_a == 0U) {
-        /* Keep anchor 0 pinned at (0, 0); pre-audio text interpolates once audio arrives. */
+        /* Keep anchor 0 pinned at (0, 0). */
     } else if (cur_a == last->audio_ms) {
         last->w_text = cum;
     } else if (cur_a > last->audio_ms) {
@@ -314,6 +309,8 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
     if (a->spoken_chars > count) {
         a->spoken_chars = count;
     }
+
+    maybe_update_session_rate(a);
 }
 
 size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t dt_ms)
@@ -340,30 +337,41 @@ size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t d
         return a->spoken_chars;
     }
 
-    float w_interp = interpolate_anchors(a, p);
-    float w_target = w_interp;
+    /* 1. Primary estimate: session-adapted weighted speech rate * played_ms.
+     *    Arrived text is strictly an upper bound; arrival anchors never drag backward. */
+    float rate = a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+    float w_est = rate * ((float)p * 0.001f);
+    float w_target = w_est;
 
-    /* Smooth end-of-run convergence to (P / T) * W_full once response.audio.done arrives */
+    /* 2. End-of-run correction after response.audio.done:
+     *    When both T and full text are known, smoothly converge to (P / T) * W_full.
+     *    If audio.done arrived before output.transcript.done, never let partial W_arrived
+     *    pull w_target below w_est (only take max so end reaches W_arrived as P -> T). */
     if (a->audio_done) {
         if (a->total_audio_ms > 0) {
             float ratio = (float)p / (float)a->total_audio_ms;
             if (ratio > 1.0f) ratio = 1.0f;
             float w_end = ratio * a->total_w;
 
-            uint32_t p0 = a->has_played_at_audio_done ? a->played_at_audio_done_ms : 0U;
-            float alpha = 1.0f;
-            if (a->total_audio_ms > p0) {
-                float blend_win = (float)(a->total_audio_ms - p0);
-                if (blend_win > ALIGN_BLEND_WIN_MS) blend_win = ALIGN_BLEND_WIN_MS;
-                alpha = (p > p0) ? ((float)(p - p0) / blend_win) : 0.0f;
-                if (alpha > 1.0f) alpha = 1.0f;
+            if (a->text_done) {
+                uint32_t p0 = a->has_played_at_audio_done ? a->played_at_audio_done_ms : 0U;
+                float alpha = 1.0f;
+                if (a->total_audio_ms > p0) {
+                    float blend_win = (float)(a->total_audio_ms - p0);
+                    if (blend_win > ALIGN_BLEND_WIN_MS) blend_win = ALIGN_BLEND_WIN_MS;
+                    alpha = (p > p0) ? ((float)(p - p0) / blend_win) : 0.0f;
+                    if (alpha > 1.0f) alpha = 1.0f;
+                }
+                w_target = (1.0f - alpha) * w_est + alpha * w_end;
+            } else {
+                w_target = (w_est > w_end) ? w_est : w_end;
             }
-            w_target = (1.0f - alpha) * w_interp + alpha * w_end;
         } else {
             w_target = a->total_w;
         }
     }
 
+    /* Hard upper bound: never exceed arrived text */
     if (w_target > a->total_w) {
         w_target = a->total_w;
     }

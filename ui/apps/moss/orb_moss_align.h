@@ -12,17 +12,31 @@ extern "C" {
  * @file orb_moss_align.h
  * @brief Pure-C speech-to-subtitle alignment for MOSS Live output.
  *
- * MOSS Live streams `output.transcript.updated` snapshots alongside downlink
- * 16 kHz PCM chunks without per-character timestamps. This module records
- * `(A_recv_ms, W_text)` anchors as text arrives, interpolates weighted character
- * progress against the hardware/SDL speaker's played sample clock, smoothly
- * blends to `P / T * W_full` after `response.audio.done`, rate-limits bursts,
- * pauses on buffer underrun, and freezes cleanly on barge-in or tap interrupt.
+ * MOSS Live streams `output.transcript.updated` snapshots ~0.5-1.0 s behind
+ * downlink audio generation, without per-character timestamps. To avoid the
+ * systematic ~1 s lag of raw arrival-time anchors, the primary position estimate
+ * is driven by session-adapted weighted speech rate:
+ *
+ *     w_est = rate_wps * (played_ms / 1000)
+ *
+ * Initial `rate_wps` defaults to `5.15` weighted chars/sec (~4.60 raw Chinese
+ * chars/sec * ~1.12 average punctuation pause factor, the empirical mean across
+ * 3 real MOSS Live long replies: 4.98, 5.18, and 5.29 w/s), and is EMA-updated
+ * after each completed run using `W_full / T`. Arrived text serves as a strict
+ * upper bound (anchors are kept as auxiliary metadata only and never drag the
+ * estimate backward). Once `response.audio.done` and final text arrive, position
+ * smoothly converges to `(played_ms / T) * W_full` while staying monotonic and
+ * rate-limited (<= 8 w/s).
  */
 
-#define ORB_MOSS_ALIGN_MAX_ANCHORS   128U
-#define ORB_MOSS_ALIGN_MAX_CHARS     256U
-#define ORB_MOSS_ALIGN_MAX_RATE_WPS  8.0f
+#define ORB_MOSS_ALIGN_MAX_ANCHORS         128U
+#define ORB_MOSS_ALIGN_MAX_CHARS           256U
+#define ORB_MOSS_ALIGN_DEFAULT_RATE_WPS    5.15f  /* ~4.60 raw chars/s * 1.12 punct weight */
+#define ORB_MOSS_ALIGN_MIN_RATE_WPS        2.5f
+#define ORB_MOSS_ALIGN_MAX_EST_RATE_WPS    7.5f
+#define ORB_MOSS_ALIGN_RATE_EMA_ALPHA      0.35f
+#define ORB_MOSS_ALIGN_MIN_RATE_SAMPLE_MS  1500U
+#define ORB_MOSS_ALIGN_MAX_RATE_WPS        8.0f
 
 typedef struct {
     uint32_t audio_ms;
@@ -30,10 +44,16 @@ typedef struct {
 } orb_moss_align_anchor_t;
 
 typedef struct {
+    /* Session-persistent EMA weighted speech rate (preserved across runs, reset on disconnect). */
+    float    rate_wps;
+    bool     rate_inited;
+
+    /* Per-run state. */
     bool     active;
     bool     audio_done;
     bool     text_done;
     bool     frozen;
+    bool     rate_updated_for_run;
     char     run_id[80];
 
     /* Cumulative weighted lengths per UTF-8 codepoint:
@@ -42,7 +62,7 @@ typedef struct {
     size_t   char_count;
     float    total_w;
 
-    /* Anchors: (received audio ms, weighted text length at receipt). */
+    /* Auxiliary audio-text arrival anchors: (received audio ms, weighted text length). */
     orb_moss_align_anchor_t anchors[ORB_MOSS_ALIGN_MAX_ANCHORS];
     size_t   anchor_count;
 
@@ -58,10 +78,10 @@ typedef struct {
     size_t   spoken_chars;
 } orb_moss_align_t;
 
-/** Clear all state and anchors (disconnect, session stop, etc.). */
+/** Clear all state, anchors, and reset session speech rate to default (disconnect/session stop). */
 void orb_moss_align_reset(orb_moss_align_t *a);
 
-/** Begin tracking a new run (resets any prior run's anchors). */
+/** Begin tracking a new run within the current session (preserves EMA `rate_wps`). */
 void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id);
 
 /** Record receipt of a downlink audio chunk (`duration_ms`) for `run_id`. */
@@ -93,6 +113,9 @@ size_t orb_moss_align_freeze(orb_moss_align_t *a, const char *run_id, uint32_t p
  */
 size_t orb_moss_align_on_interrupted_text(orb_moss_align_t *a, const char *run_id,
                                           const char *interrupted_text);
+
+/** Query current session-adapted weighted speech rate (weighted chars/sec). */
+float orb_moss_align_get_rate_wps(const orb_moss_align_t *a);
 
 /** Return speech-duration weight for a single Unicode codepoint. */
 float orb_moss_align_codepoint_weight(uint32_t cp);

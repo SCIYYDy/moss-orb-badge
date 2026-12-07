@@ -2334,6 +2334,7 @@ static void tick_align_progress(uint64_t now_ms)
     uint32_t recv_ms       = 0;
     size_t   spoken        = 0;
     size_t   total_chars   = 0;
+    float    rate_wps      = ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
     bool     audio_done    = false;
 
     lock_play();
@@ -2345,6 +2346,7 @@ static void tick_align_progress(uint64_t now_ms)
         spoken        = orb_moss_align_update(al, run_played_ms, dt_ms);
         total_chars   = al->char_count;
         recv_ms       = al->recv_audio_ms;
+        rate_wps      = orb_moss_align_get_rate_wps(al);
         audio_done    = al->audio_done;
 
         snprintf(s_ml.scratch->worker_align_run_id,
@@ -2376,10 +2378,10 @@ static void tick_align_progress(uint64_t now_ms)
                              s_ml.scratch->worker_align_run_id, spoken);
     }
     if (do_log) {
-        MOSS_LOGI("t=+%ums align run=%.12s played=%ums recv=%ums spoken=%zu/%zu done=%d",
+        MOSS_LOGI("t=+%ums align run=%.12s played=%ums recv=%ums spoken=%zu/%zu rate=%.2f done=%d",
                   session_rel_ms(), s_ml.scratch->worker_align_run_id,
                   (unsigned)run_played_ms, (unsigned)recv_ms,
-                  spoken, total_chars, audio_done ? 1 : 0);
+                  spoken, total_chars, (double)rate_wps, audio_done ? 1 : 0);
     }
 }
 
