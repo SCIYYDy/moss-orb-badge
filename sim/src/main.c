@@ -571,6 +571,74 @@ static bool check_script_assert_rect_non_black(const char *args, int line_no)
     return true;
 }
 
+static int rgb565_luma(uint16_t p)
+{
+    uint8_t r5 = (uint8_t)((p >> 11) & 0x1F);
+    uint8_t g6 = (uint8_t)((p >> 5)  & 0x3F);
+    uint8_t b5 = (uint8_t)( p        & 0x1F);
+    uint8_t r = (uint8_t)((r5 << 3) | (r5 >> 2));
+    uint8_t g = (uint8_t)((g6 << 2) | (g6 >> 4));
+    uint8_t b = (uint8_t)((b5 << 3) | (b5 >> 2));
+    return (int)((77U * (uint32_t)r + 150U * (uint32_t)g + 29U * (uint32_t)b) >> 8);
+}
+
+static bool check_script_assert_rect_left_fade(const char *args, int line_no)
+{
+    int x = 0, y = 0, h = 0, edge_w = 0, body_ofs = 0, body_w = 0;
+    int min_edge_lit = 0, max_edge_luma = 0, min_body_luma = 0;
+    int cnt = sscanf(args, "%d %d %d %d %d %d %d %d %d",
+                     &x, &y, &h, &edge_w, &body_ofs, &body_w,
+                     &min_edge_lit, &max_edge_luma, &min_body_luma);
+    if (cnt != 9 || h <= 0 || edge_w < 4 || body_ofs < edge_w || body_w <= 0 ||
+        min_edge_lit < 1 || max_edge_luma < 0 || min_body_luma < 1) {
+        fprintf(stderr, "orb_sim: line %d invalid args for 'assert_rect_left_fade'\n", line_no);
+        return false;
+    }
+
+    sim_live_lvgl_lock(UINT32_MAX);
+    lv_refr_now(NULL);
+    sim_live_lvgl_unlock();
+
+    int y0 = (y < 0) ? 0 : y;
+    int y1 = (y + h > SIM_H) ? SIM_H : (y + h);
+    int ex0 = (x < 0) ? 0 : x;
+    int ex1 = (x + edge_w > SIM_W) ? SIM_W : (x + edge_w);
+    int tip1 = (x + 4 > ex1) ? ex1 : (x + 4);
+    int bx0 = (x + body_ofs < 0) ? 0 : (x + body_ofs);
+    int bx1 = (x + body_ofs + body_w > SIM_W) ? SIM_W : (x + body_ofs + body_w);
+
+    int col0_max = 0, tip_max = 0, edge_max = 0, edge_lit = 0;
+    int body_max = 0, body_lit = 0;
+
+    for (int py = y0; py < y1; py++) {
+        for (int px = ex0; px < ex1; px++) {
+            int luma = rgb565_luma(s_panel_fb[py * SIM_W + px]);
+            if (luma > 0) edge_lit++;
+            if (luma > edge_max) edge_max = luma;
+            if (px < tip1 && luma > tip_max) tip_max = luma;
+            if (px == ex0 && luma > col0_max) col0_max = luma;
+        }
+        for (int px = bx0; px < bx1; px++) {
+            int luma = rgb565_luma(s_panel_fb[py * SIM_W + px]);
+            if (luma > 0) body_lit++;
+            if (luma > body_max) body_max = luma;
+        }
+    }
+
+    if (edge_lit < min_edge_lit || col0_max > 16 || tip_max > 24 ||
+        edge_max > max_edge_luma || body_max < min_body_luma ||
+        body_lit < 20 || edge_max * 2 >= body_max) {
+        fprintf(stderr,
+                "orb_sim: line %d assert_rect_left_fade (%d,%d h=%d) failed: "
+                "col0_max=%d tip_max=%d edge_max=%d(<=%d) edge_lit=%d(>=%d) "
+                "body_max=%d(>=%d) body_lit=%d\n",
+                line_no, x, y, h, col0_max, tip_max, edge_max, max_edge_luma,
+                edge_lit, min_edge_lit, body_max, min_body_luma, body_lit);
+        return false;
+    }
+    return true;
+}
+
 static int run_headless_script(const char *script_path, const char *out_dir,
                                bool live_mode, uint16_t web_port)
 {
@@ -772,6 +840,11 @@ static int run_headless_script(const char *script_path, const char *out_dir,
             }
         } else if (strcmp(cmd, "assert_rect_non_black") == 0) {
             if (!check_script_assert_rect_non_black(args, line_no)) {
+                fclose(fp);
+                return 1;
+            }
+        } else if (strcmp(cmd, "assert_rect_left_fade") == 0) {
+            if (!check_script_assert_rect_left_fade(args, line_no)) {
                 fclose(fp);
                 return 1;
             }

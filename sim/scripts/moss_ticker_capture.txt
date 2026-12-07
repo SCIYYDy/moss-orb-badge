@@ -33,6 +33,7 @@ assert_app moss
 assert_state awake non_black
 assert_moss_sub user vis=22 vis_gt_saved x<0 x_lt_saved fade>0 opa>0 prefix=小圆，今天心情超好，能不能讲一个 save
 assert_rect_non_black 75 326 316 28 20
+assert_rect_left_fade 75 326 26 8 24 80 15 64 120
 shot 02_user_input_mid.png
 
 wait 800
@@ -40,6 +41,7 @@ assert_app moss
 assert_state awake non_black
 assert_moss_sub user vis=35 vis_gt_saved x<0 x_lt_saved fade>0 opa>0 prefix=小圆，今天心情超好，能不能讲一个关于宇宙星辰
 assert_rect_non_black 75 326 316 28 20
+assert_rect_left_fade 75 326 26 8 24 80 15 64 120
 shot 03_user_input_long.png
 
 # Advance into Step 5 (91-char long MOSS reply starting at t=8400 ms, ~4.5 chars/s)
@@ -73,10 +75,12 @@ shot 09_bot_reply_06.png
 
 wait 300
 assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 save
+assert_rect_left_fade 95 360 26 8 24 80 15 64 150
 shot 10_bot_reply_07.png
 
 wait 300
 assert_moss_sub bot vis_gt_saved vis_lt_total x<0 x_lt_saved fade>0 frozen=0 opa>0 save
+assert_rect_left_fade 95 360 26 8 24 80 15 64 150
 shot 11_bot_reply_08.png
 
 wait 300
@@ -98,6 +102,7 @@ assert_app moss
 assert_state awake non_black
 assert_moss_sub bot frozen=1 vis>=18 vis_lt_total opa>0 prefix=好呀！那我就讲一个暖心的小故事吧。 save
 assert_rect_non_black 95 360 276 28 20
+assert_rect_left_fade 95 360 26 8 24 80 15 64 150
 shot 14_interrupt_freeze.png
 
 # Hold for another 500 ms after interrupt: frozen prefix MUST stay bit-for-bit identical

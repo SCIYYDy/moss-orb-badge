@@ -384,12 +384,14 @@
    - **会话内 EMA 自适应**：仅当本轮**文本完整、音频下发完成且本地实际播完**（`audio_done && text_done && playback_completed`），且**未被中途打断（`!frozen`）、未发生下行暂存丢块（`!audio_dropped`）**，且总音频 `>= 1,500 ms`、总加权字 `>= 4.0`（避免 `"嗯"` 等短附和干扰）时，才以真实值 `W_full / T` 按 `alpha = 0.35` 更新跨轮 EMA（夹持在 `[2.5, 7.5]` 加权字/秒）；不会在仅收到 `response.audio.done` 时提前学习。断线或退出会话时复位默认初值。
 3. **统一快照与容量对齐**：对齐层容量为 **`ORB_MOSS_ALIGN_MAX_CHARS = 511`**（覆盖 `orb_moss_ticker` 512 B 缓冲区的全部合法 UTF-8 码点，彻底消除 256 码点后尾文永不显示的问题）。清洗入口 `orb_moss_sanitize_subtitle()` 统一去除 emoji、将 `\r`/`\n` 归一为空格、并在缓冲区满时严格按 UTF-8 边界截停，保证对齐层与显示层始终消费同一份快照。已到达文本加权长度 `W_arrived` 仅作为严格上界（`w_target <= W_arrived`），不再维护已废弃的到达锚点数组。按 `cum_w[i - 1] < cur_w` 映射回 UTF-8 字符下标，使屏上最新出现的字即为正在说出的字。
 4. **`response.audio.done` 校正与丢块保护**：下行音频时长严格按实际写入 512 KiB 暂存环的样本数累计，发生溢出丢块时标记 `audio_dropped = true`（不计入丢弃时长且该轮不参与 EMA 学习）。收到 `response.audio.done` 后锁定总时长 `T = recv_audio_ms`；当全文也到达（`text_done`）时，在剩余播放窗口（上限 `1,000 ms`）内平滑过渡到 `(P / T) * W_full`（若 `audio.done` 早于 `output.transcript.done`，取 `max(w_est, (P / T) * W_arrived)` 避免未齐文本反向拉低位置），全程只进不退且限速。
-5. **事件拆分、跨线程仲裁与打断语义**：
-   - MOSS 行字幕拆分为显式事件：`START(run_seq, run_id, progressive)`、`TEXT(run_seq, text, is_final)`、`PROGRESS(run_seq, spoken_chars)`、`FREEZE(run_seq, frozen_chars)`、`CLEAR`；在同一 `play_mu` 临界区内取 `(pub_gen, conn_gen, run_seq)`，LVGL 消费端拒收过期会话/连接/轮次及冻结后的普通进度，只有 `START` 能建立新字幕槽；`CLEAR` / `START` / `TEXT` / `FREEZE` / `PROGRESS` 通过可重试发布邮箱投递，仅在入队成功后更新已投递标记。
-   - `svc_live` 将 `output.transcript.*` 的 `data.run_id` 与 `response.ended` 透传给上层：早于 `response.audio.started` 到达的文本按 `run_id` 暂存并在同轮 `audio.started` 时无缝绑定；确认无音频的纯文本回复（收到 `response.ended` 或 `output.transcript.done` 350 ms 宽限超时）直接整句显示；打断过滤按 `run_id` 隔离，不会误吞下一轮纯文本。
+5. **单通道合并快照、应用后确认与打断/停会语义**：
+   - 用户行与 MOSS 行字幕的所有状态变化（`CLEAR`、`USER_TEXT`、`START`、`TEXT`、`PROGRESS`、`FREEZE`）收敛至后端单一 PSRAM 快照邮箱（`moss_sub_snapshot_t`，受 `play_mu` 保护），携带 `(gen, conn_gen, clear_seq, user_rev, bot_run_seq, bot_text_rev, bot_progress_rev, bot_freeze_rev)` 与严格单调 `uint64_t pub_ver`。任一变化只递增 `pub_ver`；发布时仅排入单个 LVGL 回调（`cb_pending` 去重），由 LVGL 线程读取最新快照按固定顺序 `CLEAR → USER → START → TEXT → FREEZE/PROGRESS` 原子应用，规避 LVGL 9.5 `lv_async_call`（`lv_timer_create` 头插）LIFO 倒序丢字，且无需逐次堆分配、不发生事件队列溢出。
+   - **应用后确认（apply-after-ack）**：`applied_ver` 仅在 LVGL 回调实际完成 UI 推送后回写，不再以「排队成功」为确认；若 `orb_live_async_call` 失败，保持 `pub_ver > applied_ver` 由工作线程自动重试。旧 `pub_ver` 不可覆盖新版本；同轮仅文本修订缩短（`set_subtitle` 同步钳位）或显式 `FREEZE` 才允许下修可见字数。
+   - `svc_live` 将 `output.transcript.*` 的 `data.run_id` 与 `response.ended` 透传给上层：早于 `response.audio.started` 到达的文本按 `run_id` 保守暂存（暂不提前直显，避免慢到语音在起播前泄字），附 `5 s` 无更新有效期（`MOSS_STAGED_TEXT_TTL_MS = 5000 ms`），到期无音频绑定且无显式终态即丢弃；仅在显式非取消 `response.ended` 且无音频时才确认纯文本直显；慢到的同轮 `audio.started` 始终恢复播放对齐与打断截断；打断过滤按 `run_id` 隔离，不会误吞下一轮纯文本。
+   - **断线与显式停会清理**：连接截止代数 `conn_gen`（`play_mu`）为唯一真源，与字幕 `CLEAR` 请求在同一临界区内原子更新；显式停会（含息屏休眠 `moss_on_power_sleep`、60 s 空闲断开）在 LVGL 入口同步清两行，同时后端先推进 `active_gen` 再断开 WS 并以新 `(session_gen, conn_gen)` 可靠交付清理。
    - 清洗后为空的快照（如纯 emoji）仅清当前可见文字，保留 run 身份与进度上限；会话/轮次清理走显式 `CLEAR` 入口。
    - 收到 `response.audio.stop` 或点脸打断时以 `orb_audio_play_flush()` 样本精确冻结位置；`response.interrupted` 缺少或为非字符串 `text` 时传 `NULL`（保留冻结字数，不裁到 0），仅在存在有效非空校正前缀时作只下修不前进的裁切。
-6. **内存与栈预算**：`orb_moss_align_t`、发布邮箱与 `align_clean_buf[512]` 均置于 PSRAM 分配的 `moss_live_scratch_t` 中，受 `play_mu` 非嵌套保护，跨线程 UI 异步消息按类型分配紧凑结构（不再每条分配 556 B 统一结构），不占用静态片内 DRAM `.bss` 与 `6 KiB` 工作任务栈。
+6. **内存与栈预算**：`orb_moss_align_t`、单通道快照邮箱（`sub_state` + LVGL 专用副本 `sub_ui_copy`）与 `align_clean_buf[512]` 均置于 PSRAM 分配的 `moss_live_scratch_t` 中，受 `play_mu` 非嵌套保护，字幕更新零堆分配，其余状态/表情/音量消息按类型紧凑分配，不占用静态片内 DRAM `.bss` 与 `6 KiB` 工作任务栈。
 
 ### 11.2 单行跟随滚动控件与左边缘 24 px 渐隐选型 (`ui/apps/moss/orb_moss_ticker.c/.h`)
 
