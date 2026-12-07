@@ -447,3 +447,29 @@ target_sources(test_moss_duplex PRIVATE
 
 # P3 review fixes: link subtitle sanitizer into test_moss_align for B4 UTF-8 boundary tests
 target_sources(test_moss_align PRIVATE ../ui/apps/moss/orb_moss_subtitle.c)
+
+# P3 review fixes: real LVGL UI + Ticker + Align regression tests (B1-UI, B3, B4, scroll/fade)
+add_executable(test_moss_subtitle_ui
+    tests/test_moss_subtitle_ui.c
+    ../ui/apps/orb_app_moss.c
+    ../ui/apps/moss/orb_moss_ticker.c
+    ../ui/apps/moss/orb_moss_subtitle.c
+    ../ui/apps/moss/orb_moss_align.c
+    ../ui/fonts/orb_fonts.c
+    ../ui/orb_theme.c
+)
+target_include_directories(test_moss_subtitle_ui PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_moss_subtitle_ui PRIVATE lvgl m)
+target_compile_definitions(test_moss_subtitle_ui PRIVATE ORB_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_moss_subtitle_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME moss_subtitle_ui COMMAND test_moss_subtitle_ui WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    moss_subtitle_ui
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)
