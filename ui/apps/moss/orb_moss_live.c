@@ -46,6 +46,7 @@ static const char *TAG = "orb_moss_live";
 #define MOSS_ALIGN_LOG_INTERVAL_MS  500U
 #define MOSS_SUB_TEXT_CAP           512U
 #define MOSS_MAX_RETIRED_RUNS       8U
+#define MOSS_STAGED_TEXT_TTL_MS     5000U
 
 _Static_assert(MOSS_SUB_TEXT_CAP == ORB_MOSS_ALIGN_MAX_CHARS + 1U,
                "MOSS_SUB_TEXT_CAP must cover ORB_MOSS_ALIGN_MAX_CHARS + NUL");
@@ -180,7 +181,7 @@ typedef struct {
     char     run_id[80];
     char     turn_id[32];
     bool     is_final;
-    uint64_t final_ms;
+    uint64_t updated_ms;
     size_t   clean_len;
     char     clean_text[MOSS_SUB_TEXT_CAP];
 } moss_staged_text_run_t;
@@ -208,6 +209,7 @@ typedef struct {
     char                   retired_runs[MOSS_MAX_RETIRED_RUNS][80];
     size_t                 retired_runs_pos;
     char                   ended_no_audio_run_id[80];
+    uint64_t               ended_no_audio_ms;
 
     /* Emotion fallback evaluation buffers (serialized by fb_mu) */
     char                fb_bot_copy[384];
@@ -814,6 +816,22 @@ static bool staged_matches_locked(const char *run_id, const char *turn_id)
     return ((!run_id || !run_id[0]) && (!turn_id || !turn_id[0]));
 }
 
+static void expire_staged_text_if_stale_locked(uint64_t now_ms)
+{
+    if (!s_ml.scratch) return;
+    moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+    if (st->valid && now_ms >= st->updated_ms &&
+        (now_ms - st->updated_ms) >= MOSS_STAGED_TEXT_TTL_MS) {
+        memset(st, 0, sizeof(*st));
+    }
+    if (s_ml.scratch->ended_no_audio_run_id[0] != '\0' &&
+        now_ms >= s_ml.scratch->ended_no_audio_ms &&
+        (now_ms - s_ml.scratch->ended_no_audio_ms) >= MOSS_STAGED_TEXT_TTL_MS) {
+        s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+        s_ml.scratch->ended_no_audio_ms = 0;
+    }
+}
+
 static void reset_run_tracking_locked(void)
 {
     s_ml.active_run_seq        = 0;
@@ -830,6 +848,7 @@ static void reset_run_tracking_locked(void)
         memset(s_ml.scratch->retired_runs, 0, sizeof(s_ml.scratch->retired_runs));
         s_ml.scratch->retired_runs_pos = 0;
         s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+        s_ml.scratch->ended_no_audio_ms = 0;
     }
 }
 
@@ -1945,7 +1964,9 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
     const char *tid = turn_id ? turn_id : "";
     const char *knd = (kind && kind[0]) ? kind : "speech";
 
+    uint64_t now_ms = orb_net_now_ms();
     lock_play();
+    expire_staged_text_if_stale_locked(now_ms);
     bool already_direct_same_run = (s_ml.active_run_id[0] != '\0' && rid[0] != '\0' &&
                                     strcmp(s_ml.active_run_id, rid) == 0 &&
                                     !s_ml.active_run_has_audio);
@@ -2000,6 +2021,7 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
         }
         if (rid[0] && strcmp(s_ml.scratch->ended_no_audio_run_id, rid) == 0) {
             s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+            s_ml.scratch->ended_no_audio_ms = 0;
         }
     }
     uint32_t pub_gen  = s_ml.pub_gen;
@@ -2300,7 +2322,9 @@ static void on_live_response_ended(const char *run_id, const char *turn_id,
                         strcmp(status, "interrupted") == 0 ||
                         strcmp(status, "failed") == 0));
 
+    uint64_t now_ms = orb_net_now_ms();
     lock_play();
+    expire_staged_text_if_stale_locked(now_ms);
     if (s_ml.scratch && !is_run_stopped_locked(rid, tid) && !is_run_retired_locked(rid)) {
         if (is_aborted) {
             if (staged_matches_locked(rid, tid)) {
@@ -2308,6 +2332,7 @@ static void on_live_response_ended(const char *run_id, const char *turn_id,
             }
             if (rid[0] && strcmp(s_ml.scratch->ended_no_audio_run_id, rid) == 0) {
                 s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+                s_ml.scratch->ended_no_audio_ms = 0;
             }
         } else if (staged_matches_locked(rid, tid)) {
             /* Server ended this run without response.audio.started -> confirmed text-only reply */
@@ -2317,6 +2342,7 @@ static void on_live_response_ended(const char *run_id, const char *turn_id,
             /* response.ended arrived before trailing output.transcript.done for a text-only run */
             snprintf(s_ml.scratch->ended_no_audio_run_id,
                      sizeof(s_ml.scratch->ended_no_audio_run_id), "%s", rid);
+            s_ml.scratch->ended_no_audio_ms = now_ms;
         }
     }
     unlock_play();
@@ -2420,7 +2446,9 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
 
     if (is_bot) {
         bool flush_bot = false;
+        uint64_t now_ms = orb_net_now_ms();
         lock_play();
+        expire_staged_text_if_stale_locked(now_ms);
         if (s_ml.scratch && !is_run_stopped_locked(rid, tid) && !is_run_retired_locked(rid)) {
             size_t clen = orb_moss_sanitize_subtitle(text,
                                                      s_ml.scratch->align_clean_buf,
@@ -2453,8 +2481,9 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
                 }
             } else {
                 /* Text arrived before response.audio.started (or belongs to a text-only reply).
-                 * Stage by run_id so same-run audio.started binds sample origin without wiping text,
-                 * while response.ended (or grace timeout) promotes confirmed no-audio replies directly. */
+                 * Stage by run_id conservatively (hidden) with a 5s TTL: same-run audio.started
+                 * binds playback alignment; explicit response.ended promotes text-only directly;
+                 * abandoned snapshots expire and are discarded rather than promoted. */
                 moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
                 if (st->valid && !staged_matches_locked(rid, tid)) {
                     if (st->run_id[0]) {
@@ -2466,18 +2495,17 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
                 st->valid = true;
                 snprintf(st->run_id, sizeof(st->run_id), "%s", rid);
                 snprintf(st->turn_id, sizeof(st->turn_id), "%s", tid);
-                st->is_final  = is_final;
-                st->clean_len = clen;
+                st->is_final   = is_final;
+                st->updated_ms = now_ms;
+                st->clean_len  = clen;
                 if (clen > 0) {
                     memcpy(st->clean_text, s_ml.scratch->align_clean_buf, clen);
                 }
                 st->clean_text[clen] = '\0';
-                if (is_final) {
-                    st->final_ms = orb_net_now_ms();
-                }
 
                 if (rid[0] && strcmp(s_ml.scratch->ended_no_audio_run_id, rid) == 0) {
                     s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+                    s_ml.scratch->ended_no_audio_ms = 0;
                     promote_staged_text_to_direct_locked();
                     flush_bot = true;
                 }
@@ -3020,6 +3048,7 @@ static void tick_align_progress(uint64_t now_ms)
     bool     audio_done    = false;
 
     lock_play();
+    expire_staged_text_if_stale_locked(now_ms);
     orb_moss_align_t *al = &s_ml.scratch->align;
     if (al->active && !al->frozen && al->audio_started) {
         uint64_t run_samples = (played_now > s_ml.run_start_sample)
@@ -3453,6 +3482,11 @@ size_t orb_moss_live_test_align_char_count(void)
 bool orb_moss_live_test_align_active(void)
 {
     return s_ml.scratch ? s_ml.scratch->align.active : false;
+}
+
+bool orb_moss_live_test_staged_valid(void)
+{
+    return s_ml.scratch ? s_ml.scratch->staged_text.valid : false;
 }
 
 float orb_moss_live_test_align_rate_wps(void)

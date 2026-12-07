@@ -36,6 +36,7 @@ void orb_moss_live_test_inject_audio_done(const char *run_id, const char *turn_i
 void orb_moss_live_test_tick_align(uint64_t now_ms);
 size_t orb_moss_live_test_align_char_count(void);
 bool orb_moss_live_test_align_active(void);
+bool orb_moss_live_test_staged_valid(void);
 float orb_moss_live_test_align_rate_wps(void);
 uint32_t orb_moss_live_test_align_recv_ms(void);
 bool orb_moss_live_test_align_audio_dropped(void);
@@ -1586,6 +1587,73 @@ static void test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_tr
     ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 2);
 }
 
+static void test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
+
+    /* 1. Lone non-final staged partial stays alive while actively updated (< 5s),
+     *    then expires and is discarded after 5s of inactivity (NOT promoted to direct text). */
+    orb_moss_live_test_inject_output_transcript("run-ttl-1", "1", "过期的中间", false);
+    ORB_TEST_CHECK(orb_moss_live_test_staged_valid());
+
+    s_now_ms += 3000;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_CHECK(orb_moss_live_test_staged_valid());
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+
+    /* Refreshing staged partial resets the 5s TTL window */
+    orb_moss_live_test_inject_output_transcript("run-ttl-1", "1", "过期的中间结果", false);
+    s_now_ms += 3000;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_CHECK(orb_moss_live_test_staged_valid());
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+
+    /* 5s without update or audio binding -> expired & discarded (never shown as direct text) */
+    s_now_ms += 5000;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_CHECK(!orb_moss_live_test_staged_valid());
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 0);
+
+    /* Even if same run_id starts audio 10s later, expired partial MUST NOT pollute it */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-ttl-1", "1", "speech");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_char_count(), 0);
+    ORB_TEST_EQ_STR(s_last_bot_text, "");
+
+    /* 2. Orphan final transcript without audio.started or response.ended ALSO expires at 5s
+     *    without being misclassified as a confirmed text-only reply (even without prior tick). */
+    int starts_before = s_bot_start_count;
+    int texts_before  = s_bot_text_pushes;
+    orb_moss_live_test_inject_output_transcript("run-ttl-final", "2", "无终态孤立终稿", true);
+    ORB_TEST_CHECK(orb_moss_live_test_staged_valid());
+    s_now_ms += 6000;
+    /* Direct response.ended after TTL expiry MUST NOT resurrect expired text */
+    orb_moss_live_test_inject_response_ended("run-ttl-final", "2", "completed");
+    drain_async_all();
+    ORB_TEST_CHECK(!orb_moss_live_test_staged_valid());
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, texts_before);
+
+    /* 3. Contrast: explicit response.ended within TTL IS a valid text-only terminal state */
+    orb_moss_live_test_inject_output_transcript("run-ttl-ok", "3", "明确纯文本", true);
+    s_now_ms += 1000;
+    orb_moss_live_test_inject_response_ended("run-ttl-ok", "3", "completed");
+    drain_async_all();
+    ORB_TEST_CHECK(!orb_moss_live_test_staged_valid());
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before + 1);
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_text, "明确纯文本");
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1603,5 +1671,6 @@ int main(void)
     ORB_TEST_RUN(test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same_frame);
     ORB_TEST_RUN(test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses);
     ORB_TEST_RUN(test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_truncates);
+    ORB_TEST_RUN(test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }
