@@ -369,4 +369,46 @@
 > - 改前（16 KB 上行环、`burst < 4`、16 ms 轮询、回调持 `live->mu`）：基线真打断场景 `SPEAKING` 期间 `sent=70,400 B (55 frames)`, `dropped=0 B`, `max_gap=96ms`（`READY` 期间 `max_gap=114ms`）；但客户端未处理 `input.speech.*`，在 `+11465ms input.speech.started` 到 `+12378ms response.audio.stop` 的 913 ms 期间界面无任何响应，且拒识后若 `input.transcript.done` 在 `SPEAKING` 期间到达会错误武装 10 s 看门狗。
 > - 改后（32 KB PSRAM 环、`burst < 32`、下行前后双排空、10 ms 轮询、缩窄 `live->mu` 锁域、仅 `READY` 武装看门狗）：`barge_in` 场景 `SPEAKING max_gap` 降至 `82 ms`（`READY max_gap` 降至 `99 ms`），真实实时线程（VPIO）`SPEAKING` 上行吞吐达 99.1% 实时率（`dropped=0 B`），且全部 3 类干扰音频在 `SPEAKING` 期间零误打断、零看门狗误触发。
 
+---
+
+## 11. MOSS 字幕单行跟随滚动与语音对齐（P3）
+
+### 11.1 输出语音对齐算法 (`ui/apps/moss/orb_moss_align.c/.h`)
+
+`moss-live-1.0` 不下发逐字时间戳，而是与下行 16 kHz PCM 音频块（每块带 `duration_ms`）大致同步推送 `output.transcript.updated` 累计文本快照。客户端利用板端/模拟器已有的精确播放样本时钟 `orb_audio_play_get_played_samples()` 实现逐字跟随：
+
+1. **按 `run_id` 记录锚点**：每收到同一 `run_id` 的文本快照，记录 `(A_recv_ms, W_text)` 锚点（同一 `A_recv_ms` 原地更新，保证时间轴严格递增；锚点上限 128 条，超限时保留首尾并对中间做 2× 抽稀）。
+2. **字符时长权重**：汉字 `1.0`；英文字母 `1/3`（每 3 字母 `1.0`）；数字每位 `0.6`；逗号/顿号/冒号/分号 `1.5`，句号/问号/叹号/省略号 `2.5`（模拟语流停顿）；空白 `0.0`；轻量括号/引号 `0.2`。
+3. **分段线性插值与正在说字符映射**：根据本轮已播放毫秒数 `P = (played_samples - run_start_sample) * 1000 / 16000` 在锚点表上二分查找并做分段线性插值得到加权位置 `w_interp`，再按 `cum_w[i - 1] < cur_w` 映射回 UTF-8 字符下标，使屏上最新出现的字即为正在说出的字。
+4. **`response.audio.done` 平滑收尾**：收到 `response.audio.done` 后锁定总音频时长 `T = recv_audio_ms`，在剩余播放窗口（上限 `1,000 ms`）内将 `w_interp` 与 `(P / T) * W_full` 做线性平滑过渡，单调不回退直至到达全文末尾。
+5. **硬约束**：位置单调不减（仅文本修订变短时同步裁切至当前长度）；推进速率上限 **`8.0` 加权字/秒**；永不超过已到达文本长度；播放欠载（`P` 停滞且未到 `audio.done` 结尾）时立即暂停推进。
+6. **打断冻结与校正**：收到 `response.audio.stop` 或用户点脸打断时，在 `flush_playback_and_enqueue_acks()` 内以 `orb_audio_play_flush()` 返回的精确样本数冻结对齐位置，忽略同一已停 `run_id` 迟到的 `output.transcript.updated`；收到 `response.interrupted.text` 时仅作上界校正（若比冻结位置更短则下修，**绝不跳到未说出内容**）。
+7. **内存与栈预算**：`orb_moss_align_t` 与 `align_clean_buf[512]` 均置于 PSRAM 分配的 `moss_live_scratch_t` 中，受 `play_mu` 非嵌套保护，不占用静态片内 DRAM `.bss` 与 `6 KiB` 工作任务栈。
+
+### 11.2 单行跟随滚动控件与左边缘 24 px 渐隐选型 (`ui/apps/moss/orb_moss_ticker.c/.h`)
+
+两行字幕（用户行 `y=326, w=316, #9EE7FF`；MOSS 行 `y=360, w=276, #FFFFFF`）共用 `orb_moss_ticker_t`，去掉 `LV_LABEL_LONG_DOT` 截断：
+
+- 文本宽度 `<=` 行宽时保持居中、不启用左渐隐；超过行宽时切换左对齐视窗，目标偏移 `target_x = 0.85 * W - text_w`（最新字停在行宽约 85% 处），右侧干净裁切不留省略号。
+- 水平平移采用指数缓动（`tau = 65 ms`，约 150–250 ms 追上），仅在可见文本、取整像素偏移、渐隐强度或透明度变化时调用 `lv_obj_invalidate(t->obj)`，严格只重绘该行区域。
+- **左边缘 24 px 渐隐选型（板上性能理由）**：
+  1. `firmware/sdkconfig.defaults` 关闭了 `LV_DRAW_SW_SUPPORT_RGB888`，而 LVGL 9.5 的水平渐变矩形（`LV_GRAD_DIR_HOR`）依赖 `RGB888` 混色，因此不可用；
+  2. 采用 `24 × 1` `ARGB8888` 常量表（`96 B` `.rodata`，`0 B` RAM）配合 `lv_draw_image(..., tile=1)` 覆盖左边缘 `24 × 26` 区域（仅 `624` 像素、1 个绘制任务 + 1 个 `lv_draw_label` 任务），比逐字 `lv_draw_letter`（15–20 个绘制任务）更省调度开销，且在 20 px 汉字跨边界时实现平滑逐像素溶解；
+  3. 两行左渐隐区距圆心最大半径分别为 `197.8 px`（用户行）与 `206.0 px`（MOSS 行），均严格位于纯黑 `#000000` 内区（环境光晕半径 `160 px` 之外、外圈光环内缘 `>= 213 px` 之内），与真透明遮罩在任意文字透明度下数学等价。
+
+### 11.3 模拟器 `--live --mic-file` 真实长回复跟随实测
+
+测试轮次 `run-df8fcdc5-1c1c-4efd-b687-40d2b8b942af`（107 字睡前小故事，下行 275 块 / `24,080 ms` 音频，全双工上行 0 丢帧）：
+
+- `t=+17256ms` `audio.started` → 每 500 ms 采样（节选）：
+  - `played=360ms, recv=1735ms, spoken=1/1`
+  - `played=3140ms, recv=5057ms, spoken=9/17`
+  - `played=5940ms, recv=7835ms, spoken=23/29`
+  - `played=12000ms, recv=13935ms, spoken=48/55`
+  - `played=17880ms, recv=19835ms, spoken=75/81`
+  - `played=22360ms, recv=24080ms, spoken=94/100 (audio.done)`
+  - `played=23800ms, recv=24080ms, spoken=104/105`
+  - `played=24080ms, recv=24080ms, spoken=107/107 (output.transcript.done 后 13 ms 收齐)`
+- **跟随误差分析**：全程严格单调、零超前已到文本、无跳段；因服务端 `output.transcript.updated` 相对音频生成存在约 `0.5–1.0 s` 滞后，锚点插值在句中保持约 `2–5` 字（`~0.5–1.0 s`）的保守偏置，既避免剧透未说出的字，又在 `audio.done` 后于末 1 秒内平滑收敛至 `107/107`（结束误差 `0` 字）。
+
 
