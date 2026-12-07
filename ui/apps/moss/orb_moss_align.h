@@ -20,28 +20,21 @@ extern "C" {
  *     w_est = rate_wps * (played_ms / 1000)
  *
  * Initial `rate_wps` defaults to `5.15` weighted chars/sec (~4.60 raw Chinese
- * chars/sec * ~1.12 average punctuation pause factor, the empirical mean across
- * 3 real MOSS Live long replies: 4.98, 5.18, and 5.29 w/s), and is EMA-updated
- * after each completed run using `W_full / T`. Arrived text serves as a strict
- * upper bound (anchors are kept as auxiliary metadata only and never drag the
- * estimate backward). Once `response.audio.done` and final text arrive, position
- * smoothly converges to `(played_ms / T) * W_full` while staying monotonic and
- * rate-limited (<= 8 w/s).
+ * chars/sec * ~1.12 average punctuation pause factor, grounded on real MOSS Live
+ * long replies: 5.29 and 4.98 w/s), and is EMA-updated after each naturally
+ * completed run using `W_full / T`. Arrived text serves as a strict upper bound.
+ * Once `response.audio.done` and final text arrive, position smoothly converges
+ * to `(played_ms / T) * W_full` while staying monotonic and rate-limited (<= 8 w/s).
  */
 
-#define ORB_MOSS_ALIGN_MAX_ANCHORS         128U
-#define ORB_MOSS_ALIGN_MAX_CHARS           256U
+/* Covers every valid UTF-8 codepoint that fits in ORB_MOSS_TICKER_TEXT_CAP (512 B => <= 511 codepoints). */
+#define ORB_MOSS_ALIGN_MAX_CHARS           511U
 #define ORB_MOSS_ALIGN_DEFAULT_RATE_WPS    5.15f  /* ~4.60 raw chars/s * 1.12 punct weight */
 #define ORB_MOSS_ALIGN_MIN_RATE_WPS        2.5f
 #define ORB_MOSS_ALIGN_MAX_EST_RATE_WPS    7.5f
 #define ORB_MOSS_ALIGN_RATE_EMA_ALPHA      0.35f
 #define ORB_MOSS_ALIGN_MIN_RATE_SAMPLE_MS  1500U
 #define ORB_MOSS_ALIGN_MAX_RATE_WPS        8.0f
-
-typedef struct {
-    uint32_t audio_ms;
-    float    w_text;
-} orb_moss_align_anchor_t;
 
 typedef struct {
     /* Session-persistent EMA weighted speech rate (preserved across runs, reset on disconnect). */
@@ -61,10 +54,6 @@ typedef struct {
     float    cum_w[ORB_MOSS_ALIGN_MAX_CHARS + 1U];
     size_t   char_count;
     float    total_w;
-
-    /* Auxiliary audio-text arrival anchors: (received audio ms, weighted text length). */
-    orb_moss_align_anchor_t anchors[ORB_MOSS_ALIGN_MAX_ANCHORS];
-    size_t   anchor_count;
 
     uint32_t recv_audio_ms;
     uint32_t total_audio_ms;

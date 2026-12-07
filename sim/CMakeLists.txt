@@ -444,3 +444,6 @@ target_sources(test_moss_duplex PRIVATE
     ../ui/apps/moss/orb_moss_align.c
     ../ui/apps/moss/orb_moss_subtitle.c
 )
+
+# P3 review fixes: link subtitle sanitizer into test_moss_align for B4 UTF-8 boundary tests
+target_sources(test_moss_align PRIVATE ../ui/apps/moss/orb_moss_subtitle.c)

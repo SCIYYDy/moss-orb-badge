@@ -218,14 +218,18 @@ static void consume_emoji_cluster_tail(const char **pp, bool *had_zwj)
     *pp = p;
 }
 
-static size_t append_bytes(char *dst, size_t dst_cap, size_t out_len,
-                           const char *src, size_t n)
+static bool append_bytes(char *dst, size_t dst_cap, size_t *out_len,
+                         const char *src, size_t n)
 {
-    if (n == 0 || out_len + n >= dst_cap) {
-        return out_len;
+    if (n == 0) {
+        return true;
     }
-    memcpy(dst + out_len, src, n);
-    return out_len + n;
+    if (*out_len + n >= dst_cap) {
+        return false;
+    }
+    memcpy(dst + *out_len, src, n);
+    *out_len += n;
+    return true;
 }
 
 size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
@@ -244,6 +248,13 @@ size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
         uint32_t cp = utf8_next(p, &next);
         if (cp == 0) break;
 
+        /* Drop malformed stray UTF-8 bytes so align & ticker always agree on codepoints */
+        if (cp == 0xFFFDU && (size_t)(next - p) == 1U) {
+            p = next;
+            stripped_any = true;
+            continue;
+        }
+
         /* 1. Keycap sequence: [0-9#*] + optional FE0F + 20E3 -> emit base ASCII char */
         if (is_keycap_base(cp)) {
             const char *q = next;
@@ -255,7 +266,9 @@ size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
             }
             if (c1 == 0x20E3U) {
                 char ch = (char)cp;
-                out_len = append_bytes(dst, dst_cap, out_len, &ch, 1);
+                if (!append_bytes(dst, dst_cap, &out_len, &ch, 1)) {
+                    break;
+                }
                 p = q2;
                 last_was_stripped = false;
                 continue;
@@ -284,7 +297,9 @@ size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
 
             const char *mapped = had_zwj ? NULL : map_emoji_to_supported_glyph(cp);
             if (mapped) {
-                out_len = append_bytes(dst, dst_cap, out_len, mapped, strlen(mapped));
+                if (!append_bytes(dst, dst_cap, &out_len, mapped, strlen(mapped))) {
+                    break;
+                }
                 last_was_stripped = false;
             } else {
                 stripped_any = true;
@@ -300,6 +315,11 @@ size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
             continue;
         }
 
+        /* Normalize CR/LF to single ASCII space (strictly single-line, matching ticker) */
+        if (cp == '\r' || cp == '\n') {
+            cp = ' ';
+        }
+
         /* 5. Collapse duplicate ASCII space left behind right after stripping an emoji */
         if (cp == ' ' && last_was_stripped) {
             if (out_len == 0 || dst[out_len - 1] == ' ') {
@@ -308,9 +328,18 @@ size_t orb_moss_sanitize_subtitle(const char *src, char *dst, size_t dst_cap)
             }
         }
 
-        /* 6. Normal character: copy original UTF-8 bytes verbatim; drop trailing VS15/VS16 */
-        size_t clen = (size_t)(next - p);
-        out_len = append_bytes(dst, dst_cap, out_len, p, clen);
+        /* 6. Normal character: copy UTF-8 bytes verbatim (or normalized space); stop cleanly at boundary */
+        if (cp == ' ') {
+            char sp = ' ';
+            if (!append_bytes(dst, dst_cap, &out_len, &sp, 1)) {
+                break;
+            }
+        } else {
+            size_t clen = (size_t)(next - p);
+            if (!append_bytes(dst, dst_cap, &out_len, p, clen)) {
+                break;
+            }
+        }
         p = next;
         last_was_stripped = false;
 

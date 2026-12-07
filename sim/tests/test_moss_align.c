@@ -1,5 +1,6 @@
 #include "orb_test.h"
 #include "apps/moss/orb_moss_align.h"
+#include "apps/moss/orb_moss_subtitle.h"
 
 #include <cJSON.h>
 #include <math.h>
@@ -398,11 +399,11 @@ static void test_run_switch_and_reset(void)
     (void)orb_moss_align_update(&align, 800U, 800U);
     ORB_TEST_CHECK(align.spoken_chars > 0);
 
-    /* Switching to run-2 clears old anchors & progress */
+    /* Switching to run-2 clears old progress & duration */
     orb_moss_align_start_run(&align, "run-2");
     ORB_TEST_EQ_INT(align.spoken_chars, 0);
     ORB_TEST_EQ_INT(align.char_count, 0);
-    ORB_TEST_EQ_INT(align.anchor_count, 1);
+    ORB_TEST_EQ_INT(align.recv_audio_ms, 0);
 
     /* Stale events from run-1 are ignored */
     orb_moss_align_on_audio_chunk(&align, "run-1", 500U);
@@ -600,6 +601,106 @@ static void test_session_rate_ema_update(void)
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
 }
 
+static void test_b4_align_covers_511_codepoints_and_utf8_boundary(void)
+{
+    /* 1. 260 ASCII characters (> old 256 limit, well within 511-byte ticker cap) */
+    char ascii260[261];
+    for (size_t i = 0; i < 260U; i++) {
+        ascii260[i] = (char)('a' + (i % 26U));
+    }
+    ascii260[260] = '\0';
+
+    char clean[ORB_MOSS_ALIGN_MAX_CHARS + 1U];
+    size_t clean_bytes = orb_moss_sanitize_subtitle(ascii260, clean, sizeof(clean));
+    ORB_TEST_EQ_INT(clean_bytes, 260);
+
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+    orb_moss_align_start_run(&align, "run-b4-260");
+    orb_moss_align_on_audio_chunk(&align, "run-b4-260", 20000U);
+    orb_moss_align_on_text(&align, "run-b4-260", clean, true);
+    orb_moss_align_on_audio_done(&align, "run-b4-260");
+    ORB_TEST_EQ_INT(align.char_count, 260);
+
+    size_t spoken = 0;
+    for (uint32_t t = 500; t <= 22000; t += 500) {
+        spoken = orb_moss_align_update(&align, t > 20000 ? 20000 : t, 500U);
+    }
+    ORB_TEST_EQ_INT(spoken, 260);
+
+    /* 2. Maximum 511 ASCII codepoints (exact ORB_MOSS_TICKER_TEXT_CAP - 1 boundary) */
+    char ascii550[551];
+    for (size_t i = 0; i < 550U; i++) {
+        ascii550[i] = (char)('A' + (i % 26U));
+    }
+    ascii550[550] = '\0';
+    clean_bytes = orb_moss_sanitize_subtitle(ascii550, clean, sizeof(clean));
+    ORB_TEST_EQ_INT(clean_bytes, 511);
+
+    orb_moss_align_start_run(&align, "run-b4-511");
+    orb_moss_align_on_audio_chunk(&align, "run-b4-511", 35000U);
+    orb_moss_align_on_text(&align, "run-b4-511", clean, true);
+    orb_moss_align_on_audio_done(&align, "run-b4-511");
+    ORB_TEST_EQ_INT(align.char_count, 511);
+    for (uint32_t t = 500; t <= 38000; t += 500) {
+        spoken = orb_moss_align_update(&align, t > 35000 ? 35000 : t, 500U);
+    }
+    ORB_TEST_EQ_INT(spoken, 511);
+
+    /* 3. Mixed CJK + ASCII + emojis straddling 511-byte cap: must truncate strictly at
+     *    UTF-8 boundary without dropping a 3-byte char to append a later 1-byte char. */
+    char mixed[768];
+    size_t pos = 0;
+    /* Leading emojis (stripped cleanly) */
+    const char *lead = "🎉😀";
+    memcpy(mixed + pos, lead, strlen(lead));
+    pos += strlen(lead);
+    /* 169 Hanzi ("好", 3 B each = 507 B) + 1 Hanzi ("圆", 3 B => 510 B) + 1 Hanzi ("星", 3 B => 513 B, overflows!) + "Z" */
+    for (size_t i = 0; i < 169U; i++) {
+        memcpy(mixed + pos, "好", 3);
+        pos += 3;
+    }
+    memcpy(mixed + pos, "圆星Z", 7);
+    pos += 7;
+    mixed[pos] = '\0';
+
+    clean_bytes = orb_moss_sanitize_subtitle(mixed, clean, sizeof(clean));
+    ORB_TEST_EQ_INT(clean_bytes, 510); /* 170 Hanzi * 3 B; '星' stopped loop so trailing 'Z' is NOT appended */
+    ORB_TEST_CHECK(clean[clean_bytes - 1] != 'Z');
+    size_t measured_chars = 0;
+    (void)orb_moss_align_measure_text(clean, &measured_chars);
+    ORB_TEST_EQ_INT(measured_chars, 170);
+
+    orb_moss_align_start_run(&align, "run-b4-mix");
+    orb_moss_align_on_text(&align, "run-b4-mix", clean, true);
+    ORB_TEST_EQ_INT(align.char_count, 170);
+
+    /* 4. Mixed CJK + ASCII exceeding 256 codepoints while fitting under 511 bytes:
+     *    60 Hanzi (180 B) + 240 ASCII (240 B) + emoji -> 300 codepoints in 420 B */
+    pos = 0;
+    for (size_t i = 0; i < 60U; i++) {
+        memcpy(mixed + pos, "中", 3);
+        pos += 3;
+    }
+    memcpy(mixed + pos, "😊", 4);
+    pos += 4;
+    for (size_t i = 0; i < 240U; i++) {
+        mixed[pos++] = (char)('a' + (i % 26U));
+    }
+    mixed[pos] = '\0';
+    clean_bytes = orb_moss_sanitize_subtitle(mixed, clean, sizeof(clean));
+    ORB_TEST_EQ_INT(clean_bytes, 420);
+    orb_moss_align_start_run(&align, "run-b4-mix300");
+    orb_moss_align_on_audio_chunk(&align, "run-b4-mix300", 30000U);
+    orb_moss_align_on_text(&align, "run-b4-mix300", clean, true);
+    orb_moss_align_on_audio_done(&align, "run-b4-mix300");
+    ORB_TEST_EQ_INT(align.char_count, 300);
+    for (uint32_t t = 500; t <= 33000; t += 500) {
+        spoken = orb_moss_align_update(&align, t > 30000 ? 30000 : t, 500U);
+    }
+    ORB_TEST_EQ_INT(spoken, 300);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_char_weights);
@@ -610,5 +711,6 @@ int main(void)
     ORB_TEST_RUN(test_run_switch_and_reset);
     ORB_TEST_RUN(test_real_live_log_accuracy_regression);
     ORB_TEST_RUN(test_session_rate_ema_update);
+    ORB_TEST_RUN(test_b4_align_covers_511_codepoints_and_utf8_boundary);
     ORB_TEST_SUMMARY("test_moss_align");
 }

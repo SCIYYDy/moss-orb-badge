@@ -79,18 +79,6 @@ static size_t weight_to_char_idx(const orb_moss_align_t *a, float w)
     return idx;
 }
 
-static void compact_anchors(orb_moss_align_t *a)
-{
-    if (a->anchor_count < ORB_MOSS_ALIGN_MAX_ANCHORS) return;
-    /* Keep anchor 0 and downsample interior anchors by 2x to retain full timeline span */
-    size_t dst = 1U;
-    for (size_t i = 2U; i + 1U < a->anchor_count; i += 2U) {
-        a->anchors[dst++] = a->anchors[i];
-    }
-    a->anchors[dst++] = a->anchors[a->anchor_count - 1U];
-    a->anchor_count = dst;
-}
-
 static void maybe_update_session_rate(orb_moss_align_t *a)
 {
     if (!a || !a->active || a->frozen || a->rate_updated_for_run) return;
@@ -211,9 +199,6 @@ void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id)
     if (run_id && run_id[0] != '\0') {
         snprintf(a->run_id, sizeof(a->run_id), "%s", run_id);
     }
-    a->anchors[0].audio_ms = 0;
-    a->anchors[0].w_text   = 0.0f;
-    a->anchor_count        = 1U;
 }
 
 void orb_moss_align_on_audio_chunk(orb_moss_align_t *a, const char *run_id,
@@ -275,34 +260,7 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
         a->text_done = true;
     }
 
-    /* Maintain auxiliary (A_recv, W_text) anchors (never used to drag position backward) */
-    if (a->anchor_count == 0) {
-        a->anchors[0].audio_ms = 0;
-        a->anchors[0].w_text   = 0.0f;
-        a->anchor_count        = 1U;
-    }
-
-    uint32_t cur_a = a->recv_audio_ms;
-    orb_moss_align_anchor_t *last = &a->anchors[a->anchor_count - 1U];
-    if (cur_a == 0U) {
-        /* Keep anchor 0 pinned at (0, 0). */
-    } else if (cur_a == last->audio_ms) {
-        last->w_text = cum;
-    } else if (cur_a > last->audio_ms) {
-        if (a->anchor_count >= ORB_MOSS_ALIGN_MAX_ANCHORS) {
-            compact_anchors(a);
-        }
-        a->anchors[a->anchor_count].audio_ms = cur_a;
-        a->anchors[a->anchor_count].w_text   = cum;
-        a->anchor_count++;
-    }
-
-    /* If text was revised shorter, keep anchor weights non-decreasing and clamp progress */
-    for (size_t i = 0; i < a->anchor_count; i++) {
-        if (a->anchors[i].w_text > cum) {
-            a->anchors[i].w_text = cum;
-        }
-    }
+    /* If text was revised shorter, clamp progress strictly inside the new snapshot */
     if (a->cur_w > cum) {
         a->cur_w = cum;
     }
