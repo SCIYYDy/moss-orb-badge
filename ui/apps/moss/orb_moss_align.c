@@ -81,8 +81,8 @@ static size_t weight_to_char_idx(const orb_moss_align_t *a, float w)
 
 static void maybe_update_session_rate(orb_moss_align_t *a)
 {
-    if (!a || !a->active || a->frozen || a->rate_updated_for_run) return;
-    if (!a->audio_done || !a->text_done) return;
+    if (!a || !a->active || a->frozen || a->audio_dropped || a->rate_updated_for_run) return;
+    if (!a->audio_done || !a->text_done || !a->playback_completed) return;
     if (a->total_audio_ms < ORB_MOSS_ALIGN_MIN_RATE_SAMPLE_MS || a->total_w < 4.0f) {
         return;
     }
@@ -188,17 +188,35 @@ void orb_moss_align_reset(orb_moss_align_t *a)
     a->rate_inited = true;
 }
 
-void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id)
+static void init_run_state(orb_moss_align_t *a, const char *run_id, bool audio_started)
 {
     if (!a) return;
     float saved_rate = a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
     memset(a, 0, sizeof(*a));
-    a->rate_wps    = saved_rate;
-    a->rate_inited = true;
-    a->active      = true;
+    a->rate_wps      = saved_rate;
+    a->rate_inited   = true;
+    a->run_rate_wps  = saved_rate;
+    a->active        = true;
+    a->audio_started = audio_started;
     if (run_id && run_id[0] != '\0') {
         snprintf(a->run_id, sizeof(a->run_id), "%s", run_id);
     }
+}
+
+void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id)
+{
+    init_run_state(a, run_id, true);
+}
+
+void orb_moss_align_bind_audio_start(orb_moss_align_t *a, const char *run_id)
+{
+    if (!a) return;
+    if (a->active && !a->audio_started && !a->frozen &&
+        run_id && run_id[0] != '\0' && strcmp(a->run_id, run_id) == 0) {
+        a->audio_started = true;
+        return;
+    }
+    init_run_state(a, run_id, true);
 }
 
 void orb_moss_align_on_audio_chunk(orb_moss_align_t *a, const char *run_id,
@@ -206,12 +224,19 @@ void orb_moss_align_on_audio_chunk(orb_moss_align_t *a, const char *run_id,
 {
     if (!a || duration_ms == 0) return;
     if (!a->active) {
-        orb_moss_align_start_run(a, run_id);
+        init_run_state(a, run_id, true);
     } else if (!run_id_matches(a, run_id)) {
         return;
     }
     if (a->frozen) return;
+    a->audio_started  = true;
     a->recv_audio_ms += duration_ms;
+}
+
+void orb_moss_align_mark_audio_dropped(orb_moss_align_t *a, const char *run_id)
+{
+    if (!a || !run_id_matches(a, run_id)) return;
+    a->audio_dropped = true;
 }
 
 void orb_moss_align_on_audio_done(orb_moss_align_t *a, const char *run_id)
@@ -223,7 +248,6 @@ void orb_moss_align_on_audio_done(orb_moss_align_t *a, const char *run_id)
         a->played_at_audio_done_ms  = a->has_last_played ? a->last_played_ms : 0U;
         a->has_played_at_audio_done = true;
     }
-    maybe_update_session_rate(a);
 }
 
 void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
@@ -231,7 +255,7 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
 {
     if (!a || !utf8_text) return;
     if (!a->active) {
-        orb_moss_align_start_run(a, run_id);
+        init_run_state(a, run_id, false);
     } else if (!run_id_matches(a, run_id)) {
         return;
     }
@@ -271,9 +295,10 @@ void orb_moss_align_on_text(orb_moss_align_t *a, const char *run_id,
     maybe_update_session_rate(a);
 }
 
-size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t dt_ms)
+static size_t align_advance_internal(orb_moss_align_t *a, uint32_t played_ms,
+                                     uint32_t dt_ms, bool allow_learn)
 {
-    if (!a || !a->active || a->char_count == 0) {
+    if (!a || !a->active || !a->audio_started) {
         return a ? a->spoken_chars : 0U;
     }
     if (a->frozen) {
@@ -290,14 +315,23 @@ size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t d
     a->last_played_ms  = p;
     a->has_last_played = true;
 
+    if (allow_learn && playback_finished) {
+        a->playback_completed = true;
+    }
+
+    if (a->char_count == 0) {
+        return a->spoken_chars;
+    }
+
     /* Pause when playback buffer underruns (played_ms stopped advancing mid-run) */
     if (!playback_advanced && !playback_finished) {
         return a->spoken_chars;
     }
 
-    /* 1. Primary estimate: session-adapted weighted speech rate * played_ms.
-     *    Arrived text is strictly an upper bound; arrival anchors never drag backward. */
-    float rate = a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+    /* 1. Primary estimate: run-initial weighted speech rate * played_ms.
+     *    Arrived text is strictly an upper bound. */
+    float rate = (a->run_rate_wps > 0.0f) ? a->run_rate_wps
+                 : (a->rate_inited ? a->rate_wps : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS);
     float w_est = rate * ((float)p * 0.001f);
     float w_target = w_est;
 
@@ -358,7 +392,16 @@ size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t d
     if (a->spoken_chars > a->char_count) {
         a->spoken_chars = a->char_count;
     }
+
+    if (allow_learn && a->playback_completed) {
+        maybe_update_session_rate(a);
+    }
     return a->spoken_chars;
+}
+
+size_t orb_moss_align_update(orb_moss_align_t *a, uint32_t played_ms, uint32_t dt_ms)
+{
+    return align_advance_internal(a, played_ms, dt_ms, true);
 }
 
 size_t orb_moss_align_freeze(orb_moss_align_t *a, const char *run_id, uint32_t played_ms)
@@ -370,7 +413,7 @@ size_t orb_moss_align_freeze(orb_moss_align_t *a, const char *run_id, uint32_t p
         uint32_t prev_p = a->has_last_played ? a->last_played_ms : 0U;
         if (played_ms > prev_p || (!a->has_last_played && played_ms > 0)) {
             uint32_t delta = (played_ms > prev_p) ? (played_ms - prev_p) : played_ms;
-            (void)orb_moss_align_update(a, played_ms, delta);
+            (void)align_advance_internal(a, played_ms, delta, false);
         }
         a->frozen = true;
     }
@@ -384,12 +427,15 @@ size_t orb_moss_align_on_interrupted_text(orb_moss_align_t *a, const char *run_i
         return a ? a->spoken_chars : 0U;
     }
     a->frozen = true;
-    if (!interrupted_text) {
+    if (!interrupted_text || interrupted_text[0] == '\0') {
         return a->spoken_chars;
     }
 
     size_t int_chars = 0;
     (void)orb_moss_align_measure_text(interrupted_text, &int_chars);
+    if (int_chars == 0) {
+        return a->spoken_chars;
+    }
 
     /* Never advance past the frozen spoken position; only clamp down if server
      * reports fewer actually-spoken characters. */

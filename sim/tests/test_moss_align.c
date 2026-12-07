@@ -562,17 +562,38 @@ static void test_real_live_log_accuracy_regression(void)
     ORB_TEST_EQ_INT(prev_spoken, 107);
 }
 
-static void test_session_rate_ema_update(void)
+static void test_i2_ema_learns_only_after_natural_local_playback(void)
 {
     orb_moss_align_t align;
     orb_moss_align_reset(&align);
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
 
-    /* Round 1: slower speaker (20 Hanzi = 20.0 W over 5000 ms -> observed 4.0 w/s) */
+    /* Round 0: server audio.done arrives at played=0, then barge-in stops before playback ends.
+     * EMA MUST NOT learn at audio.done or after interruption! */
+    orb_moss_align_start_run(&align, "run-r0-abort");
+    orb_moss_align_on_audio_chunk(&align, "run-r0-abort", 2000U);
+    orb_moss_align_on_text(&align, "run-r0-abort", "一二三四", true);
+    orb_moss_align_on_audio_done(&align, "run-r0-abort");
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+    (void)orb_moss_align_update(&align, 500U, 500U);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+    (void)orb_moss_align_freeze(&align, "run-r0-abort", 600U);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+
+    /* Round 1: slower speaker (20 Hanzi = 20.0 W over 5000 ms -> observed 4.0 w/s).
+     * Rate stays at run-initial rate through audio.done and mid-playback; updates ONLY
+     * once local playback reaches total_audio_ms naturally. */
     orb_moss_align_start_run(&align, "run-r1");
     orb_moss_align_on_audio_chunk(&align, "run-r1", 5000U);
     orb_moss_align_on_text(&align, "run-r1", "一二三四五六七八九十一二三四五六七八九十", true);
     orb_moss_align_on_audio_done(&align, "run-r1");
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+
+    for (uint32_t t = 500; t <= 4500; t += 500) {
+        (void)orb_moss_align_update(&align, t, 500U);
+        ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+    }
+    (void)orb_moss_align_update(&align, 5000U, 500U);
 
     float expected_r1 = (1.0f - ORB_MOSS_ALIGN_RATE_EMA_ALPHA) * ORB_MOSS_ALIGN_DEFAULT_RATE_WPS
                       + ORB_MOSS_ALIGN_RATE_EMA_ALPHA * 4.0f;
@@ -581,24 +602,91 @@ static void test_session_rate_ema_update(void)
     /* Next run in same session preserves updated EMA rate */
     orb_moss_align_start_run(&align, "run-r2");
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+    ORB_TEST_NEAR(align.run_rate_wps, expected_r1, 1e-3);
 
-    /* Short backchannel (< 1500 ms) must NOT pollute session rate */
+    /* Short backchannel (< 1500 ms) must NOT pollute session rate even after natural playback */
     orb_moss_align_on_audio_chunk(&align, "run-r2", 560U);
     orb_moss_align_on_text(&align, "run-r2", "嗯", true);
     orb_moss_align_on_audio_done(&align, "run-r2");
+    (void)orb_moss_align_update(&align, 560U, 560U);
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
 
-    /* Interrupted run must NOT pollute session rate */
+    /* Interrupted run (even frozen at full duration) must NOT pollute session rate */
     orb_moss_align_start_run(&align, "run-r3");
     orb_moss_align_on_audio_chunk(&align, "run-r3", 3000U);
-    orb_moss_align_on_text(&align, "run-r3", "被打断的一段话", false);
-    (void)orb_moss_align_freeze(&align, "run-r3", 1000U);
+    orb_moss_align_on_text(&align, "run-r3", "被打断的一段话不该学习语速", true);
     orb_moss_align_on_audio_done(&align, "run-r3");
+    (void)orb_moss_align_freeze(&align, "run-r3", 3000U);
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Dropped-audio run must NOT pollute session rate even after natural playback ends */
+    orb_moss_align_start_run(&align, "run-r4-drop");
+    orb_moss_align_on_audio_chunk(&align, "run-r4-drop", 2000U);
+    orb_moss_align_mark_audio_dropped(&align, "run-r4-drop");
+    orb_moss_align_on_text(&align, "run-r4-drop", "一二三四五六七八九十", true);
+    orb_moss_align_on_audio_done(&align, "run-r4-drop");
+    (void)orb_moss_align_update(&align, 2000U, 2000U);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3);
+
+    /* Late output.transcript.done arriving after natural local playback completed DOES learn */
+    orb_moss_align_start_run(&align, "run-r5-late-text");
+    orb_moss_align_on_audio_chunk(&align, "run-r5-late-text", 4000U);
+    orb_moss_align_on_text(&align, "run-r5-late-text", "一二三四五六七八九十", false);
+    orb_moss_align_on_audio_done(&align, "run-r5-late-text");
+    (void)orb_moss_align_update(&align, 4000U, 4000U);
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r1, 1e-3); /* text not final yet */
+    orb_moss_align_on_text(&align, "run-r5-late-text", "一二三四五六七八九十一二三四五六七八九十", true);
+    float expected_r5 = (1.0f - ORB_MOSS_ALIGN_RATE_EMA_ALPHA) * expected_r1
+                      + ORB_MOSS_ALIGN_RATE_EMA_ALPHA * 5.0f;
+    ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), expected_r5, 1e-3);
 
     /* Session reset restores default initial rate */
     orb_moss_align_reset(&align);
     ORB_TEST_NEAR(orb_moss_align_get_rate_wps(&align), ORB_MOSS_ALIGN_DEFAULT_RATE_WPS, 1e-4);
+}
+
+static void test_b2_align_bind_audio_preserves_early_text(void)
+{
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+
+    /* Text arrives before audio.started for the same run_id */
+    orb_moss_align_on_text(&align, "run-early", "提前到达", true);
+    ORB_TEST_EQ_INT(align.char_count, 4);
+    ORB_TEST_CHECK(!align.audio_started);
+    /* Must not advance before audio actually starts */
+    ORB_TEST_EQ_INT(orb_moss_align_update(&align, 500U, 500U), 0);
+
+    /* Same-run audio.started binds audio without wiping arrived text */
+    orb_moss_align_bind_audio_start(&align, "run-early");
+    ORB_TEST_CHECK(align.audio_started);
+    ORB_TEST_EQ_INT(align.char_count, 4);
+    ORB_TEST_CHECK(align.text_done);
+
+    orb_moss_align_on_audio_chunk(&align, "run-early", 1000U);
+    orb_moss_align_on_audio_done(&align, "run-early");
+    size_t s1 = orb_moss_align_update(&align, 300U, 300U);
+    ORB_TEST_CHECK(s1 >= 1 && s1 <= 4);
+    size_t s2 = orb_moss_align_update(&align, 1000U, 700U);
+    ORB_TEST_EQ_INT(s2, 4);
+}
+
+static void test_i3_align_interrupted_null_or_empty_preserves_frozen(void)
+{
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+    orb_moss_align_start_run(&align, "run-i3");
+    orb_moss_align_on_audio_chunk(&align, "run-i3", 2000U);
+    orb_moss_align_on_text(&align, "run-i3", "第一轮没有说完", false);
+    (void)orb_moss_align_update(&align, 800U, 800U);
+    size_t frozen = orb_moss_align_freeze(&align, "run-i3", 800U);
+    ORB_TEST_CHECK(frozen >= 2);
+
+    /* Missing (NULL) or empty interrupted text must NOT clamp frozen count to 0 */
+    ORB_TEST_EQ_INT(orb_moss_align_on_interrupted_text(&align, "run-i3", NULL), frozen);
+    ORB_TEST_EQ_INT(orb_moss_align_on_interrupted_text(&align, "run-i3", ""), frozen);
+    /* Valid shorter prefix still clamps down */
+    ORB_TEST_EQ_INT(orb_moss_align_on_interrupted_text(&align, "run-i3", "第一"), 2);
 }
 
 static void test_b4_align_covers_511_codepoints_and_utf8_boundary(void)
@@ -710,7 +798,9 @@ int main(void)
     ORB_TEST_RUN(test_rate_limit_and_underrun_pause);
     ORB_TEST_RUN(test_run_switch_and_reset);
     ORB_TEST_RUN(test_real_live_log_accuracy_regression);
-    ORB_TEST_RUN(test_session_rate_ema_update);
+    ORB_TEST_RUN(test_i2_ema_learns_only_after_natural_local_playback);
     ORB_TEST_RUN(test_b4_align_covers_511_codepoints_and_utf8_boundary);
+    ORB_TEST_RUN(test_b2_align_bind_audio_preserves_early_text);
+    ORB_TEST_RUN(test_i3_align_interrupted_null_or_empty_preserves_frozen);
     ORB_TEST_SUMMARY("test_moss_align");
 }

@@ -43,10 +43,14 @@ typedef struct {
 
     /* Per-run state. */
     bool     active;
+    bool     audio_started;
     bool     audio_done;
     bool     text_done;
+    bool     playback_completed;
+    bool     audio_dropped;
     bool     frozen;
     bool     rate_updated_for_run;
+    float    run_rate_wps;  /* Snapshot of session rate_wps taken at run start */
     char     run_id[80];
 
     /* Cumulative weighted lengths per UTF-8 codepoint:
@@ -67,15 +71,25 @@ typedef struct {
     size_t   spoken_chars;
 } orb_moss_align_t;
 
-/** Clear all state, anchors, and reset session speech rate to default (disconnect/session stop). */
+/** Clear all state and reset session speech rate to default (disconnect/session stop). */
 void orb_moss_align_reset(orb_moss_align_t *a);
 
-/** Begin tracking a new run within the current session (preserves EMA `rate_wps`). */
+/** Begin tracking a new audio-backed run within the current session (preserves EMA `rate_wps`). */
 void orb_moss_align_start_run(orb_moss_align_t *a, const char *run_id);
 
-/** Record receipt of a downlink audio chunk (`duration_ms`) for `run_id`. */
+/**
+ * Bind `response.audio.started` for `run_id`.
+ * If text for the same `run_id` already arrived before audio started, preserves
+ * the arrived text and weights while activating audio tracking; otherwise starts a fresh run.
+ */
+void orb_moss_align_bind_audio_start(orb_moss_align_t *a, const char *run_id);
+
+/** Record receipt of a downlink audio chunk (`duration_ms` actually buffered) for `run_id`. */
 void orb_moss_align_on_audio_chunk(orb_moss_align_t *a, const char *run_id,
                                    uint32_t duration_ms);
+
+/** Mark that downlink audio for `run_id` was dropped/truncated (excludes run from EMA learning). */
+void orb_moss_align_mark_audio_dropped(orb_moss_align_t *a, const char *run_id);
 
 /** Record `response.audio.done` for `run_id`; fixes total audio duration T. */
 void orb_moss_align_on_audio_done(orb_moss_align_t *a, const char *run_id);
