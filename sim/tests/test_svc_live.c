@@ -66,12 +66,22 @@ typedef struct {
     int              user_partial_count;
     char             last_user_text[128];
 
-    /* Extended transcript (turn + rejected) observations */
+    /* Extended transcript (run_id + turn_id + rejected) & response.ended observations */
     int              user_ex_count;
     int              user_ex_rejected_count;
+    int              bot_ex_count;
     char             last_ex_turn[32];
     char             last_ex_text[128];
+    char             last_bot_ex_run_id[80];
+    char             last_bot_ex_turn[32];
+    char             last_bot_ex_text[128];
+    bool             last_bot_ex_final;
     bool             last_ex_rejected;
+
+    int              response_ended_count;
+    char             last_ended_run_id[80];
+    char             last_ended_turn_id[32];
+    char             last_ended_status[32];
 } live_obs_t;
 
 static void obs_on_state(svc_live_state_t st, void *ud)
@@ -160,8 +170,9 @@ static void obs_on_transcript(svc_live_role_t role, const char *text,
 }
 
 static void obs_on_transcript_ex(svc_live_role_t role, const char *text,
-                                 const char *stable_text, const char *turn_id,
-                                 bool is_final, bool rejected, void *ud)
+                                 const char *stable_text, const char *run_id,
+                                 const char *turn_id, bool is_final,
+                                 bool rejected, void *ud)
 {
     (void)stable_text;
     live_obs_t *o = (live_obs_t *)ud;
@@ -171,7 +182,23 @@ static void obs_on_transcript_ex(svc_live_role_t role, const char *text,
         o->last_ex_rejected = rejected;
         snprintf(o->last_ex_turn, sizeof(o->last_ex_turn), "%s", turn_id ? turn_id : "");
         snprintf(o->last_ex_text, sizeof(o->last_ex_text), "%s", text ? text : "");
+    } else if (role == SVC_LIVE_ROLE_BOT) {
+        o->bot_ex_count++;
+        o->last_bot_ex_final = is_final;
+        snprintf(o->last_bot_ex_run_id, sizeof(o->last_bot_ex_run_id), "%s", run_id ? run_id : "");
+        snprintf(o->last_bot_ex_turn, sizeof(o->last_bot_ex_turn), "%s", turn_id ? turn_id : "");
+        snprintf(o->last_bot_ex_text, sizeof(o->last_bot_ex_text), "%s", text ? text : "");
     }
+}
+
+static void obs_on_response_ended(const char *run_id, const char *turn_id,
+                                  const char *status, void *ud)
+{
+    live_obs_t *o = (live_obs_t *)ud;
+    o->response_ended_count++;
+    snprintf(o->last_ended_run_id, sizeof(o->last_ended_run_id), "%s", run_id ? run_id : "");
+    snprintf(o->last_ended_turn_id, sizeof(o->last_ended_turn_id), "%s", turn_id ? turn_id : "");
+    snprintf(o->last_ended_status, sizeof(o->last_ended_status), "%s", status ? status : "");
 }
 
 static void obs_on_input_speech(bool started, void *ud)
@@ -1518,6 +1545,59 @@ static void test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf(void)
     ORB_TEST_EQ_INT(atomic_load(&obs.tx_results_after_destroy), 0);
 }
 
+static void test_b2_svc_live_passes_output_transcript_run_id_and_response_ended(void)
+{
+    mock_net_reset();
+    live_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+
+    svc_live_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = false;
+    cfg.mic_enabled_on_open = true;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_transcript_ex = obs_on_transcript_ex;
+    cfg.cbs.on_response_ended = obs_on_response_ended;
+    cfg.user_data = &obs;
+
+    svc_live_t *live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+
+    const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-b2\"}}";
+    const char *s2 = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+
+    const char *tu = "{\"action\":\"output.transcript.updated\",\"data\":{\"run_id\":\"run-b2-early\",\"turn_id\":\"3\",\"text\":\"提前\"}}";
+    const char *td = "{\"action\":\"output.transcript.done\",\"data\":{\"run_id\":\"run-b2-early\",\"turn_id\":\"3\",\"text\":\"提前到达\"}}";
+    const char *re = "{\"action\":\"response.ended\",\"data\":{\"run_id\":\"run-b2-early\",\"turn_id\":\"3\",\"status\":\"completed\"}}";
+
+    mock_ws_emit_text(tu, strlen(tu));
+    ORB_TEST_EQ_INT(obs.bot_ex_count, 1);
+    ORB_TEST_EQ_STR(obs.last_bot_ex_run_id, "run-b2-early");
+    ORB_TEST_EQ_STR(obs.last_bot_ex_turn, "3");
+    ORB_TEST_EQ_STR(obs.last_bot_ex_text, "提前");
+    ORB_TEST_CHECK(!obs.last_bot_ex_final);
+
+    mock_ws_emit_text(td, strlen(td));
+    ORB_TEST_EQ_INT(obs.bot_ex_count, 2);
+    ORB_TEST_EQ_STR(obs.last_bot_ex_run_id, "run-b2-early");
+    ORB_TEST_EQ_STR(obs.last_bot_ex_turn, "3");
+    ORB_TEST_EQ_STR(obs.last_bot_ex_text, "提前到达");
+    ORB_TEST_CHECK(obs.last_bot_ex_final);
+
+    mock_ws_emit_text(re, strlen(re));
+    ORB_TEST_EQ_INT(obs.response_ended_count, 1);
+    ORB_TEST_EQ_STR(obs.last_ended_run_id, "run-b2-early");
+    ORB_TEST_EQ_STR(obs.last_ended_turn_id, "3");
+    ORB_TEST_EQ_STR(obs.last_ended_status, "completed");
+
+    svc_live_destroy(live);
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_parse_emotion_args_unit);
@@ -1530,5 +1610,6 @@ int main(void)
     ORB_TEST_RUN(test_live_ws_backpressure_preserves_ack_state_and_playback_stopped);
     ORB_TEST_RUN(test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes);
     ORB_TEST_RUN(test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf);
+    ORB_TEST_RUN(test_b2_svc_live_passes_output_transcript_run_id_and_response_ended);
     ORB_TEST_SUMMARY("test_svc_live");
 }

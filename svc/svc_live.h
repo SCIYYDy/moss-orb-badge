@@ -116,15 +116,24 @@ typedef struct {
     void (*on_raw_event)(const char *action, const char *json, size_t len, void *user_data);
 
     /**
-     * Optional extended transcript callback with turn ID and server-rejection flag.
+     * Optional extended transcript callback with run ID (for BOT output transcripts),
+     * turn ID, and server-rejection flag (for USER input transcripts).
      * If non-NULL, invoked instead of `on_transcript` for USER and BOT transcripts.
      * When `rejected == true`, the transcript belongs to an input turn rejected by
      * the server during SPEAKING without `response.audio.stop` (including a trailing
      * `input.transcript.done` arriving after playback finishes and state returns to READY).
      */
     void (*on_transcript_ex)(svc_live_role_t role, const char *text,
-                             const char *stable_text, const char *turn_id,
-                             bool is_final, bool rejected, void *user_data);
+                             const char *stable_text, const char *run_id,
+                             const char *turn_id, bool is_final,
+                             bool rejected, void *user_data);
+
+    /**
+     * Optional callback for `response.ended` (server end-of-response marker for `run_id`).
+     * Allows consumers to confirm text-only replies that complete without `response.audio.started`.
+     */
+    void (*on_response_ended)(const char *run_id, const char *turn_id,
+                              const char *status, void *user_data);
 } svc_live_callbacks_t;
 
 typedef struct {

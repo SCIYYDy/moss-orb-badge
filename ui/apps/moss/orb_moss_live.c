@@ -45,6 +45,8 @@ static const char *TAG = "orb_moss_live";
 #define MOSS_ALIGN_PUSH_INTERVAL_MS 50U
 #define MOSS_ALIGN_LOG_INTERVAL_MS  500U
 #define MOSS_SUB_TEXT_CAP           512U
+#define MOSS_MAX_RETIRED_RUNS       8U
+#define MOSS_TEXT_ONLY_GRACE_MS     350U
 
 _Static_assert(MOSS_SUB_TEXT_CAP == ORB_MOSS_ALIGN_MAX_CHARS + 1U,
                "MOSS_SUB_TEXT_CAP must cover ORB_MOSS_ALIGN_MAX_CHARS + NUL");
@@ -159,6 +161,16 @@ typedef struct {
     size_t   acked_frozen_chars;
 } moss_bot_sub_pub_t;
 
+typedef struct {
+    bool     valid;
+    char     run_id[80];
+    char     turn_id[32];
+    bool     is_final;
+    uint64_t final_ms;
+    size_t   clean_len;
+    char     clean_text[MOSS_SUB_TEXT_CAP];
+} moss_staged_text_run_t;
+
 /* Heap/PSRAM scratch buffers kept strictly OFF both worker and WS RX stacks */
 typedef struct {
     /* Worker-thread-only buffers */
@@ -172,9 +184,15 @@ typedef struct {
     char             rx_raw_log_buf[512];
 
     /* Speech-to-subtitle alignment state, sanitize buffer & retryable publish mailbox (protected by play_mu) */
-    orb_moss_align_t   align;
-    char               align_clean_buf[MOSS_SUB_TEXT_CAP];
-    moss_bot_sub_pub_t sub_pub;
+    orb_moss_align_t       align;
+    char                   align_clean_buf[MOSS_SUB_TEXT_CAP];
+    moss_bot_sub_pub_t     sub_pub;
+    moss_staged_text_run_t staged_text;
+    char                   stopped_runs[MOSS_MAX_RETIRED_RUNS][80];
+    size_t                 stopped_runs_pos;
+    char                   retired_runs[MOSS_MAX_RETIRED_RUNS][80];
+    size_t                 retired_runs_pos;
+    char                   ended_no_audio_run_id[80];
 
     /* Emotion fallback evaluation buffers (serialized by fb_mu) */
     char                fb_bot_copy[384];
@@ -279,6 +297,8 @@ typedef struct {
     char               active_run_id[80];
     char               active_turn_id[32];
     char               stopped_run_id[80];
+    char               stopped_turn_id[32];
+    bool               active_run_has_audio;
     bool               run_audio_done;
     uint32_t           run_chunks_rx;
     uint32_t           run_chunks_acked;
@@ -812,6 +832,86 @@ static uint32_t next_bot_run_seq_locked(void)
     return s_ml.bot_run_seq;
 }
 
+static bool run_ring_contains_locked(char ring[MOSS_MAX_RETIRED_RUNS][80], const char *run_id)
+{
+    if (!run_id || !run_id[0]) return false;
+    for (size_t i = 0; i < MOSS_MAX_RETIRED_RUNS; i++) {
+        if (ring[i][0] && strcmp(ring[i], run_id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void run_ring_push_locked(char ring[MOSS_MAX_RETIRED_RUNS][80], size_t *pos, const char *run_id)
+{
+    if (!run_id || !run_id[0] || !pos) return;
+    if (run_ring_contains_locked(ring, run_id)) return;
+    snprintf(ring[*pos], 80, "%s", run_id);
+    *pos = (*pos + 1U) % MOSS_MAX_RETIRED_RUNS;
+}
+
+static bool is_run_stopped_locked(const char *run_id, const char *turn_id)
+{
+    if (!s_ml.scratch) return false;
+    if (run_id && run_id[0]) {
+        return run_ring_contains_locked(s_ml.scratch->stopped_runs, run_id);
+    }
+    if (s_ml.stopped_run_id[0] == '\0') {
+        return false;
+    }
+    if (turn_id && turn_id[0] && s_ml.stopped_turn_id[0]) {
+        return (strcmp(turn_id, s_ml.stopped_turn_id) == 0);
+    }
+    return (s_ml.scratch->align.frozen &&
+            strcmp(s_ml.stopped_run_id, s_ml.active_run_id) == 0);
+}
+
+static bool is_run_retired_locked(const char *run_id)
+{
+    if (!s_ml.scratch || !run_id || !run_id[0]) return false;
+    return run_ring_contains_locked(s_ml.scratch->retired_runs, run_id);
+}
+
+static void retire_active_run_locked(void)
+{
+    if (!s_ml.scratch || !s_ml.active_run_id[0]) return;
+    run_ring_push_locked(s_ml.scratch->retired_runs, &s_ml.scratch->retired_runs_pos,
+                         s_ml.active_run_id);
+}
+
+static bool staged_matches_locked(const char *run_id, const char *turn_id)
+{
+    if (!s_ml.scratch || !s_ml.scratch->staged_text.valid) return false;
+    const moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+    if (run_id && run_id[0] && st->run_id[0]) {
+        return (strcmp(st->run_id, run_id) == 0);
+    }
+    if (st->run_id[0] == '\0' && turn_id && turn_id[0] && st->turn_id[0]) {
+        return (strcmp(st->turn_id, turn_id) == 0);
+    }
+    return ((!run_id || !run_id[0]) && (!turn_id || !turn_id[0]));
+}
+
+static void reset_run_tracking_locked(void)
+{
+    s_ml.active_run_seq        = 0;
+    s_ml.active_run_id[0]      = '\0';
+    s_ml.active_turn_id[0]     = '\0';
+    s_ml.stopped_run_id[0]     = '\0';
+    s_ml.stopped_turn_id[0]    = '\0';
+    s_ml.active_run_has_audio  = false;
+    s_ml.run_audio_done        = false;
+    if (s_ml.scratch) {
+        memset(&s_ml.scratch->staged_text, 0, sizeof(s_ml.scratch->staged_text));
+        memset(s_ml.scratch->stopped_runs, 0, sizeof(s_ml.scratch->stopped_runs));
+        s_ml.scratch->stopped_runs_pos = 0;
+        memset(s_ml.scratch->retired_runs, 0, sizeof(s_ml.scratch->retired_runs));
+        s_ml.scratch->retired_runs_pos = 0;
+        s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+    }
+}
+
 static void sub_pub_begin_run_locked(uint32_t run_seq, const char *run_id, bool progressive)
 {
     if (!s_ml.scratch) return;
@@ -907,6 +1007,28 @@ static void sub_pub_schedule_clear_locked(bool clear_subtitles)
         p->user_clear_pending = false;
         p->bot_clear_pending  = false;
     }
+}
+
+static void promote_staged_text_to_direct_locked(void)
+{
+    if (!s_ml.scratch || !s_ml.scratch->staged_text.valid) return;
+    moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+    if (s_ml.active_run_id[0] &&
+        (!st->run_id[0] || strcmp(s_ml.active_run_id, st->run_id) != 0)) {
+        retire_active_run_locked();
+    }
+    snprintf(s_ml.active_run_id, sizeof(s_ml.active_run_id), "%s", st->run_id);
+    snprintf(s_ml.active_turn_id, sizeof(s_ml.active_turn_id), "%s", st->turn_id);
+    s_ml.active_run_has_audio = false;
+    s_ml.run_audio_done       = false;
+    s_ml.active_run_seq       = next_bot_run_seq_locked();
+    /* Keep session EMA rate while deactivating audio alignment for this direct-display run */
+    s_ml.scratch->align.active = false;
+    s_ml.scratch->align.frozen = false;
+
+    sub_pub_begin_run_locked(s_ml.active_run_seq, st->run_id, false);
+    sub_pub_set_text_locked(st->clean_text, st->clean_len, st->is_final);
+    memset(st, 0, sizeof(*st));
 }
 
 static void flush_bot_subtitle_publish(void)
@@ -1366,6 +1488,15 @@ static uint32_t flush_playback_and_enqueue_acks(const char *stop_run_id,
 
     if (eff_run && eff_run[0]) {
         snprintf(s_ml.stopped_run_id, sizeof(s_ml.stopped_run_id), "%s", eff_run);
+        if (s_ml.scratch) {
+            run_ring_push_locked(s_ml.scratch->stopped_runs, &s_ml.scratch->stopped_runs_pos, eff_run);
+        }
+    }
+    if (eff_turn && eff_turn[0]) {
+        snprintf(s_ml.stopped_turn_id, sizeof(s_ml.stopped_turn_id), "%s", eff_turn);
+    }
+    if (staged_matches_locked(eff_run, eff_turn)) {
+        memset(&s_ml.scratch->staged_text, 0, sizeof(s_ml.scratch->staged_text));
     }
     if (out_run_id && out_run_sz > 0) {
         snprintf(out_run_id, out_run_sz, "%s", eff_run ? eff_run : "");
@@ -1797,11 +1928,7 @@ static uint32_t reset_connection_runtime_state(uint32_t ui_gen, bool clear_subti
         orb_moss_align_reset(&s_ml.scratch->align);
         sub_pub_schedule_clear_locked(clear_subtitles);
     }
-    s_ml.active_run_seq    = 0;
-    s_ml.active_run_id[0]  = '\0';
-    s_ml.active_turn_id[0] = '\0';
-    s_ml.stopped_run_id[0] = '\0';
-    s_ml.run_audio_done    = false;
+    reset_run_tracking_locked();
     s_ml.run_chunks_rx     = 0;
     s_ml.run_chunks_acked  = 0;
     unlock_play();
@@ -1914,11 +2041,22 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
                                   const char *kind, void *ud)
 {
     (void)ud;
+    const char *rid = run_id ? run_id : "";
+    const char *tid = turn_id ? turn_id : "";
+    const char *knd = (kind && kind[0]) ? kind : "speech";
+
     lock_play();
+    bool already_direct_same_run = (s_ml.active_run_id[0] != '\0' && rid[0] != '\0' &&
+                                    strcmp(s_ml.active_run_id, rid) == 0 &&
+                                    !s_ml.active_run_has_audio);
     s_ml.barge_in_flag = false;
-    s_ml.stopped_run_id[0] = '\0';
-    snprintf(s_ml.active_run_id, sizeof(s_ml.active_run_id), "%s", run_id ? run_id : "");
-    snprintf(s_ml.active_turn_id, sizeof(s_ml.active_turn_id), "%s", turn_id ? turn_id : "");
+    if (!already_direct_same_run && s_ml.active_run_id[0] != '\0' &&
+        (!rid[0] || strcmp(s_ml.active_run_id, rid) != 0)) {
+        retire_active_run_locked();
+    }
+    snprintf(s_ml.active_run_id, sizeof(s_ml.active_run_id), "%s", rid);
+    snprintf(s_ml.active_turn_id, sizeof(s_ml.active_turn_id), "%s", tid);
+    s_ml.active_run_has_audio = true;
     s_ml.run_audio_done = false;
     s_ml.run_chunks_rx = 0;
     s_ml.run_chunks_acked = 0;
@@ -1930,10 +2068,21 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
     s_ml.run_recv_samples  = 0;
     s_ml.align_last_recv_ms = 0;
     s_ml.align_done_logged = false;
-    s_ml.active_run_seq    = next_bot_run_seq_locked();
-    if (s_ml.scratch) {
-        orb_moss_align_start_run(&s_ml.scratch->align, run_id);
-        sub_pub_begin_run_locked(s_ml.active_run_seq, run_id, true);
+    if (!already_direct_same_run) {
+        s_ml.active_run_seq = next_bot_run_seq_locked();
+        if (s_ml.scratch) {
+            orb_moss_align_start_run(&s_ml.scratch->align, rid);
+            sub_pub_begin_run_locked(s_ml.active_run_seq, rid, true);
+            if (staged_matches_locked(rid, tid)) {
+                moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+                orb_moss_align_on_text(&s_ml.scratch->align, rid, st->clean_text, st->is_final);
+                sub_pub_set_text_locked(st->clean_text, st->clean_len, st->is_final);
+                memset(st, 0, sizeof(*st));
+            }
+            if (rid[0] && strcmp(s_ml.scratch->ended_no_audio_run_id, rid) == 0) {
+                s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+            }
+        }
     }
     uint32_t pub_gen  = s_ml.pub_gen;
     uint32_t pub_cgen = s_ml.conn_gen;
@@ -1941,9 +2090,6 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
 
     moss_emo_summary_t prev_round;
     bool has_prev = false;
-    const char *rid = run_id ? run_id : "";
-    const char *tid = turn_id ? turn_id : "";
-    const char *knd = (kind && kind[0]) ? kind : "speech";
 
     lock_cmd();
     if (!s_ml.in_user_speech) {
@@ -1956,9 +2102,11 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
             snprintf(s_ml.emo_round.run_id, sizeof(s_ml.emo_round.run_id), "%s", rid);
             snprintf(s_ml.emo_round.turn_id, sizeof(s_ml.emo_round.turn_id), "%s", tid);
             snprintf(s_ml.emo_round.kind, sizeof(s_ml.emo_round.kind), "%s", knd);
-        } else if (rid[0] && strcmp(s_ml.emo_round.run_id, rid) == 0 &&
-                   strcmp(s_ml.emo_round.turn_id, tid) == 0) {
+        } else if (rid[0] && strcmp(s_ml.emo_round.run_id, rid) == 0) {
             s_ml.emo_round.audio_started_seen = true;
+            if (tid[0] && s_ml.emo_round.turn_id[0] == '\0') {
+                snprintf(s_ml.emo_round.turn_id, sizeof(s_ml.emo_round.turn_id), "%s", tid);
+            }
             snprintf(s_ml.emo_round.kind, sizeof(s_ml.emo_round.kind), "%s", knd);
         } else {
             has_prev = settle_emo_round_locked(&prev_round);
@@ -2023,7 +2171,10 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
 
     lock_play();
     if (s_ml.barge_in_flag || !s_ml.session_active || !s_ml.downlink_stage ||
-        (s_ml.stopped_run_id[0] != '\0' && strcmp(s_ml.stopped_run_id, chunk->run_id) == 0)) {
+        is_run_stopped_locked(chunk->run_id, chunk->turn_id) ||
+        is_run_retired_locked(chunk->run_id) ||
+        (s_ml.active_run_id[0] != '\0' && chunk->run_id[0] != '\0' &&
+         strcmp(s_ml.active_run_id, chunk->run_id) != 0)) {
         unlock_play();
         return;
     }
@@ -2082,11 +2233,13 @@ static void on_live_audio_done(const char *run_id, const char *turn_id, void *ud
 {
     (void)ud;
     lock_play();
-    if (!run_id || !run_id[0] || strcmp(s_ml.active_run_id, run_id) == 0) {
-        s_ml.run_audio_done = true;
-    }
-    if (s_ml.scratch) {
-        orb_moss_align_on_audio_done(&s_ml.scratch->align, run_id);
+    if (!is_run_stopped_locked(run_id, turn_id) && !is_run_retired_locked(run_id)) {
+        if (!run_id || !run_id[0] || strcmp(s_ml.active_run_id, run_id) == 0) {
+            s_ml.run_audio_done = true;
+        }
+        if (s_ml.scratch) {
+            orb_moss_align_on_audio_done(&s_ml.scratch->align, run_id);
+        }
     }
     unlock_play();
     MOSS_LOGI("t=+%ums audio.done run=%.12s turn=%s",
@@ -2186,14 +2339,46 @@ static void on_live_interrupted(const char *run_id, const char *turn_id,
     post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_LISTENING);
 }
 
+static void on_live_response_ended(const char *run_id, const char *turn_id,
+                                   const char *status, void *ud)
+{
+    (void)ud;
+    const char *rid = run_id ? run_id : "";
+    const char *tid = turn_id ? turn_id : "";
+    bool flush_bot = false;
+
+    lock_play();
+    if (s_ml.scratch && !is_run_stopped_locked(rid, tid) && !is_run_retired_locked(rid)) {
+        if (staged_matches_locked(rid, tid)) {
+            /* Server ended this run without response.audio.started -> confirmed text-only reply */
+            promote_staged_text_to_direct_locked();
+            flush_bot = true;
+        } else if (rid[0] && strcmp(s_ml.active_run_id, rid) != 0) {
+            /* response.ended arrived before trailing output.transcript.done for a text-only run */
+            snprintf(s_ml.scratch->ended_no_audio_run_id,
+                     sizeof(s_ml.scratch->ended_no_audio_run_id), "%s", rid);
+        }
+    }
+    unlock_play();
+
+    if (flush_bot) {
+        MOSS_LOGI("t=+%ums response.ended run=%.12s turn=%s status=%s -> direct text display",
+                  session_rel_ms(), rid, tid, status ? status : "");
+        flush_bot_subtitle_publish();
+    }
+}
+
 static void on_live_transcript_ex(svc_live_role_t role, const char *text,
-                                  const char *stable_text, const char *turn_id,
-                                  bool is_final, bool rejected, void *ud)
+                                  const char *stable_text, const char *run_id,
+                                  const char *turn_id, bool is_final,
+                                  bool rejected, void *ud)
 {
     (void)stable_text;
     (void)ud;
     if (!text || text[0] == '\0') return;
 
+    const char *rid = run_id ? run_id : "";
+    const char *tid = turn_id ? turn_id : "";
     bool is_bot = (role == SVC_LIVE_ROLE_BOT);
     bool try_final_fallback = false;
     bool suppress_ui = false;
@@ -2201,12 +2386,27 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
     uint32_t cgen = 0;
     svc_live_state_t lst = get_live_state_safe();
 
+    if (is_bot) {
+        /* Strictly filter late bot transcripts belonging to a stopped or superseded run */
+        bool drop_bot = false;
+        lock_play();
+        if (is_run_stopped_locked(rid, tid) || is_run_retired_locked(rid)) {
+            drop_bot = true;
+        }
+        unlock_play();
+        if (drop_bot) {
+            MOSS_LOGI("t=+%ums transcript role=bot run=%.12s turn=%s final=%d IGNORED (stopped/stale run)",
+                      session_rel_ms(), rid, tid, is_final ? 1 : 0);
+            return;
+        }
+    }
+
     lock_cmd();
     cgen = s_ml.ui_conn_gen;
     if (is_bot) {
         snprintf(s_ml.stats.last_bot_text, sizeof(s_ml.stats.last_bot_text), "%s", text);
         if (!s_ml.emo_round.active) {
-            open_emo_round_locked("", turn_id ? turn_id : "", "speech", false);
+            open_emo_round_locked(rid, tid, "speech", false);
         }
         if (!s_ml.emo_round.has_first_text) {
             s_ml.emo_round.has_first_text = true;
@@ -2225,7 +2425,7 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
             }
         }
     } else {
-        bool is_rej = rejected || moss_check_or_bind_rejected_locked(turn_id, is_final, lst);
+        bool is_rej = rejected || moss_check_or_bind_rejected_locked(tid, is_final, lst);
         if (is_rej) {
             /* Rejected concurrent speech tail: NEVER overwrite subtitle, pending_user_text,
              * or enter THINKING (even if playback finished and state returned to READY). */
@@ -2233,9 +2433,9 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
         } else if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
             /* Live concurrent partial during overlapping speech before barge-in/rejection is decided:
              * remember turn_id + stash text without touching pending_user_text. */
-            if (turn_id && turn_id[0]) {
+            if (tid[0]) {
                 snprintf(s_ml.concurrent_speech_turn, sizeof(s_ml.concurrent_speech_turn),
-                         "%s", turn_id);
+                         "%s", tid);
             }
             snprintf(s_ml.concurrent_user_text, sizeof(s_ml.concurrent_user_text), "%s", text);
         } else {
@@ -2250,34 +2450,73 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
 
     if (suppress_ui) {
         MOSS_LOGI("t=+%ums transcript role=user turn=%s final=%d IGNORED (rejected) text=\"%s\"",
-                  session_rel_ms(), turn_id ? turn_id : "", is_final ? 1 : 0, text);
+                  session_rel_ms(), tid, is_final ? 1 : 0, text);
         return;
     }
 
-    MOSS_LOGI("t=+%ums transcript role=%s turn=%s final=%d text=\"%s\"",
+    MOSS_LOGI("t=+%ums transcript role=%s run=%.12s turn=%s final=%d text=\"%s\"",
               session_rel_ms(), is_bot ? "bot" : "user",
-              turn_id ? turn_id : "", is_final ? 1 : 0, text);
+              rid, tid, is_final ? 1 : 0, text);
 
     if (is_bot) {
         bool flush_bot = false;
         lock_play();
-        if (s_ml.scratch) {
-            if (s_ml.scratch->align.frozen &&
-                (s_ml.stopped_run_id[0] != '\0' &&
-                 strcmp(s_ml.stopped_run_id, s_ml.active_run_id) == 0)) {
-                /* Late output.transcript.updated after barge-in stop: keep frozen subtitle */
-            } else {
-                size_t clen = orb_moss_sanitize_subtitle(text,
-                                                         s_ml.scratch->align_clean_buf,
-                                                         sizeof(s_ml.scratch->align_clean_buf));
-                orb_moss_align_on_text(&s_ml.scratch->align, s_ml.active_run_id,
-                                       s_ml.scratch->align_clean_buf, is_final);
-                if (!s_ml.scratch->sub_pub.has_run) {
-                    s_ml.active_run_seq = next_bot_run_seq_locked();
-                    sub_pub_begin_run_locked(s_ml.active_run_seq, s_ml.active_run_id, false);
+        if (s_ml.scratch && !is_run_stopped_locked(rid, tid) && !is_run_retired_locked(rid)) {
+            size_t clen = orb_moss_sanitize_subtitle(text,
+                                                     s_ml.scratch->align_clean_buf,
+                                                     sizeof(s_ml.scratch->align_clean_buf));
+            bool matches_active = false;
+            if (s_ml.active_run_id[0] != '\0') {
+                if (rid[0] != '\0') {
+                    matches_active = (strcmp(s_ml.active_run_id, rid) == 0);
+                } else if (!s_ml.scratch->align.frozen) {
+                    matches_active = (tid[0] == '\0' || s_ml.active_turn_id[0] == '\0' ||
+                                      strcmp(s_ml.active_turn_id, tid) == 0);
                 }
-                sub_pub_set_text_locked(s_ml.scratch->align_clean_buf, clen, is_final);
-                flush_bot = true;
+            }
+
+            if (matches_active) {
+                if (s_ml.active_run_has_audio) {
+                    if (!s_ml.scratch->align.frozen) {
+                        orb_moss_align_on_text(&s_ml.scratch->align, s_ml.active_run_id,
+                                               s_ml.scratch->align_clean_buf, is_final);
+                        sub_pub_set_text_locked(s_ml.scratch->align_clean_buf, clen, is_final);
+                        flush_bot = true;
+                    }
+                } else {
+                    sub_pub_set_text_locked(s_ml.scratch->align_clean_buf, clen, is_final);
+                    flush_bot = true;
+                }
+            } else {
+                /* Text arrived before response.audio.started (or belongs to a text-only reply).
+                 * Stage by run_id so same-run audio.started binds sample origin without wiping text,
+                 * while response.ended (or grace timeout) promotes confirmed no-audio replies directly. */
+                moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+                if (st->valid && !staged_matches_locked(rid, tid)) {
+                    if (st->run_id[0]) {
+                        run_ring_push_locked(s_ml.scratch->retired_runs,
+                                             &s_ml.scratch->retired_runs_pos, st->run_id);
+                    }
+                    memset(st, 0, sizeof(*st));
+                }
+                st->valid = true;
+                snprintf(st->run_id, sizeof(st->run_id), "%s", rid);
+                snprintf(st->turn_id, sizeof(st->turn_id), "%s", tid);
+                st->is_final  = is_final;
+                st->clean_len = clen;
+                if (clen > 0) {
+                    memcpy(st->clean_text, s_ml.scratch->align_clean_buf, clen);
+                }
+                st->clean_text[clen] = '\0';
+                if (is_final) {
+                    st->final_ms = orb_net_now_ms();
+                }
+
+                if (rid[0] && strcmp(s_ml.scratch->ended_no_audio_run_id, rid) == 0) {
+                    s_ml.scratch->ended_no_audio_run_id[0] = '\0';
+                    promote_staged_text_to_direct_locked();
+                    flush_bot = true;
+                }
             }
         }
         unlock_play();
@@ -2541,10 +2780,7 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
         orb_moss_align_reset(&s_ml.scratch->align);
         sub_pub_schedule_clear_locked(false);
     }
-    s_ml.active_run_id[0] = '\0';
-    s_ml.active_turn_id[0] = '\0';
-    s_ml.stopped_run_id[0] = '\0';
-    s_ml.run_audio_done = false;
+    reset_run_tracking_locked();
     uint32_t cgen = s_ml.conn_gen;
     unlock_play();
 
@@ -2688,10 +2924,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
         orb_moss_align_reset(&s_ml.scratch->align);
         sub_pub_schedule_clear_locked(false);
     }
-    s_ml.active_run_id[0] = '\0';
-    s_ml.active_turn_id[0] = '\0';
-    s_ml.stopped_run_id[0] = '\0';
-    s_ml.run_audio_done = false;
+    reset_run_tracking_locked();
     unlock_play();
     s_ml.last_align_push_ms = 0;
     s_ml.last_align_log_ms  = 0;
@@ -2722,6 +2955,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     cfg.cbs.on_audio_stop        = on_live_audio_stop;
     cfg.cbs.on_interrupted       = on_live_interrupted;
     cfg.cbs.on_transcript_ex     = on_live_transcript_ex;
+    cfg.cbs.on_response_ended    = on_live_response_ended;
     cfg.cbs.on_emotion           = on_live_emotion;
     cfg.cbs.on_watchdog_timeout  = on_live_watchdog_timeout;
     cfg.cbs.on_error             = on_live_error;
@@ -2822,6 +3056,11 @@ static void tick_align_progress(uint64_t now_ms)
     bool     audio_done    = false;
 
     lock_play();
+    moss_staged_text_run_t *st = &s_ml.scratch->staged_text;
+    if (st->valid && st->is_final &&
+        now_ms >= st->final_ms && (now_ms - st->final_ms) >= MOSS_TEXT_ONLY_GRACE_MS) {
+        promote_staged_text_to_direct_locked();
+    }
     orb_moss_align_t *al = &s_ml.scratch->align;
     if (al->active && !al->frozen && al->audio_started) {
         uint64_t run_samples = (played_now > s_ml.run_start_sample)
@@ -3213,14 +3452,59 @@ void orb_moss_live_test_inject_audio_chunk(const char *run_id, const char *turn_
 void orb_moss_live_test_inject_transcript(svc_live_role_t role, const char *text,
                                           bool is_final)
 {
-    on_live_transcript_ex(role, text, text, "", is_final, false, &s_ml);
+    on_live_transcript_ex(role, text, text, "", "", is_final, false, &s_ml);
 }
 
 void orb_moss_live_test_inject_transcript_ex(svc_live_role_t role, const char *text,
                                              const char *turn_id, bool is_final,
                                              bool rejected)
 {
-    on_live_transcript_ex(role, text, text, turn_id ? turn_id : "", is_final, rejected, &s_ml);
+    on_live_transcript_ex(role, text, text, "", turn_id ? turn_id : "", is_final, rejected, &s_ml);
+}
+
+void orb_moss_live_test_inject_output_transcript(const char *run_id, const char *turn_id,
+                                                 const char *text, bool is_final)
+{
+    on_live_transcript_ex(SVC_LIVE_ROLE_BOT, text, text,
+                          run_id ? run_id : "", turn_id ? turn_id : "",
+                          is_final, false, &s_ml);
+}
+
+void orb_moss_live_test_inject_response_ended(const char *run_id, const char *turn_id,
+                                              const char *status)
+{
+    on_live_response_ended(run_id, turn_id, status, &s_ml);
+}
+
+void orb_moss_live_test_inject_audio_done(const char *run_id, const char *turn_id)
+{
+    on_live_audio_done(run_id, turn_id, &s_ml);
+}
+
+void orb_moss_live_test_tick_align(uint64_t now_ms)
+{
+    tick_align_progress(now_ms);
+}
+
+size_t orb_moss_live_test_align_char_count(void)
+{
+    return s_ml.scratch ? s_ml.scratch->align.char_count : 0U;
+}
+
+float orb_moss_live_test_align_rate_wps(void)
+{
+    return s_ml.scratch ? orb_moss_align_get_rate_wps(&s_ml.scratch->align)
+                        : ORB_MOSS_ALIGN_DEFAULT_RATE_WPS;
+}
+
+uint32_t orb_moss_live_test_align_recv_ms(void)
+{
+    return s_ml.scratch ? s_ml.scratch->align.recv_audio_ms : 0U;
+}
+
+bool orb_moss_live_test_align_audio_dropped(void)
+{
+    return s_ml.scratch ? s_ml.scratch->align.audio_dropped : false;
 }
 
 void orb_moss_live_test_inject_emotion(const char *emo_str, float intensity)

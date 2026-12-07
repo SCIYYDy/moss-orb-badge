@@ -732,7 +732,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *trn = extract_turn_id(data);
         bool rejected = false;
         void (*rev_cb)(const char *, const char *, const char *, void *) = NULL;
-        void (*tr_ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
+        void (*tr_ex_cb)(svc_live_role_t, const char *, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*tr_cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -756,12 +756,12 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             if (rev_cb) {
                 rev_cb(txt, stb, trn, ud);
             } else if (tr_ex_cb) {
-                tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, false, false, ud);
+                tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, "", trn, false, false, ud);
             } else if (tr_cb) {
                 tr_cb(SVC_LIVE_ROLE_USER, txt, stb, false, ud);
             }
         } else if (tr_ex_cb) {
-            tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, false, true, ud);
+            tr_ex_cb(SVC_LIVE_ROLE_USER, txt, stb, "", trn, false, true, ud);
         }
     } else if (strcmp(action, "input.transcript.updated") == 0 ||
                strcmp(action, "input.transcript.done") == 0) {
@@ -772,7 +772,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *stb = (cJSON_IsString(jstb) && jstb->valuestring) ? jstb->valuestring : txt;
         const char *trn = extract_turn_id(data);
         bool rejected = false;
-        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
+        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -816,7 +816,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         ud = live->user_data;
         live_unlock(live);
         if (ex_cb) {
-            ex_cb(SVC_LIVE_ROLE_USER, txt, stb, trn, is_final, rejected, ud);
+            ex_cb(SVC_LIVE_ROLE_USER, txt, stb, "", trn, is_final, rejected, ud);
         } else if (cb && !rejected) {
             cb(SVC_LIVE_ROLE_USER, txt, stb, is_final, ud);
         }
@@ -824,9 +824,11 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
                strcmp(action, "output.transcript.done") == 0) {
         bool is_final = (strcmp(action, "output.transcript.done") == 0);
         const cJSON *jtxt = data ? cJSON_GetObjectItemCaseSensitive(data, "text") : NULL;
+        const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
         const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+        const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *trn = extract_turn_id(data);
-        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, bool, bool, void *) = NULL;
+        void (*ex_cb)(svc_live_role_t, const char *, const char *, const char *, const char *, bool, bool, void *) = NULL;
         void (*cb)(svc_live_role_t, const char *, const char *, bool, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -836,9 +838,25 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         ud = live->user_data;
         live_unlock(live);
         if (ex_cb) {
-            ex_cb(SVC_LIVE_ROLE_BOT, txt, txt, trn, is_final, false, ud);
+            ex_cb(SVC_LIVE_ROLE_BOT, txt, txt, rid, trn, is_final, false, ud);
         } else if (cb) {
             cb(SVC_LIVE_ROLE_BOT, txt, txt, is_final, ud);
+        }
+    } else if (strcmp(action, "response.ended") == 0) {
+        const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
+        const cJSON *jtid = data ? cJSON_GetObjectItemCaseSensitive(data, "turn_id") : NULL;
+        const cJSON *jsts = data ? cJSON_GetObjectItemCaseSensitive(data, "status") : NULL;
+        const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
+        const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
+        const char *sts = (cJSON_IsString(jsts) && jsts->valuestring) ? jsts->valuestring : "";
+        void (*cb)(const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        cb = live->cbs.on_response_ended;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(rid, tid, sts, ud);
         }
     } else if (strcmp(action, "response.function_call_arguments.done") == 0) {
         const cJSON *jcid = data ? cJSON_GetObjectItemCaseSensitive(data, "call_id") : NULL;
