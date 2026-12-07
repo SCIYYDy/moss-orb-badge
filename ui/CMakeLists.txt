@@ -32,6 +32,7 @@ set(ORB_UI_SRCS
     "apps/orb_app_settings.c"
     "apps/moss/orb_moss_subtitle.c"
     "apps/moss/orb_moss_align.c"
+    "apps/moss/orb_moss_ticker.c"
 )
 
 if(ESP_PLATFORM)

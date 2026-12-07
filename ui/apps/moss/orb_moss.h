@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -93,6 +94,14 @@ void orb_moss_push_user_text(const char *text, bool is_final);
 
 /** Push partial or final MOSS bot reply subtitle (1 line, circular safe). */
 void orb_moss_push_bot_text(const char *text, bool is_final);
+
+/**
+ * Push spoken character progress (UTF-8 codepoint count) for the active MOSS bot reply.
+ * Reveals only the first `spoken_chars` characters of the bot subtitle ticker so the
+ * latest visible character tracks actual audio playback. Passing a new `run_id` starts
+ * progress tracking for the new reply.
+ */
+void orb_moss_push_bot_progress(const char *run_id, size_t spoken_chars);
 
 /**
  * Push normalized live audio levels [0.0, 1.0]:
