@@ -3,6 +3,9 @@
 #include "lvgl.h"
 #include <math.h>
 #include <stddef.h>
+#include <stdio.h>
+
+#define FAKE_BOT_CHARS_PER_SEC_X10 45U /* 4.5 chars/sec simulated playback speed */
 
 typedef struct {
     uint32_t           duration_ms;
@@ -11,6 +14,8 @@ typedef struct {
     float              intensity;
     const char        *user_partial;
     uint32_t           user_partial_ms;
+    const char        *user_mid;
+    uint32_t           user_mid_ms;
     const char        *user_final;
     uint32_t           user_final_ms;
     const char        *bot_partial;
@@ -67,25 +72,27 @@ static const fake_step_t s_script[] = {
         .bot_final_ms   = 600,
         .has_spk_audio  = true,
     },
-    /* 4: Turn 2 Listening */
+    /* 4: Turn 2 Listening — long incremental ASR input (short -> overflowing -> deep scroll) */
     {
-        .duration_ms     = 1600,
+        .duration_ms     = 2400,
         .state           = ORB_MOSS_STATE_LISTENING,
         .emotion         = ORB_MOSS_EMO_HAPPY,
         .intensity       = 0.55f,
-        .user_partial    = "我刚中了个",
+        .user_partial    = "小圆，今天心情超好，",
         .user_partial_ms = 200,
-        .user_final      = "我刚中了个超级大奖！",
-        .user_final_ms   = 700,
+        .user_mid        = "小圆，今天心情超好，能不能讲一个关于宇宙星辰",
+        .user_mid_ms     = 800,
+        .user_final      = "小圆，今天心情超好，能不能讲一个关于宇宙星辰和温柔晚风的暖心小故事呀？",
+        .user_final_ms   = 1400,
         .has_mic_audio   = true,
     },
-    /* 5: Turn 2 Speaking (surprised — designed to be interrupted by tap or barge-in) */
+    /* 5: Turn 2 Speaking (surprised — 91-char long reply at 4.5 chars/s for progressive scroll & interrupt) */
     {
-        .duration_ms    = 2200,
+        .duration_ms    = 22000,
         .state          = ORB_MOSS_STATE_SPEAKING,
         .emotion        = ORB_MOSS_EMO_SURPRISED,
         .intensity      = 0.95f,
-        .bot_final      = "哇真的吗？快讲是什么奖品！",
+        .bot_final      = "好呀！那我就讲一个暖心的小故事吧。在无边宇宙的星光深处，有一只发光的小圆伴侣，日夜在桌面静静陪着你，大风还是雨夜，只要轻点屏幕，小圆就会亮起来，用最温柔的灯光和笑声陪你度过好梦夜晚！",
         .bot_final_ms   = 0,
         .has_spk_audio  = true,
     },
@@ -193,12 +200,39 @@ typedef struct {
     uint32_t    step_elapsed_ms;
     uint32_t    last_tick_ms;
     bool        sent_user_partial;
+    bool        sent_user_mid;
     bool        sent_user_final;
     bool        sent_bot_partial;
     bool        sent_bot_final;
+    uint32_t    bot_run_seq;
+    char        bot_run_id[24];
+    uint32_t    bot_speak_ms;
+    size_t      bot_spoken_chars;
+    size_t      bot_total_chars;
 } fake_ctx_t;
 
 static fake_ctx_t s_fake;
+
+static size_t fake_utf8_char_count(const char *s)
+{
+    if (!s) return 0;
+    size_t count = 0;
+    for (size_t i = 0; s[i] != '\0'; i++) {
+        if ((((unsigned char)s[i]) & 0xC0U) != 0x80U) {
+            count++;
+        }
+    }
+    return count;
+}
+
+static void fake_push_bot_text_snapshot(const char *text, bool is_final)
+{
+    s_fake.bot_total_chars = fake_utf8_char_count(text);
+    orb_moss_push_bot_text(text, is_final);
+    if (s_fake.bot_spoken_chars > s_fake.bot_total_chars) {
+        s_fake.bot_spoken_chars = s_fake.bot_total_chars;
+    }
+}
 
 static void enter_step(int idx)
 {
@@ -208,11 +242,22 @@ static void enter_step(int idx)
     s_fake.step_idx = idx;
     s_fake.step_elapsed_ms = 0;
     s_fake.sent_user_partial = false;
+    s_fake.sent_user_mid = false;
     s_fake.sent_user_final = false;
     s_fake.sent_bot_partial = false;
     s_fake.sent_bot_final = false;
 
     const fake_step_t *st = &s_script[idx];
+    if (st->state == ORB_MOSS_STATE_SPEAKING) {
+        s_fake.bot_run_seq++;
+        snprintf(s_fake.bot_run_id, sizeof(s_fake.bot_run_id),
+                 "fake-run-%u", (unsigned)s_fake.bot_run_seq);
+        s_fake.bot_speak_ms     = 0;
+        s_fake.bot_spoken_chars = 0;
+        s_fake.bot_total_chars  = 0;
+        orb_moss_push_bot_progress(s_fake.bot_run_id, 0);
+    }
+
     orb_moss_push_state(st->state);
     orb_moss_push_emotion(st->emotion, st->intensity);
 
@@ -220,16 +265,20 @@ static void enter_step(int idx)
         orb_moss_push_user_text(st->user_partial, false);
         s_fake.sent_user_partial = true;
     }
+    if (st->user_mid && st->user_mid_ms == 0) {
+        orb_moss_push_user_text(st->user_mid, false);
+        s_fake.sent_user_mid = true;
+    }
     if (st->user_final && st->user_final_ms == 0) {
         orb_moss_push_user_text(st->user_final, true);
         s_fake.sent_user_final = true;
     }
     if (st->bot_partial && st->bot_partial_ms == 0) {
-        orb_moss_push_bot_text(st->bot_partial, false);
+        fake_push_bot_text_snapshot(st->bot_partial, false);
         s_fake.sent_bot_partial = true;
     }
     if (st->bot_final && st->bot_final_ms == 0) {
-        orb_moss_push_bot_text(st->bot_final, true);
+        fake_push_bot_text_snapshot(st->bot_final, true);
         s_fake.sent_bot_final = true;
     }
 
@@ -277,6 +326,11 @@ static void fake_timer_cb(lv_timer_t *t)
         orb_moss_push_user_text(st->user_partial, false);
         s_fake.sent_user_partial = true;
     }
+    if (st->user_mid && !s_fake.sent_user_mid &&
+        s_fake.step_elapsed_ms >= st->user_mid_ms) {
+        orb_moss_push_user_text(st->user_mid, false);
+        s_fake.sent_user_mid = true;
+    }
     if (st->user_final && !s_fake.sent_user_final &&
         s_fake.step_elapsed_ms >= st->user_final_ms) {
         orb_moss_push_user_text(st->user_final, true);
@@ -284,13 +338,29 @@ static void fake_timer_cb(lv_timer_t *t)
     }
     if (st->bot_partial && !s_fake.sent_bot_partial &&
         s_fake.step_elapsed_ms >= st->bot_partial_ms) {
-        orb_moss_push_bot_text(st->bot_partial, false);
+        fake_push_bot_text_snapshot(st->bot_partial, false);
         s_fake.sent_bot_partial = true;
     }
     if (st->bot_final && !s_fake.sent_bot_final &&
         s_fake.step_elapsed_ms >= st->bot_final_ms) {
-        orb_moss_push_bot_text(st->bot_final, true);
+        fake_push_bot_text_snapshot(st->bot_final, true);
         s_fake.sent_bot_final = true;
+    }
+
+    /* Advance simulated bot speech progress at ~4.5 chars/sec while speaking */
+    if (st->state == ORB_MOSS_STATE_SPEAKING && s_fake.bot_total_chars > 0) {
+        s_fake.bot_speak_ms += dt_ms;
+        size_t target = (size_t)(((uint64_t)s_fake.bot_speak_ms * FAKE_BOT_CHARS_PER_SEC_X10) / 10000ULL);
+        if (s_fake.bot_speak_ms >= 80U) {
+            target += 1U;
+        }
+        if (target > s_fake.bot_total_chars) {
+            target = s_fake.bot_total_chars;
+        }
+        if (target > s_fake.bot_spoken_chars) {
+            s_fake.bot_spoken_chars = target;
+            orb_moss_push_bot_progress(s_fake.bot_run_id, s_fake.bot_spoken_chars);
+        }
     }
 
     float mic = st->has_mic_audio ? synth_speech_envelope(s_fake.step_elapsed_ms, 0.4f) : 0.0f;
@@ -335,6 +405,10 @@ static void fake_interrupt(void *ctx)
     (void)ctx;
     if (!s_fake.running) {
         return;
+    }
+    /* Freeze spoken bot subtitle strictly at current playback position on interrupt */
+    if (s_script[s_fake.step_idx].state == ORB_MOSS_STATE_SPEAKING && s_fake.bot_run_id[0]) {
+        orb_moss_push_bot_progress(s_fake.bot_run_id, s_fake.bot_spoken_chars);
     }
     orb_moss_push_level(0.0f, 0.0f);
 
