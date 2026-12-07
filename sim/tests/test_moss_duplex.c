@@ -136,6 +136,39 @@ void orb_moss_push_bot_text(const char *text, bool is_final)
     snprintf(s_last_bot_text, sizeof(s_last_bot_text), "%s", text ? text : "");
 }
 
+void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progressive)
+{
+    (void)run_seq;
+    (void)run_id;
+    (void)progressive;
+    s_last_bot_text[0] = '\0';
+}
+
+void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_final)
+{
+    (void)run_seq;
+    (void)is_final;
+    s_bot_text_pushes++;
+    snprintf(s_last_bot_text, sizeof(s_last_bot_text), "%s", text ? text : "");
+}
+
+void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
+{
+    (void)run_seq;
+    (void)spoken_chars;
+}
+
+void orb_moss_push_bot_freeze(uint32_t run_seq, size_t frozen_chars)
+{
+    (void)run_seq;
+    (void)frozen_chars;
+}
+
+void orb_moss_push_bot_clear(void)
+{
+    s_last_bot_text[0] = '\0';
+}
+
 void orb_moss_push_level(float mic, float speaker)
 {
     (void)mic;

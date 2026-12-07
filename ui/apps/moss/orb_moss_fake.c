@@ -228,7 +228,7 @@ static size_t fake_utf8_char_count(const char *s)
 static void fake_push_bot_text_snapshot(const char *text, bool is_final)
 {
     s_fake.bot_total_chars = fake_utf8_char_count(text);
-    orb_moss_push_bot_text(text, is_final);
+    orb_moss_push_bot_run_text(s_fake.bot_run_seq, text, is_final);
     if (s_fake.bot_spoken_chars > s_fake.bot_total_chars) {
         s_fake.bot_spoken_chars = s_fake.bot_total_chars;
     }
@@ -250,12 +250,13 @@ static void enter_step(int idx)
     const fake_step_t *st = &s_script[idx];
     if (st->state == ORB_MOSS_STATE_SPEAKING) {
         s_fake.bot_run_seq++;
+        if (s_fake.bot_run_seq == 0) s_fake.bot_run_seq = 1;
         snprintf(s_fake.bot_run_id, sizeof(s_fake.bot_run_id),
                  "fake-run-%u", (unsigned)s_fake.bot_run_seq);
         s_fake.bot_speak_ms     = 0;
         s_fake.bot_spoken_chars = 0;
         s_fake.bot_total_chars  = 0;
-        orb_moss_push_bot_progress(s_fake.bot_run_id, 0);
+        orb_moss_push_bot_start(s_fake.bot_run_seq, s_fake.bot_run_id, true);
     }
 
     orb_moss_push_state(st->state);
@@ -359,7 +360,7 @@ static void fake_timer_cb(lv_timer_t *t)
         }
         if (target > s_fake.bot_spoken_chars) {
             s_fake.bot_spoken_chars = target;
-            orb_moss_push_bot_progress(s_fake.bot_run_id, s_fake.bot_spoken_chars);
+            orb_moss_push_bot_progress(s_fake.bot_run_seq, s_fake.bot_spoken_chars);
         }
     }
 
@@ -407,8 +408,8 @@ static void fake_interrupt(void *ctx)
         return;
     }
     /* Freeze spoken bot subtitle strictly at current playback position on interrupt */
-    if (s_script[s_fake.step_idx].state == ORB_MOSS_STATE_SPEAKING && s_fake.bot_run_id[0]) {
-        orb_moss_push_bot_progress(s_fake.bot_run_id, s_fake.bot_spoken_chars);
+    if (s_script[s_fake.step_idx].state == ORB_MOSS_STATE_SPEAKING && s_fake.bot_run_seq != 0) {
+        orb_moss_push_bot_freeze(s_fake.bot_run_seq, s_fake.bot_spoken_chars);
     }
     orb_moss_push_level(0.0f, 0.0f);
 

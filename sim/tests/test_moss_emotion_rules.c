@@ -71,6 +71,23 @@ const char *orb_moss_emotion_to_str(orb_moss_emotion_t emotion)
 void orb_moss_push_state(orb_moss_state_t state) { (void)state; }
 void orb_moss_push_user_text(const char *text, bool is_final) { (void)text; (void)is_final; }
 void orb_moss_push_bot_text(const char *text, bool is_final) { (void)text; (void)is_final; }
+void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progressive)
+{
+    (void)run_seq; (void)run_id; (void)progressive;
+}
+void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_final)
+{
+    (void)run_seq; (void)text; (void)is_final;
+}
+void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
+{
+    (void)run_seq; (void)spoken_chars;
+}
+void orb_moss_push_bot_freeze(uint32_t run_seq, size_t frozen_chars)
+{
+    (void)run_seq; (void)frozen_chars;
+}
+void orb_moss_push_bot_clear(void) {}
 void orb_moss_push_level(float mic, float speaker) { (void)mic; (void)speaker; }
 void orb_moss_push_user_speaking(bool active) { (void)active; }
 

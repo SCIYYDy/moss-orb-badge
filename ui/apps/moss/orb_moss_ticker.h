@@ -72,6 +72,18 @@ size_t orb_moss_ticker_get_visible_chars(const orb_moss_ticker_t *t);
 /** Query whether any visible text is currently non-empty. */
 bool orb_moss_ticker_has_visible_text(const orb_moss_ticker_t *t);
 
+/** Query current integer horizontal draw offset (px; >0 centered, <0 scrolled left). */
+int32_t orb_moss_ticker_get_drawn_x(const orb_moss_ticker_t *t);
+
+/** Query current left-edge fade mask opacity [0..255]. */
+uint8_t orb_moss_ticker_get_fade_opa(const orb_moss_ticker_t *t);
+
+/** Query current overall ticker opacity [0..255]. */
+uint8_t orb_moss_ticker_get_opa(const orb_moss_ticker_t *t);
+
+/** Query current NUL-terminated visible UTF-8 text (empty string if none). */
+const char *orb_moss_ticker_get_visible_text(const orb_moss_ticker_t *t);
+
 #ifdef __cplusplus
 }
 #endif

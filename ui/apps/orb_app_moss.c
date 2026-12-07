@@ -40,7 +40,11 @@ typedef struct {
     orb_moss_ticker_t *ticker;
     bool               has_text;
     bool               is_final;
+    bool               has_run;
     bool               progress_active;
+    bool               frozen;
+    uint32_t           run_seq;
+    uint32_t           last_run_seq;
     char               run_id[80];
     size_t             spoken_chars;
     uint32_t           age_ms;
@@ -186,6 +190,43 @@ static void update_status_hint(void)
     }
 }
 
+static void clear_subtitle_text_only(subtitle_slot_t *slot)
+{
+    if (!slot || !slot->ticker) return;
+    slot->has_text = false;
+    slot->is_final = false;
+    slot->cur_opa  = 0;
+    orb_moss_ticker_set_opa(slot->ticker, 0);
+    orb_moss_ticker_clear(slot->ticker);
+}
+
+static void clear_subtitle_slot_all(subtitle_slot_t *slot)
+{
+    if (!slot || !slot->ticker) return;
+    clear_subtitle_text_only(slot);
+    slot->has_run         = false;
+    slot->progress_active = false;
+    slot->frozen          = false;
+    slot->run_seq         = 0;
+    slot->run_id[0]       = '\0';
+    slot->spoken_chars    = 0;
+    slot->age_ms          = 0;
+    orb_moss_ticker_set_visible_chars(slot->ticker, SIZE_MAX);
+}
+
+static void ensure_subtitle_visible_opa(subtitle_slot_t *slot)
+{
+    if (!slot || !slot->ticker) return;
+    if (slot->has_text && orb_moss_ticker_has_visible_text(slot->ticker)) {
+        uint8_t max_opa  = slot->max_opa ? slot->max_opa : 255;
+        uint8_t init_opa = (uint8_t)((uint32_t)max_opa * 3 / 4);
+        if (slot->cur_opa < init_opa) {
+            slot->cur_opa = init_opa;
+            orb_moss_ticker_set_opa(slot->ticker, slot->cur_opa);
+        }
+    }
+}
+
 static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
                          uint32_t hold_ms, uint8_t max_opa, bool is_bot)
 {
@@ -193,14 +234,9 @@ static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
     char clean[ORB_MOSS_TICKER_TEXT_CAP];
     size_t clean_len = orb_moss_sanitize_subtitle(text, clean, sizeof(clean));
     if (clean_len == 0) {
-        slot->has_text        = false;
-        slot->is_final        = false;
-        slot->progress_active = false;
-        slot->run_id[0]       = '\0';
-        slot->spoken_chars    = 0;
-        slot->cur_opa         = 0;
-        orb_moss_ticker_set_opa(slot->ticker, 0);
-        orb_moss_ticker_clear(slot->ticker);
+        /* Preserve run identity and progress constraints when a snapshot sanitizes to empty
+         * (e.g. pure-emoji partial); session/run cleanup uses explicit clear_subtitle_slot_all(). */
+        clear_subtitle_text_only(slot);
         return;
     }
 
@@ -227,13 +263,7 @@ static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
     }
 
     /* Ensure immediate visible opacity on first visible frame */
-    if (now_vis) {
-        uint8_t init_opa = (uint8_t)((uint32_t)max_opa * 3 / 4);
-        if (slot->cur_opa < init_opa) {
-            slot->cur_opa = init_opa;
-            orb_moss_ticker_set_opa(slot->ticker, slot->cur_opa);
-        }
-    }
+    ensure_subtitle_visible_opa(slot);
 }
 
 static void tick_subtitle(subtitle_slot_t *slot, uint32_t dt_ms,
@@ -262,13 +292,7 @@ static void tick_subtitle(subtitle_slot_t *slot, uint32_t dt_ms,
     } else if (slot->is_final && !hold_paused && slot->age_ms > slot->hold_ms) {
         uint32_t over = slot->age_ms - slot->hold_ms;
         if (over >= SUB_FADE_OUT_MS) {
-            slot->has_text        = false;
-            slot->progress_active = false;
-            slot->run_id[0]       = '\0';
-            slot->spoken_chars    = 0;
-            slot->cur_opa         = 0;
-            orb_moss_ticker_set_opa(slot->ticker, 0);
-            orb_moss_ticker_clear(slot->ticker);
+            clear_subtitle_slot_all(slot);
             return;
         }
         float u = 1.0f - (float)over / (float)SUB_FADE_OUT_MS;
@@ -445,46 +469,125 @@ void orb_moss_push_bot_text(const char *text, bool is_final)
     update_status_hint();
 }
 
-void orb_moss_push_bot_progress(const char *run_id, size_t spoken_chars)
+void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progressive)
 {
-    if (!s_m.active || !s_m.bot_sub.ticker) return;
+    if (!s_m.active || !s_m.bot_sub.ticker || run_seq == 0) return;
+    if (run_seq <= s_m.bot_sub.last_run_seq) {
+        return;
+    }
+
+    s_m.inactivity_ms           = 0;
+    s_m.bot_sub.has_run         = true;
+    s_m.bot_sub.run_seq         = run_seq;
+    s_m.bot_sub.last_run_seq    = run_seq;
+    s_m.bot_sub.progress_active = progressive;
+    s_m.bot_sub.frozen          = false;
+    s_m.bot_sub.spoken_chars    = 0;
+    s_m.bot_sub.age_ms          = 0;
+    s_m.bot_sub.hold_ms         = SUB_BOT_HOLD_MS;
+    s_m.bot_sub.max_opa         = 255;
+    snprintf(s_m.bot_sub.run_id, sizeof(s_m.bot_sub.run_id), "%s", run_id ? run_id : "");
+
+    clear_subtitle_text_only(&s_m.bot_sub);
+    orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, progressive ? 0U : SIZE_MAX);
+    update_status_hint();
+}
+
+void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_final)
+{
+    if (!s_m.active || !s_m.bot_sub.ticker || run_seq == 0) return;
+    if (!s_m.bot_sub.has_run || run_seq != s_m.bot_sub.run_seq || s_m.bot_sub.frozen) {
+        return;
+    }
+
     s_m.inactivity_ms = 0;
+    set_subtitle(&s_m.bot_sub, text, is_final, SUB_BOT_HOLD_MS, 255, true);
+    update_status_hint();
+}
 
-    const char *rid = run_id ? run_id : "";
-    bool new_run = (!s_m.bot_sub.progress_active) ||
-                   (rid[0] != '\0' && strcmp(s_m.bot_sub.run_id, rid) != 0);
+void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
+{
+    if (!s_m.active || !s_m.bot_sub.ticker || run_seq == 0) return;
+    if (!s_m.bot_sub.has_run || run_seq != s_m.bot_sub.run_seq ||
+        !s_m.bot_sub.progress_active || s_m.bot_sub.frozen) {
+        return;
+    }
 
-    if (new_run) {
-        snprintf(s_m.bot_sub.run_id, sizeof(s_m.bot_sub.run_id), "%s", rid);
-        s_m.bot_sub.progress_active = true;
-        s_m.bot_sub.spoken_chars    = spoken_chars;
-        if (spoken_chars == 0) {
-            /* New run starting at 0 spoken chars: clear previous run's subtitle cleanly */
-            s_m.bot_sub.has_text = false;
-            s_m.bot_sub.is_final = false;
-            s_m.bot_sub.cur_opa  = 0;
-            orb_moss_ticker_set_opa(s_m.bot_sub.ticker, 0);
-            orb_moss_ticker_clear(s_m.bot_sub.ticker);
+    s_m.inactivity_ms = 0;
+    bool changed = (spoken_chars != s_m.bot_sub.spoken_chars);
+    s_m.bot_sub.spoken_chars = spoken_chars;
+    orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, spoken_chars);
+    if (changed && s_m.bot_sub.age_ms > SUB_FADE_IN_MS) {
+        s_m.bot_sub.age_ms = SUB_FADE_IN_MS;
+    }
+
+    ensure_subtitle_visible_opa(&s_m.bot_sub);
+    update_status_hint();
+}
+
+void orb_moss_push_bot_freeze(uint32_t run_seq, size_t frozen_chars)
+{
+    if (!s_m.active || !s_m.bot_sub.ticker || run_seq == 0) return;
+    if (!s_m.bot_sub.has_run || run_seq != s_m.bot_sub.run_seq) {
+        return;
+    }
+
+    s_m.inactivity_ms = 0;
+    if (s_m.bot_sub.frozen) {
+        /* Repeated freeze (e.g. response.interrupted calibration) may only clamp down */
+        if (frozen_chars < s_m.bot_sub.spoken_chars) {
+            s_m.bot_sub.spoken_chars = frozen_chars;
         }
-        orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, spoken_chars);
     } else {
-        bool changed = (spoken_chars != s_m.bot_sub.spoken_chars);
-        s_m.bot_sub.spoken_chars = spoken_chars;
-        orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, spoken_chars);
-        if (changed && s_m.bot_sub.age_ms > SUB_FADE_IN_MS) {
+        s_m.bot_sub.frozen       = true;
+        s_m.bot_sub.spoken_chars = frozen_chars;
+        s_m.bot_sub.is_final     = true;
+        if (s_m.bot_sub.age_ms > SUB_FADE_IN_MS) {
             s_m.bot_sub.age_ms = SUB_FADE_IN_MS;
         }
     }
 
-    if (s_m.bot_sub.has_text && orb_moss_ticker_has_visible_text(s_m.bot_sub.ticker)) {
-        uint8_t max_opa  = s_m.bot_sub.max_opa ? s_m.bot_sub.max_opa : 255;
-        uint8_t init_opa = (uint8_t)((uint32_t)max_opa * 3 / 4);
-        if (s_m.bot_sub.cur_opa < init_opa) {
-            s_m.bot_sub.cur_opa = init_opa;
-            orb_moss_ticker_set_opa(s_m.bot_sub.ticker, s_m.bot_sub.cur_opa);
-        }
+    if (s_m.bot_sub.progress_active) {
+        orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, s_m.bot_sub.spoken_chars);
     }
+    ensure_subtitle_visible_opa(&s_m.bot_sub);
     update_status_hint();
+}
+
+void orb_moss_push_bot_clear(void)
+{
+    if (!s_m.active || !s_m.bot_sub.ticker) return;
+    clear_subtitle_slot_all(&s_m.bot_sub);
+    update_status_hint();
+}
+
+bool orb_moss_get_subtitle_info(bool is_bot, orb_moss_subtitle_info_t *out)
+{
+    if (!out) return false;
+    memset(out, 0, sizeof(*out));
+    out->active = s_m.active;
+    if (!s_m.active) return false;
+
+    const subtitle_slot_t *slot = is_bot ? &s_m.bot_sub : &s_m.user_sub;
+    out->has_ticker      = (slot->ticker != NULL);
+    out->has_text        = slot->has_text;
+    out->is_final        = slot->is_final;
+    out->has_run         = slot->has_run;
+    out->progress_active = slot->progress_active;
+    out->frozen          = slot->frozen;
+    out->run_seq         = slot->run_seq;
+    out->spoken_chars    = slot->spoken_chars;
+    snprintf(out->run_id, sizeof(out->run_id), "%s", slot->run_id);
+    if (slot->ticker) {
+        out->total_chars   = orb_moss_ticker_get_char_count(slot->ticker);
+        out->visible_chars = orb_moss_ticker_get_visible_chars(slot->ticker);
+        out->drawn_x       = orb_moss_ticker_get_drawn_x(slot->ticker);
+        out->fade_opa      = orb_moss_ticker_get_fade_opa(slot->ticker);
+        out->opa           = orb_moss_ticker_get_opa(slot->ticker);
+        snprintf(out->visible_text, sizeof(out->visible_text), "%s",
+                 orb_moss_ticker_get_visible_text(slot->ticker));
+    }
+    return true;
 }
 
 void orb_moss_push_level(float mic, float speaker)
@@ -739,6 +842,7 @@ static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
     bool bot_is_fresh = bot_vis && (s_m.bot_sub.age_ms < SUB_BOT_HOLD_MS);
     bool bot_speaking_progress = (s_m.state == ORB_MOSS_STATE_SPEAKING) &&
                                  s_m.bot_sub.progress_active &&
+                                 !s_m.bot_sub.frozen &&
                                  (!s_m.bot_sub.is_final ||
                                   s_m.bot_sub.spoken_chars < orb_moss_ticker_get_char_count(s_m.bot_sub.ticker));
     bool user_speaking_now = s_m.user_sub.has_text &&

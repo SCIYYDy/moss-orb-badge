@@ -418,3 +418,23 @@ bool orb_moss_ticker_has_visible_text(const orb_moss_ticker_t *t)
 {
     return (t && t->visible_bytes > 0);
 }
+
+int32_t orb_moss_ticker_get_drawn_x(const orb_moss_ticker_t *t)
+{
+    return t ? t->drawn_x : 0;
+}
+
+uint8_t orb_moss_ticker_get_fade_opa(const orb_moss_ticker_t *t)
+{
+    return t ? t->drawn_fade_opa : 0U;
+}
+
+uint8_t orb_moss_ticker_get_opa(const orb_moss_ticker_t *t)
+{
+    return t ? t->opa : 0U;
+}
+
+const char *orb_moss_ticker_get_visible_text(const orb_moss_ticker_t *t)
+{
+    return (t && t->visible_bytes > 0) ? t->visible_text : "";
+}
