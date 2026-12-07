@@ -6,6 +6,7 @@
 #include "orb_platform_net.h"
 #include "svc_live.h"
 
+#include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -27,6 +28,16 @@ void orb_moss_live_test_inject_transcript(svc_live_role_t role, const char *text
 void orb_moss_live_test_inject_transcript_ex(svc_live_role_t role, const char *text,
                                              const char *turn_id, bool is_final,
                                              bool rejected);
+void orb_moss_live_test_inject_output_transcript(const char *run_id, const char *turn_id,
+                                                 const char *text, bool is_final);
+void orb_moss_live_test_inject_response_ended(const char *run_id, const char *turn_id,
+                                              const char *status);
+void orb_moss_live_test_inject_audio_done(const char *run_id, const char *turn_id);
+void orb_moss_live_test_tick_align(uint64_t now_ms);
+size_t orb_moss_live_test_align_char_count(void);
+float orb_moss_live_test_align_rate_wps(void);
+uint32_t orb_moss_live_test_align_recv_ms(void);
+bool orb_moss_live_test_align_audio_dropped(void);
 void orb_moss_live_test_inject_transcript_revised(const char *text, const char *turn_id);
 void orb_moss_live_test_inject_audio_stop(const char *run_id, const char *turn_id);
 int32_t orb_moss_live_test_inject_audio_stop_rc(const char *run_id, const char *turn_id);
@@ -52,6 +63,40 @@ typedef struct {
     uint32_t played_ms;
 } spy_ack_t;
 
+typedef struct {
+    lv_async_cb_t cb;
+    void         *user_data;
+} test_async_item_t;
+
+typedef enum {
+    BOT_EV_START = 1,
+    BOT_EV_TEXT,
+    BOT_EV_PROGRESS,
+    BOT_EV_FREEZE,
+    BOT_EV_CLEAR,
+} bot_ev_type_t;
+
+typedef struct {
+    bot_ev_type_t type;
+    uint32_t      run_seq;
+    bool          flag; /* progressive for START, is_final for TEXT */
+    size_t        chars;
+    char          run_id[80];
+    char          text[192];
+} bot_ev_t;
+
+#define TEST_ASYNC_Q_CAP 256
+#define TEST_BOT_EV_CAP  256
+
+static test_async_item_t s_async_q[TEST_ASYNC_Q_CAP];
+static size_t            s_async_q_head = 0;
+static size_t            s_async_q_tail = 0;
+static size_t            s_async_q_count = 0;
+static int               s_async_reject_count = 0;
+static int               s_async_enqueued_total = 0;
+static int               s_async_drained_total = 0;
+static int               s_async_rejected_total = 0;
+
 static uint64_t          s_now_ms = 1000;
 static int               s_flush_count = 0;
 static uint64_t          s_played_samples = 1600;
@@ -64,6 +109,17 @@ static char              s_last_user_text[192];
 static int               s_user_text_pushes = 0;
 static char              s_last_bot_text[192];
 static int               s_bot_text_pushes = 0;
+static int               s_bot_start_count = 0;
+static int               s_bot_progress_count = 0;
+static int               s_bot_freeze_count = 0;
+static int               s_bot_clear_count = 0;
+static uint32_t          s_last_bot_run_seq = 0;
+static bool              s_last_bot_progressive = false;
+static char              s_last_bot_run_id[80];
+static size_t            s_last_bot_spoken_chars = 0;
+static size_t            s_last_bot_frozen_chars = 0;
+static bot_ev_t          s_bot_evs[TEST_BOT_EV_CAP];
+static size_t            s_bot_ev_count = 0;
 static spy_ack_t         s_ack_log[32];
 static int               s_ack_log_count = 0;
 static int               s_chunk_fail_count = 0;
@@ -71,8 +127,71 @@ static int               s_chunk_fail_rc = ORB_NET_ERR_QUEUE_FULL;
 static int               s_stop_fail_count = 0;
 static int               s_stop_fail_rc = ORB_NET_ERR_QUEUE_FULL;
 
+static bool drain_async_one(void)
+{
+    if (s_async_q_count == 0) return false;
+    test_async_item_t it = s_async_q[s_async_q_head];
+    s_async_q_head = (s_async_q_head + 1U) % TEST_ASYNC_Q_CAP;
+    s_async_q_count--;
+    s_async_drained_total++;
+    if (it.cb) it.cb(it.user_data);
+    return true;
+}
+
+static size_t drain_async_all(void)
+{
+    size_t n = 0;
+    while (drain_async_one()) {
+        n++;
+    }
+    return n;
+}
+
+static void async_q_move_to_tail(size_t rel_idx)
+{
+    if (rel_idx >= s_async_q_count || s_async_q_count <= 1) return;
+    size_t pos = (s_async_q_head + rel_idx) % TEST_ASYNC_Q_CAP;
+    test_async_item_t saved = s_async_q[pos];
+    for (size_t i = rel_idx; i + 1U < s_async_q_count; i++) {
+        size_t dst = (s_async_q_head + i) % TEST_ASYNC_Q_CAP;
+        size_t src = (s_async_q_head + i + 1U) % TEST_ASYNC_Q_CAP;
+        s_async_q[dst] = s_async_q[src];
+    }
+    size_t last = (s_async_q_head + s_async_q_count - 1U) % TEST_ASYNC_Q_CAP;
+    s_async_q[last] = saved;
+}
+
+static void record_bot_ev(bot_ev_type_t type, uint32_t run_seq, const char *run_id,
+                          const char *text, bool flag, size_t chars)
+{
+    if (s_bot_ev_count >= TEST_BOT_EV_CAP) return;
+    bot_ev_t *ev = &s_bot_evs[s_bot_ev_count++];
+    memset(ev, 0, sizeof(*ev));
+    ev->type    = type;
+    ev->run_seq = run_seq;
+    ev->flag    = flag;
+    ev->chars   = chars;
+    if (run_id) snprintf(ev->run_id, sizeof(ev->run_id), "%s", run_id);
+    if (text)   snprintf(ev->text, sizeof(ev->text), "%s", text);
+}
+
 static void reset_spies(void)
 {
+    /* Drain any leftover queued async payloads first so allocated messages are freed */
+    while (s_async_q_count > 0) {
+        test_async_item_t it = s_async_q[s_async_q_head];
+        s_async_q_head = (s_async_q_head + 1U) % TEST_ASYNC_Q_CAP;
+        s_async_q_count--;
+        free(it.user_data);
+    }
+    s_async_q_head = 0;
+    s_async_q_tail = 0;
+    s_async_q_count = 0;
+    s_async_reject_count = 0;
+    s_async_enqueued_total = 0;
+    s_async_drained_total = 0;
+    s_async_rejected_total = 0;
+
     s_now_ms = 1000;
     s_flush_count = 0;
     s_played_samples = 1600;
@@ -85,6 +204,17 @@ static void reset_spies(void)
     s_user_text_pushes = 0;
     s_last_bot_text[0] = '\0';
     s_bot_text_pushes = 0;
+    s_bot_start_count = 0;
+    s_bot_progress_count = 0;
+    s_bot_freeze_count = 0;
+    s_bot_clear_count = 0;
+    s_last_bot_run_seq = 0;
+    s_last_bot_progressive = false;
+    s_last_bot_run_id[0] = '\0';
+    s_last_bot_spoken_chars = 0;
+    s_last_bot_frozen_chars = 0;
+    memset(s_bot_evs, 0, sizeof(s_bot_evs));
+    s_bot_ev_count = 0;
     memset(s_ack_log, 0, sizeof(s_ack_log));
     s_ack_log_count = 0;
     s_chunk_fail_count = 0;
@@ -138,35 +268,43 @@ void orb_moss_push_bot_text(const char *text, bool is_final)
 
 void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progressive)
 {
-    (void)run_seq;
-    (void)run_id;
-    (void)progressive;
+    s_bot_start_count++;
+    s_last_bot_run_seq = run_seq;
+    s_last_bot_progressive = progressive;
+    snprintf(s_last_bot_run_id, sizeof(s_last_bot_run_id), "%s", run_id ? run_id : "");
     s_last_bot_text[0] = '\0';
+    record_bot_ev(BOT_EV_START, run_seq, run_id, NULL, progressive, 0);
 }
 
 void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_final)
 {
-    (void)run_seq;
-    (void)is_final;
     s_bot_text_pushes++;
+    s_last_bot_run_seq = run_seq;
     snprintf(s_last_bot_text, sizeof(s_last_bot_text), "%s", text ? text : "");
+    record_bot_ev(BOT_EV_TEXT, run_seq, NULL, text, is_final, 0);
 }
 
 void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
 {
-    (void)run_seq;
-    (void)spoken_chars;
+    s_bot_progress_count++;
+    s_last_bot_run_seq = run_seq;
+    s_last_bot_spoken_chars = spoken_chars;
+    record_bot_ev(BOT_EV_PROGRESS, run_seq, NULL, NULL, false, spoken_chars);
 }
 
 void orb_moss_push_bot_freeze(uint32_t run_seq, size_t frozen_chars)
 {
-    (void)run_seq;
-    (void)frozen_chars;
+    s_bot_freeze_count++;
+    s_last_bot_run_seq = run_seq;
+    s_last_bot_frozen_chars = frozen_chars;
+    record_bot_ev(BOT_EV_FREEZE, run_seq, NULL, NULL, false, frozen_chars);
 }
 
 void orb_moss_push_bot_clear(void)
 {
+    s_bot_clear_count++;
     s_last_bot_text[0] = '\0';
+    record_bot_ev(BOT_EV_CLEAR, 0, NULL, NULL, false, 0);
 }
 
 void orb_moss_push_level(float mic, float speaker)
@@ -184,7 +322,20 @@ void orb_moss_push_user_speaking(bool active)
 
 bool orb_live_async_call(lv_async_cb_t cb, void *user_data)
 {
-    if (cb) cb(user_data);
+    if (s_async_reject_count > 0) {
+        s_async_reject_count--;
+        s_async_rejected_total++;
+        return false;
+    }
+    if (s_async_q_count >= TEST_ASYNC_Q_CAP) {
+        s_async_rejected_total++;
+        return false;
+    }
+    s_async_q[s_async_q_tail].cb        = cb;
+    s_async_q[s_async_q_tail].user_data = user_data;
+    s_async_q_tail = (s_async_q_tail + 1U) % TEST_ASYNC_Q_CAP;
+    s_async_q_count++;
+    s_async_enqueued_total++;
     return true;
 }
 
@@ -285,10 +436,13 @@ static void test_server_only_stop_and_rejection(void)
 
     /* Enter READY -> SPEAKING */
     orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+    ORB_TEST_CHECK(s_async_q_count > 0);
+    ORB_TEST_CHECK(drain_async_all() > 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
 
     orb_moss_live_test_inject_state(SVC_LIVE_STATE_SPEAKING);
     orb_moss_live_test_inject_audio_started("run-1", "1", "speech");
+    drain_async_all();
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_CHECK(!orb_moss_live_test_barge_in_flushed());
@@ -299,6 +453,7 @@ static void test_server_only_stop_and_rejection(void)
     for (int f = 0; f < 10; f++) {
         orb_moss_live_test_inject_mic_frame(loud, 320, true);
     }
+    drain_async_all();
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
     ORB_TEST_CHECK(!orb_moss_live_test_barge_in_flushed());
@@ -306,12 +461,14 @@ static void test_server_only_stop_and_rejection(void)
     /* 2. Server input.speech.started during SPEAKING lights up duplex halo,
      *    updates revised user caption, and NEVER stops playback */
     orb_moss_live_test_inject_input_speech(true);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_speaking_on_count, 1);
     ORB_TEST_CHECK(s_last_user_speaking);
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
 
     orb_moss_live_test_inject_transcript_revised("嗯", "2");
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, 1);
     ORB_TEST_EQ_STR(s_last_user_text, "嗯");
     ORB_TEST_EQ_INT(s_flush_count, 0);
@@ -320,6 +477,7 @@ static void test_server_only_stop_and_rejection(void)
     /* 3. Server rejects (input.speech.stopped without response.audio.stop):
      *    halo fades out, rejection counted, MOSS keeps speaking */
     orb_moss_live_test_inject_input_speech(false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_speaking_off_count, 1);
     ORB_TEST_CHECK(!s_last_user_speaking);
     ORB_TEST_EQ_INT(s_flush_count, 0);
@@ -337,16 +495,19 @@ static void test_server_only_stop_and_rejection(void)
     /* 4. Real server barge-in: input.speech.started -> response.audio.stop -> response.interrupted
      *    ONLY response.audio.stop flushes playback and switches UI to LISTENING */
     orb_moss_live_test_inject_input_speech(true);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
 
     orb_moss_live_test_inject_audio_stop("run-1", "1");
+    drain_async_all();
     ORB_TEST_EQ_INT(s_flush_count, 1);
     ORB_TEST_CHECK(orb_moss_live_test_barge_in_flushed());
     ORB_TEST_CHECK(!s_last_user_speaking);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
 
     orb_moss_live_test_inject_interrupted("run-1", "1", "好呀");
+    drain_async_all();
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_INT(st.barge_in_stops, 1);
     ORB_TEST_EQ_INT(st.interrupted_events, 1);
@@ -407,6 +568,7 @@ static void test_bounded_ack_queue_for_server_stop_and_tap_interrupt(void)
     /* 1600 samples of chunk 1 played + 800 samples (50 ms) of chunk 2 */
     s_played_samples = 4000 + 2400;
     orb_moss_live_test_user_tap_interrupt();
+    drain_async_all();
     ORB_TEST_EQ_INT(s_flush_count, 2);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
     ORB_TEST_EQ_INT(orb_moss_live_test_pending_acks(), 0);
@@ -432,10 +594,11 @@ static void test_disconnect_conn_gen_cleans_playback_acks_and_subtitles(void)
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "你好小圆", "1", true, false);
     set_state_both(SVC_LIVE_STATE_SPEAKING);
     orb_moss_live_test_inject_audio_started("run-dc-1", "1", "speech");
-    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_BOT, "我在听呢", "1", false, false);
+    orb_moss_live_test_inject_output_transcript("run-dc-1", "1", "我在听呢", false);
     orb_moss_live_test_inject_audio_chunk("run-dc-1", "1", "1", pcm, 1600);
     orb_moss_live_test_inject_audio_chunk("run-dc-1", "1", "2", pcm, 1600);
     orb_moss_live_test_inject_input_speech(true);
+    drain_async_all();
     ORB_TEST_CHECK(s_last_user_speaking);
     ORB_TEST_CHECK(orb_moss_live_test_stage_bytes() > 0);
 
@@ -447,6 +610,7 @@ static void test_disconnect_conn_gen_cleans_playback_acks_and_subtitles(void)
     orb_moss_live_test_inject_audio_started("run-dc-2", "2", "speech");
     orb_moss_live_test_inject_audio_chunk("run-dc-2", "2", "1", pcm, 1600);
     orb_moss_live_test_inject_input_speech(true);
+    drain_async_all();
     ORB_TEST_CHECK(s_last_user_speaking);
     ORB_TEST_CHECK(orb_moss_live_test_stage_bytes() > 0);
 
@@ -455,6 +619,7 @@ static void test_disconnect_conn_gen_cleans_playback_acks_and_subtitles(void)
 
     /* Disconnect -> RECONNECT_WAIT must flush playback, stage, ack_q, halo, subtitles */
     set_state_both(SVC_LIVE_STATE_RECONNECT_WAIT);
+    drain_async_all();
     ORB_TEST_EQ_INT(orb_moss_live_test_conn_gen(), g0 + 1);
     ORB_TEST_EQ_INT(s_flush_count, flushes_before + 1);
     ORB_TEST_EQ_INT(orb_moss_live_test_stage_bytes(), 0);
@@ -478,6 +643,7 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     /* User asks a real question in READY */
     set_state_both(SVC_LIVE_STATE_READY);
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "我好难过", "1", true, false);
+    drain_async_all();
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
     ORB_TEST_EQ_STR(s_last_user_text, "我好难过");
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
@@ -489,17 +655,20 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     /* Concurrent interference during SPEAKING (named turn="2") */
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_transcript_revised("哎呀", "2");
+    drain_async_all();
     /* Concurrent revised must NOT overwrite pending_user_text */
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
 
     /* Server rejects (speech.stopped while still SPEAKING) */
     orb_moss_live_test_inject_input_speech(false);
+    drain_async_all();
     orb_moss_live_stats_t st;
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_INT(st.barge_in_rejections, 1);
 
     /* Playback finishes -> state transitions to READY BEFORE trailing transcript.done arrives */
     set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
     int pushes_before = s_user_text_pushes;
 
@@ -507,6 +676,7 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
      * MUST NOT overwrite user subtitle, pending_user_text, last_user_text, or enter THINKING! */
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "哎呀，我水杯放哪儿去了",
                                             "2", true, false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
@@ -519,8 +689,10 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_input_speech(false);
     set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
     pushes_before = s_user_text_pushes;
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "嗯嗯", "3", true, false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
@@ -529,6 +701,7 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_input_speech(false);
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "明天天气怎么样", "4", true, false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before + 1);
     ORB_TEST_EQ_STR(s_last_user_text, "明天天气怎么样");
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "明天天气怎么样");
@@ -543,6 +716,7 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     /* Establish prior accepted user context */
     set_state_both(SVC_LIVE_STATE_READY);
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "我好难过", "1", true, false);
+    drain_async_all();
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
 
@@ -553,14 +727,17 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     /* Overlapping user speech begins during SPEAKING (named turn="2") */
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_transcript_revised("哎呀", "2");
+    drain_async_all();
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
 
     /* Playback finishes -> state returns to READY BEFORE speech.stopped arrives (NO audio.stop!) */
     set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
 
     /* Now input.speech.stopped arrives in READY -> MUST still be attributed as rejected */
     orb_moss_live_test_inject_input_speech(false);
+    drain_async_all();
     orb_moss_live_stats_t st;
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_INT(st.barge_in_rejections, 1);
@@ -570,6 +747,7 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     int pushes_before = s_user_text_pushes;
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "哎呀，我水杯放哪儿去了",
                                             "2", true, false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
@@ -581,9 +759,11 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     orb_moss_live_test_inject_audio_started("run-pb-2", "2", "speech");
     orb_moss_live_test_inject_input_speech(true);
     set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
     pushes_before = s_user_text_pushes;
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "自言自语", "3", true, false);
     orb_moss_live_test_inject_input_speech(false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
@@ -594,6 +774,7 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_input_speech(false);
     orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "明天天气怎么样", "4", true, false);
+    drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before + 1);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "明天天气怎么样");
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
@@ -676,6 +857,448 @@ static void test_ack_queue_requeues_and_retries_on_ws_backpressure(void)
     ORB_TEST_EQ_INT(s_ack_log[0].played_ms, 50);
 }
 
+static void step_playback_ms(uint32_t total_ms, uint32_t step_ms, bool drain_each)
+{
+    uint32_t elapsed = 0;
+    while (elapsed < total_ms) {
+        uint32_t dt = (total_ms - elapsed < step_ms) ? (total_ms - elapsed) : step_ms;
+        s_played_samples += (uint64_t)dt * 16ULL; /* 16 samples/ms @ 16 kHz */
+        s_now_ms += dt;
+        orb_moss_live_test_tick_align(s_now_ms);
+        if (drain_each) {
+            drain_async_all();
+        }
+        elapsed += dt;
+    }
+}
+
+/* ---- P3 Subtitle Regression Tests (B1, B2, I1, I2, I3, I4) ---- */
+
+static void test_b1_stale_run_progress_and_disconnect_gen_race(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms @ 16 kHz */
+    memset(pcm, 0x08, sizeof(pcm));
+
+    /* 1. Run A queues PROGRESS; Run B starts + posts TEXT before A:PROGRESS is consumed.
+     *    Move A:PROGRESS after B:START/B:TEXT (reproducing worker-vs-RX enqueue race). */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-b1-a", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-b1-a", "1", "第一轮一二三四五六", true);
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-b1-a", "1", "1", pcm, 3200);
+    }
+    drain_async_all();
+    uint32_t seq_a = s_last_bot_run_seq;
+    ORB_TEST_CHECK(seq_a >= 1);
+
+    /* Tick align for Run A -> queues PROGRESS(seq_a) without draining yet */
+    s_played_samples = 16000; /* 1000 ms */
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    ORB_TEST_EQ_INT((int)s_async_q_count, 1);
+
+    /* Run B starts and delivers text before A's progress reaches LVGL */
+    s_played_samples = 16000;
+    orb_moss_live_test_inject_audio_started("run-b1-b", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-b1-b", "2", "第二轮测试", false);
+    ORB_TEST_CHECK(s_async_q_count >= 3);
+
+    /* Reorder A:PROGRESS (index 0) behind B:START + B:TEXT */
+    async_q_move_to_tail(0);
+    size_t ev_before = s_bot_ev_count;
+    int prog_before = s_bot_progress_count;
+    drain_async_all();
+
+    /* B:START and B:TEXT must apply; stale A:PROGRESS MUST be dropped by LVGL consumer */
+    bool saw_b_start = false;
+    bool saw_b_text  = false;
+    bool saw_stale_prog = false;
+    uint32_t seq_b = 0;
+    for (size_t i = ev_before; i < s_bot_ev_count; i++) {
+        if (s_bot_evs[i].type == BOT_EV_START && strcmp(s_bot_evs[i].run_id, "run-b1-b") == 0) {
+            saw_b_start = true;
+            seq_b = s_bot_evs[i].run_seq;
+        } else if (s_bot_evs[i].type == BOT_EV_TEXT && s_bot_evs[i].run_seq == seq_b) {
+            saw_b_text = true;
+        } else if (s_bot_evs[i].type == BOT_EV_PROGRESS) {
+            saw_stale_prog = true;
+        }
+    }
+    ORB_TEST_CHECK(saw_b_start);
+    ORB_TEST_CHECK(saw_b_text);
+    ORB_TEST_CHECK(seq_b > seq_a);
+    ORB_TEST_CHECK(!saw_stale_prog);
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before);
+
+    /* 2. Run B queues PROGRESS(seq_b), then FREEZE(seq_b) overtakes it -> delayed PROGRESS dropped */
+    /* Run A had 32000 samples enqueued without flush, so Run B starts at sample 32000. */
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-b1-b", "2", "1", pcm, 3200);
+    }
+    s_played_samples = 32000 + 12800; /* 800 ms into Run B */
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    ORB_TEST_EQ_INT((int)s_async_q_count, 1); /* queued B:PROGRESS */
+
+    s_played_samples = 32000 + 3200; /* stop flushed earlier at 200 ms */
+    orb_moss_live_test_inject_audio_stop("run-b1-b", "2");
+    async_q_move_to_tail(0); /* delayed B:PROGRESS arrives AFTER B:FREEZE */
+
+    int freeze_before = s_bot_freeze_count;
+    prog_before = s_bot_progress_count;
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_freeze_count, freeze_before + 1);
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before); /* post-freeze PROGRESS dropped */
+
+    /* 3. Disconnect conn_gen race: Run C queues PROGRESS(conn_gen=1), then disconnect bumps conn_gen=2 */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 35200;
+    orb_moss_live_test_inject_audio_started("run-b1-c", "3", "speech");
+    orb_moss_live_test_inject_output_transcript("run-b1-c", "3", "断线前的一句话", true);
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-b1-c", "3", "1", pcm, 3200);
+    }
+    drain_async_all();
+
+    s_played_samples = 35200 + 16000;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    ORB_TEST_EQ_INT((int)s_async_q_count, 1); /* C:PROGRESS(conn_gen=1) queued */
+
+    int clear_before = s_bot_clear_count;
+    prog_before = s_bot_progress_count;
+    set_state_both(SVC_LIVE_STATE_RECONNECT_WAIT);
+    drain_async_all();
+
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before); /* stale conn_gen=1 progress dropped */
+    ORB_TEST_EQ_INT(s_bot_clear_count, clear_before + 1);
+}
+
+static void test_b2_early_text_before_audio_and_text_only_after_stop(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms */
+    memset(pcm, 0x05, sizeof(pcm));
+
+    /* 1. Text arrives BEFORE audio.started for the same run_id -> staged & adopted cleanly */
+    set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
+    s_bot_ev_count = 0;
+
+    orb_moss_live_test_inject_output_transcript("run-b2-early", "1", "早到的", false);
+    orb_moss_live_test_inject_output_transcript("run-b2-early", "1", "早到的一整句话", true);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, 0); /* still staged awaiting audio.started or response.ended */
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-b2-early", "1", "speech");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_CHECK(s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-b2-early");
+    ORB_TEST_EQ_STR(s_last_bot_text, "早到的一整句话");
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_char_count(), 7);
+
+    /* Feed audio + play to completion in realistic 50 ms ticks -> all 7 chars revealed */
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-b2-early", "1", "1", pcm, 3200);
+    }
+    orb_moss_live_test_inject_audio_done("run-b2-early", "1");
+    step_playback_ms(2000, 50, true);
+    ORB_TEST_EQ_INT((int)s_last_bot_spoken_chars, 7);
+
+    /* 2. Interrupt Run A, then verify:
+     *    - late text for stopped Run A is dropped;
+     *    - next text-only backchannel Run B ("嗯") with response.ended is NOT swallowed! */
+    orb_moss_live_test_inject_audio_started("run-b2-stop", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-b2-stop", "2", "第一轮被打断的话", false);
+    orb_moss_live_test_inject_audio_chunk("run-b2-stop", "2", "1", pcm, 3200);
+    drain_async_all();
+
+    s_played_samples += 1600;
+    orb_moss_live_test_inject_audio_stop("run-b2-stop", "2");
+    orb_moss_live_test_inject_interrupted("run-b2-stop", "2", "第一轮");
+    drain_async_all();
+
+    int text_pushes_after_stop = s_bot_text_pushes;
+    /* Late trailing text for the stopped run MUST be dropped */
+    orb_moss_live_test_inject_output_transcript("run-b2-stop", "2", "第一轮被打断的话尾巴", true);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_text_pushes, text_pushes_after_stop);
+
+    /* Next turn: text-only reply ("嗯") with no audio.started, confirmed by response.ended */
+    orb_moss_live_test_inject_output_transcript("run-b2-bc", "3", "嗯", true);
+    orb_moss_live_test_inject_response_ended("run-b2-bc", "3", "completed");
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-b2-bc");
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_text, "嗯");
+    ORB_TEST_EQ_INT(s_bot_text_pushes, text_pushes_after_stop + 1);
+
+    /* 3. Text-only reply without response.ended -> promoted after 350 ms grace timer */
+    int starts_before_grace = s_bot_start_count;
+    s_now_ms += 100;
+    orb_moss_live_test_inject_output_transcript("run-b2-grace", "4", "好的", true);
+    s_now_ms += 100; /* 100 ms < 350 ms */
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before_grace);
+
+    s_now_ms += 300; /* 400 ms >= 350 ms */
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before_grace + 1);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-b2-grace");
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_text, "好的");
+}
+
+static void test_i1_subtitle_delivery_failure_retries_until_acked(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms */
+    memset(pcm, 0x06, sizeof(pcm));
+
+    /* 1. Reject START & TEXT async delivery initially, then recover on next tick */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    drain_async_all();
+
+    s_played_samples = 0;
+    s_async_reject_count = 3;
+    orb_moss_live_test_inject_audio_started("run-i1", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i1", "1", "重试测试文字", true);
+    drain_async_all();
+    ORB_TEST_CHECK(s_async_rejected_total >= 2);
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 0);
+
+    s_async_reject_count = 0;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "重试测试文字");
+
+    /* 2. Play partway, then let final PROGRESS fail delivery -> even with zero subsequent
+     *    spoken_chars change, next tick MUST retry and deliver; once acked, no duplicates. */
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i1", "1", "1", pcm, 3200);
+    }
+    orb_moss_live_test_inject_audio_done("run-i1", "1");
+    step_playback_ms(1600, 50, true);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars < 6);
+    int prog_before_final = s_bot_progress_count;
+
+    /* Advance to full 2000 ms so spoken_chars reaches 6, but reject that final PROGRESS */
+    s_async_reject_count = 10;
+    step_playback_ms(400, 50, true);
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before_final);
+
+    /* Next tick with identical s_played_samples (spoken stays 6, zero new change) MUST retry! */
+    s_async_reject_count = 0;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before_final + 1);
+    ORB_TEST_EQ_INT((int)s_last_bot_spoken_chars, 6);
+
+    /* Once acked, identical tick MUST NOT spam duplicate PROGRESS */
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before_final + 1);
+
+    /* 3. FREEZE fails delivery -> recovers on retry */
+    orb_moss_live_test_inject_audio_started("run-i1-f", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i1-f", "2", "冻结重试测试", true);
+    orb_moss_live_test_inject_audio_chunk("run-i1-f", "2", "1", pcm, 3200);
+    drain_async_all();
+
+    s_async_reject_count = 4; /* reject FREEZE + user_speaking + level + state */
+    s_played_samples += 1600;
+    orb_moss_live_test_inject_audio_stop("run-i1-f", "2");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_freeze_count, 0);
+
+    s_async_reject_count = 0;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_freeze_count, 1);
+
+    /* 4. CLEAR fails delivery on disconnect -> recovers on retry */
+    int clears_before = s_bot_clear_count;
+    s_async_reject_count = 5;
+    set_state_both(SVC_LIVE_STATE_RECONNECT_WAIT);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_clear_count, clears_before);
+
+    s_async_reject_count = 0;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_clear_count, clears_before + 1);
+    ORB_TEST_EQ_STR(s_last_user_text, "");
+}
+
+static void test_i2_live_ema_not_learned_before_playback_or_after_stop(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms */
+    memset(pcm, 0x07, sizeof(pcm));
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-i2-stop", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i2-stop", "1", "一二三四", true);
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i2-stop", "1", "1", pcm, 3200);
+    }
+    /* Server sends audio.done immediately while local playback is still at 0 ms */
+    orb_moss_live_test_inject_audio_done("run-i2-stop", "1");
+    drain_async_all();
+
+    float init_rate = orb_moss_live_test_align_rate_wps();
+    ORB_TEST_CHECK(fabsf(init_rate - 5.15f) < 0.001f);
+
+    /* User interrupts at 1000 ms -> interrupted run MUST NOT update EMA */
+    s_played_samples = 16000;
+    orb_moss_live_test_inject_audio_stop("run-i2-stop", "1");
+    drain_async_all();
+    ORB_TEST_CHECK(fabsf(orb_moss_live_test_align_rate_wps() - 5.15f) < 0.001f);
+
+    /* Next run: 14 chars in 2000 ms (7.0 wps, within [3.0, 7.5]) played to natural end -> EMA updates */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 16000;
+    orb_moss_live_test_inject_audio_started("run-i2-ok", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i2-ok", "2",
+                                                "一二三四五六七八九十甲乙丙丁", true);
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i2-ok", "2", "1", pcm, 3200);
+    }
+    orb_moss_live_test_inject_audio_done("run-i2-ok", "2");
+    /* Mid-playback (1000 ms played of 2000 ms): still must NOT have learned yet */
+    step_playback_ms(1000, 50, true);
+    ORB_TEST_CHECK(fabsf(orb_moss_live_test_align_rate_wps() - 5.15f) < 0.001f);
+
+    /* Natural playback completion (2000 ms played): NOW EMA learns 0.65*5.15 + 0.35*7.0 = 5.7975 */
+    step_playback_ms(1000, 50, true);
+    float learned = orb_moss_live_test_align_rate_wps();
+    ORB_TEST_CHECK(fabsf(learned - 5.7975f) < 0.01f);
+}
+
+static void test_i3_interrupted_missing_text_preserves_frozen_chars(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[3200]; /* 200 ms */
+    memset(pcm, 0x09, sizeof(pcm));
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-i3", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i3", "1", "一二三四五六七八九十", true);
+    for (int i = 0; i < 10; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i3", "1", "1", pcm, 3200);
+    }
+    step_playback_ms(1000, 50, true);
+
+    orb_moss_live_test_inject_audio_stop("run-i3", "1");
+    drain_async_all();
+    size_t frozen0 = s_last_bot_frozen_chars;
+    ORB_TEST_CHECK(frozen0 >= 3);
+
+    /* 1. Missing text (NULL) -> MUST preserve frozen_chars (NOT clamp to 0) */
+    orb_moss_live_test_inject_interrupted("run-i3", "1", NULL);
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, (int)frozen0);
+
+    /* 2. Empty text ("") -> MUST preserve frozen_chars */
+    orb_moss_live_test_inject_interrupted("run-i3", "1", "");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, (int)frozen0);
+
+    /* 3. Emoji-only text (sanitizes to empty) -> MUST preserve frozen_chars */
+    orb_moss_live_test_inject_interrupted("run-i3", "1", "😀");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, (int)frozen0);
+
+    /* 4. Valid shorter calibration prefix ("一二") -> clamps down to 2 */
+    orb_moss_live_test_inject_interrupted("run-i3", "1", "一二");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 2);
+}
+
+static void test_i4_stage_overflow_excludes_dropped_duration_and_ema(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    /* Downlink staging ring is 512 KB (524288 bytes = 262144 samples = 16384 ms @ 16 kHz) */
+    int16_t chunk8k[8192]; /* 16384 B = 512 ms */
+    memset(chunk8k, 0x04, sizeof(chunk8k));
+    int16_t chunk1600[1600]; /* 3200 B = 100 ms */
+    memset(chunk1600, 0x04, sizeof(chunk1600));
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-i4", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-i4", "1", "一二三四五六七八九十", true);
+    float rate_before = orb_moss_live_test_align_rate_wps();
+
+    /* Fill 31 * 16384 B = 507904 B (15872 ms) + 4 * 3200 B = 12800 B (400 ms) + 1984 B (992 samples = 62 ms)
+     * -> 522688 B buffered, leaving exactly 1600 B (800 samples = 50 ms) free. */
+    for (int i = 0; i < 31; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i4", "1", "1", chunk8k, 8192);
+    }
+    for (int i = 0; i < 4; i++) {
+        orb_moss_live_test_inject_audio_chunk("run-i4", "1", "2", chunk1600, 1600);
+    }
+    orb_moss_live_test_inject_audio_chunk("run-i4", "1", "3", chunk1600, 992);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_stage_bytes(), 522688);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_recv_ms(), 16334);
+    ORB_TEST_CHECK(!orb_moss_live_test_align_audio_dropped());
+
+    /* 1. Partial accept: inject 3200 B (100 ms) when only 1600 B (50 ms) is free.
+     *    recv_audio_ms MUST increase by ONLY 50 ms (to 16384 ms), NOT 100 ms! */
+    orb_moss_live_test_inject_audio_chunk("run-i4", "1", "4", chunk1600, 1600);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_stage_bytes(), 524288);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_recv_ms(), 16384);
+    ORB_TEST_CHECK(orb_moss_live_test_align_audio_dropped());
+
+    /* 2. Full reject: staging ring is 100% full (0 B free); inject another 3200 B (100 ms).
+     *    recv_audio_ms MUST stay 16384 ms (NOT 16484 ms)! */
+    orb_moss_live_test_inject_audio_chunk("run-i4", "1", "5", chunk1600, 1600);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_stage_bytes(), 524288);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_recv_ms(), 16384);
+    ORB_TEST_CHECK(orb_moss_live_test_align_audio_dropped());
+
+    /* 3. Playback finishes buffered 16384 ms: all 10 chars reveal cleanly, EMA stays untouched */
+    orb_moss_live_test_inject_audio_done("run-i4", "1");
+    step_playback_ms(16400, 100, true);
+    ORB_TEST_EQ_INT((int)s_last_bot_spoken_chars, 10);
+    ORB_TEST_CHECK(fabsf(orb_moss_live_test_align_rate_wps() - rate_before) < 0.001f);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -684,5 +1307,11 @@ int main(void)
     ORB_TEST_RUN(test_rejected_tail_across_speaking_to_ready_boundary);
     ORB_TEST_RUN(test_rejected_speech_stopped_after_playback_end_no_thinking);
     ORB_TEST_RUN(test_ack_queue_requeues_and_retries_on_ws_backpressure);
+    ORB_TEST_RUN(test_b1_stale_run_progress_and_disconnect_gen_race);
+    ORB_TEST_RUN(test_b2_early_text_before_audio_and_text_only_after_stop);
+    ORB_TEST_RUN(test_i1_subtitle_delivery_failure_retries_until_acked);
+    ORB_TEST_RUN(test_i2_live_ema_not_learned_before_playback_or_after_stop);
+    ORB_TEST_RUN(test_i3_interrupted_missing_text_preserves_frozen_chars);
+    ORB_TEST_RUN(test_i4_stage_overflow_excludes_dropped_duration_and_ema);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }
