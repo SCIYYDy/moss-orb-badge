@@ -360,6 +360,21 @@ typedef struct {
 
 static moss_live_ctx_t s_ml;
 
+#ifndef ESP_PLATFORM
+typedef struct {
+    uint64_t pub_ver;
+    uint32_t clear_seq;
+    uint32_t user_rev;
+    uint32_t bot_text_rev;
+    uint32_t bot_progress_rev;
+    uint32_t bot_freeze_rev;
+} moss_sub_monotone_t;
+
+/* Monotonic subtitle mailbox counters preserved across non-ESP scratch teardown/rebuild
+ * so new sessions never regress below LVGL-side s_ml.ui_sub watermarks. */
+static moss_sub_monotone_t s_sub_monotone;
+#endif
+
 /* ---- Lock Helpers (strictly non-nested) ---- */
 
 static void lock_cmd(void)
@@ -469,11 +484,45 @@ static void wait_worker_ms(uint32_t ms)
 #endif
 }
 
+#ifndef ESP_PLATFORM
+static void restore_sub_monotone_locked(moss_sub_snapshot_t *p)
+{
+    p->pub_ver          = s_sub_monotone.pub_ver;
+    p->applied_ver      = s_sub_monotone.pub_ver;
+    p->cb_pending       = false;
+    p->clear_seq        = s_sub_monotone.clear_seq;
+    p->user_rev         = s_sub_monotone.user_rev;
+    p->bot_text_rev     = s_sub_monotone.bot_text_rev;
+    p->bot_progress_rev = s_sub_monotone.bot_progress_rev;
+    p->bot_freeze_rev   = s_sub_monotone.bot_freeze_rev;
+}
+#endif
+
 static bool ensure_scratch(void)
 {
+#ifndef ESP_PLATFORM
+    if (s_ml.scratch) {
+        return true;
+    }
+    moss_live_scratch_t *sc = (moss_live_scratch_t *)orb_net_calloc(1, sizeof(moss_live_scratch_t));
+    if (!sc) {
+        return false;
+    }
+    lock_play();
+    if (!s_ml.scratch) {
+        restore_sub_monotone_locked(&sc->sub_state);
+        s_ml.scratch = sc;
+        sc = NULL;
+    }
+    unlock_play();
+    if (sc) {
+        orb_net_free(sc);
+    }
+#else
     if (!s_ml.scratch) {
         s_ml.scratch = (moss_live_scratch_t *)orb_net_calloc(1, sizeof(moss_live_scratch_t));
     }
+#endif
     return (s_ml.scratch != NULL);
 }
 
@@ -3380,6 +3429,30 @@ void orb_moss_live_get_stats(orb_moss_live_stats_t *out)
     unlock_cmd();
 }
 
+#ifndef ESP_PLATFORM
+static void save_sub_monotone_locked(const moss_sub_snapshot_t *p)
+{
+    if (p->pub_ver > s_sub_monotone.pub_ver) {
+        s_sub_monotone.pub_ver = p->pub_ver;
+    }
+    if (p->clear_seq > s_sub_monotone.clear_seq) {
+        s_sub_monotone.clear_seq = p->clear_seq;
+    }
+    if (p->user_rev > s_sub_monotone.user_rev) {
+        s_sub_monotone.user_rev = p->user_rev;
+    }
+    if (p->bot_text_rev > s_sub_monotone.bot_text_rev) {
+        s_sub_monotone.bot_text_rev = p->bot_text_rev;
+    }
+    if (p->bot_progress_rev > s_sub_monotone.bot_progress_rev) {
+        s_sub_monotone.bot_progress_rev = p->bot_progress_rev;
+    }
+    if (p->bot_freeze_rev > s_sub_monotone.bot_freeze_rev) {
+        s_sub_monotone.bot_freeze_rev = p->bot_freeze_rev;
+    }
+}
+#endif
+
 void orb_moss_live_shutdown(void)
 {
     if (!s_ml.worker_started) return;
@@ -3394,8 +3467,13 @@ void orb_moss_live_shutdown(void)
     s_ml.worker_started = false;
 
     free_session_buffers();
-    orb_net_free(s_ml.scratch);
-    s_ml.scratch = NULL;
+    lock_play();
+    if (s_ml.scratch) {
+        save_sub_monotone_locked(&s_ml.scratch->sub_state);
+        orb_net_free(s_ml.scratch);
+        s_ml.scratch = NULL;
+    }
+    unlock_play();
 #else
     moss_live_stop(NULL);
 #endif
@@ -3407,6 +3485,9 @@ void orb_moss_live_test_reset(void)
     free_session_buffers();
     orb_net_free(s_ml.scratch);
     memset(&s_ml, 0, sizeof(s_ml));
+#ifndef ESP_PLATFORM
+    memset(&s_sub_monotone, 0, sizeof(s_sub_monotone));
+#endif
     s_ml.active_gen     = 1;
     s_ml.pub_gen        = 1;
     s_ml.session_gen    = 1;

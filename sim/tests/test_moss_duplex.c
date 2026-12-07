@@ -1758,6 +1758,100 @@ static void test_r2_4_disconnect_window_race_explicit_stop_and_reconnect_first_r
     ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1);
 }
 
+static void test_r3_shutdown_rebuild_preserves_sub_versions_and_applies_new_turn(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    /* Session 1: drive user text, bot run, progressive alignment, explicit stop clear,
+     * and a second bot run so ui_sub retains non-zero applied_pub_ver, clear_seq,
+     * user_rev, bot_run_seq, bot_text_rev, bot_progress_rev, and bot_freeze_rev. */
+    set_state_both(SVC_LIVE_STATE_READY);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "关闭前用户提问", "1", true, false);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r3-pre-1", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r3-pre-1", "1", "关闭前第一轮回复内容", true);
+    drain_async_all();
+    step_playback_ms(250, 50, true);
+    ORB_TEST_EQ_STR(s_last_user_text, "关闭前用户提问");
+    ORB_TEST_EQ_STR(s_last_bot_text, "关闭前第一轮回复内容");
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1);
+
+    orb_moss_live_test_explicit_stop();
+    drain_async_all();
+    ORB_TEST_CHECK(s_bot_clear_count >= 1);
+
+    orb_moss_live_test_start_new_session_gen();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r3-pre-2", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r3-pre-2", "2", "关闭前第二轮回复", true);
+    drain_async_all();
+    step_playback_ms(200, 50, true);
+    orb_moss_live_test_inject_interrupted("run-r3-pre-2", "2", "关闭前");
+    drain_async_all();
+
+    uint64_t pre_pub_ver = orb_moss_live_test_sub_pub_ver();
+    ORB_TEST_CHECK(pre_pub_ver >= 8);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_sub_applied_ver(), (int)pre_pub_ver);
+
+    /* Queue an unconsumed snapshot just before real shutdown so a pending LVGL
+     * callback remains in the async queue across scratch teardown. */
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "未消费待处理", "3", false, false);
+    ORB_TEST_CHECK(s_async_q_count > 0);
+
+    /* Real non-ESP shutdown path: start worker, then orb_moss_live_shutdown()
+     * joins worker and frees scratch without resetting LVGL-side ui_sub. */
+    orb_moss_live_backend()->start(NULL);
+    orb_moss_live_shutdown();
+
+    /* Pending LVGL callback after scratch is freed must be a safe no-op. */
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_user_text, "");
+
+    /* Rebuild scratch (without resetting ui_sub) and start a new session + reply turn. */
+    orb_moss_live_test_flush_subtitles();
+    uint64_t rebuilt_pub_ver = orb_moss_live_test_sub_pub_ver();
+    ORB_TEST_CHECK(rebuilt_pub_ver >= pre_pub_ver);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_sub_applied_ver(), (int)rebuilt_pub_ver);
+
+    int clears_before = s_bot_clear_count;
+    int starts_before = s_bot_start_count;
+    int texts_before  = s_bot_text_pushes;
+    int prog_before   = s_bot_progress_count;
+
+    orb_moss_live_test_start_new_session_gen();
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_clear_count, clears_before + 1);
+
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_READY);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "重建后用户新问题", "4", true, false);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_user_text, "重建后用户新问题");
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    s_last_bot_spoken_chars = 0;
+    orb_moss_live_test_inject_audio_started("run-r3-post", "4", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r3-post", "4", "重建后新一轮完整字幕回复", true);
+    drain_async_all();
+    step_playback_ms(300, 50, true);
+
+    ORB_TEST_EQ_INT(s_bot_start_count, starts_before + 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, texts_before + 1);
+    ORB_TEST_CHECK(s_bot_progress_count > prog_before);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-r3-post");
+    ORB_TEST_EQ_STR(s_last_bot_text, "重建后新一轮完整字幕回复");
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1);
+    ORB_TEST_CHECK(orb_moss_live_test_sub_pub_ver() > rebuilt_pub_ver);
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_sub_applied_ver(),
+                    (int)orb_moss_live_test_sub_pub_ver());
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1777,5 +1871,6 @@ int main(void)
     ORB_TEST_RUN(test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_truncates);
     ORB_TEST_RUN(test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl);
     ORB_TEST_RUN(test_r2_4_disconnect_window_race_explicit_stop_and_reconnect_first_reply);
+    ORB_TEST_RUN(test_r3_shutdown_rebuild_preserves_sub_versions_and_applies_new_turn);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }
