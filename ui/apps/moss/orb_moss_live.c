@@ -2192,6 +2192,7 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
         s_ml.stage_count += copy_bytes;
     }
 
+    bool stage_dropped = (copy_bytes < pcm_bytes);
     size_t written_samples = copy_bytes / sizeof(int16_t);
     uint64_t start_s = s_ml.enqueued_samples;
     uint64_t end_s   = start_s + (uint64_t)written_samples;
@@ -2199,14 +2200,17 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
     s_ml.run_chunks_rx++;
     s_ml.run_recv_samples += (uint64_t)written_samples;
     if (s_ml.scratch) {
+        /* Account strictly by samples actually buffered; never fall back to chunk->duration_ms
+         * when staging rejected bytes, and exclude dropped runs from EMA speech-rate learning. */
         uint32_t cum_ms = (uint32_t)((s_ml.run_recv_samples * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
-        uint32_t delta_ms = (cum_ms > s_ml.align_last_recv_ms)
-                            ? (cum_ms - s_ml.align_last_recv_ms)
-                            : chunk->duration_ms;
         if (cum_ms > s_ml.align_last_recv_ms) {
+            uint32_t delta_ms = cum_ms - s_ml.align_last_recv_ms;
             s_ml.align_last_recv_ms = cum_ms;
+            orb_moss_align_on_audio_chunk(&s_ml.scratch->align, chunk->run_id, delta_ms);
         }
-        orb_moss_align_on_audio_chunk(&s_ml.scratch->align, chunk->run_id, delta_ms);
+        if (stage_dropped) {
+            orb_moss_align_mark_audio_dropped(&s_ml.scratch->align, chunk->run_id);
+        }
     }
 
     if (s_ml.chunk_q) {
@@ -2223,6 +2227,11 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
         }
     }
     unlock_play();
+
+    if (stage_dropped) {
+        MOSS_LOGW("t=+%ums downlink stage overflow run=%.12s dropped=%zuB (written=%zuB)",
+                  session_rel_ms(), chunk->run_id, pcm_bytes - copy_bytes, copy_bytes);
+    }
 
     lock_cmd();
     s_ml.stats.chunks_received++;
@@ -2315,9 +2324,29 @@ static void on_live_interrupted(const char *run_id, const char *turn_id,
               session_rel_ms(), run_id ? run_id : "", turn_id ? turn_id : "",
               reason ? reason : "barge-in", partial_text ? partial_text : "");
 
-    /* Calibrate frozen spoken position against server interrupted text (clamp-only) */
+    /* Calibrate frozen spoken position against server interrupted text (clamp-only).
+     * If response.audio.stop did not precede response.interrupted, freeze at played_samples first. */
+    uint64_t played_now = orb_audio_play_get_played_samples();
     lock_play();
+    if (run_id && run_id[0]) {
+        snprintf(s_ml.stopped_run_id, sizeof(s_ml.stopped_run_id), "%s", run_id);
+        if (s_ml.scratch) {
+            run_ring_push_locked(s_ml.scratch->stopped_runs, &s_ml.scratch->stopped_runs_pos, run_id);
+        }
+    }
+    if (turn_id && turn_id[0]) {
+        snprintf(s_ml.stopped_turn_id, sizeof(s_ml.stopped_turn_id), "%s", turn_id);
+    }
     if (s_ml.scratch) {
+        if (staged_matches_locked(run_id ? run_id : "", turn_id ? turn_id : "")) {
+            memset(&s_ml.scratch->staged_text, 0, sizeof(s_ml.scratch->staged_text));
+        }
+        if (!s_ml.scratch->align.frozen) {
+            uint64_t run_samples = (played_now > s_ml.run_start_sample)
+                                   ? (played_now - s_ml.run_start_sample) : 0ULL;
+            uint32_t run_ms = (uint32_t)((run_samples * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
+            (void)orb_moss_align_freeze(&s_ml.scratch->align, run_id, run_ms);
+        }
         const char *clean_p = NULL;
         if (partial_text && partial_text[0]) {
             size_t clen = orb_moss_sanitize_subtitle(partial_text,

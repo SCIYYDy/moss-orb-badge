@@ -703,7 +703,9 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         const char *rsn = (cJSON_IsString(jrsn) && jrsn->valuestring) ? jrsn->valuestring : "barge-in";
-        const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : "";
+        /* Preserve NULL when `text` is absent/non-string so consumers distinguish
+         * "no calibration text" from a real spoken prefix. */
+        const char *txt = (cJSON_IsString(jtxt) && jtxt->valuestring) ? jtxt->valuestring : NULL;
         void (*cb)(const char *, const char *, const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);

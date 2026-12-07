@@ -47,6 +47,7 @@ typedef struct {
     int32_t          stop_return_played_ms;
 
     int              interrupted_count;
+    bool             interrupted_has_text;
     char             interrupted_run_id[80];
     char             interrupted_turn_id[32];
     char             interrupted_reason[32];
@@ -149,6 +150,7 @@ static void obs_on_interrupted(const char *run_id, const char *turn_id,
 {
     live_obs_t *o = (live_obs_t *)ud;
     o->interrupted_count++;
+    o->interrupted_has_text = (partial_text != NULL);
     snprintf(o->interrupted_run_id, sizeof(o->interrupted_run_id), "%s", run_id ? run_id : "");
     snprintf(o->interrupted_turn_id, sizeof(o->interrupted_turn_id), "%s", turn_id ? turn_id : "");
     snprintf(o->interrupted_reason, sizeof(o->interrupted_reason), "%s", reason ? reason : "");
@@ -1598,6 +1600,53 @@ static void test_b2_svc_live_passes_output_transcript_run_id_and_response_ended(
     mock_net_reset();
 }
 
+static void test_i3_svc_live_interrupted_missing_text_is_null(void)
+{
+    mock_net_reset();
+    live_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+
+    svc_live_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = false;
+    cfg.mic_enabled_on_open = true;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_interrupted = obs_on_interrupted;
+    cfg.user_data = &obs;
+
+    svc_live_t *live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+
+    const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-i3\"}}";
+    const char *s2 = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+
+    /* 1. Missing `text` field -> partial_text MUST be NULL (no calibration text) */
+    const char *i_missing = "{\"action\":\"response.interrupted\",\"data\":{\"run_id\":\"run-i3\",\"turn_id\":\"1\",\"reason\":\"barge-in\"}}";
+    mock_ws_emit_text(i_missing, strlen(i_missing));
+    ORB_TEST_EQ_INT(obs.interrupted_count, 1);
+    ORB_TEST_CHECK(!obs.interrupted_has_text);
+
+    /* 2. Explicit JSON null -> partial_text MUST be NULL */
+    const char *i_null = "{\"action\":\"response.interrupted\",\"data\":{\"run_id\":\"run-i3\",\"turn_id\":\"1\",\"reason\":\"barge-in\",\"text\":null}}";
+    mock_ws_emit_text(i_null, strlen(i_null));
+    ORB_TEST_EQ_INT(obs.interrupted_count, 2);
+    ORB_TEST_CHECK(!obs.interrupted_has_text);
+
+    /* 3. Valid string `text` -> delivered non-NULL */
+    const char *i_valid = "{\"action\":\"response.interrupted\",\"data\":{\"run_id\":\"run-i3\",\"turn_id\":\"1\",\"reason\":\"barge-in\",\"text\":\"第一轮\"}}";
+    mock_ws_emit_text(i_valid, strlen(i_valid));
+    ORB_TEST_EQ_INT(obs.interrupted_count, 3);
+    ORB_TEST_CHECK(obs.interrupted_has_text);
+    ORB_TEST_EQ_STR(obs.interrupted_text, "第一轮");
+
+    svc_live_destroy(live);
+    mock_net_reset();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_parse_emotion_args_unit);
@@ -1611,5 +1660,6 @@ int main(void)
     ORB_TEST_RUN(test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes);
     ORB_TEST_RUN(test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf);
     ORB_TEST_RUN(test_b2_svc_live_passes_output_transcript_run_id_and_response_ended);
+    ORB_TEST_RUN(test_i3_svc_live_interrupted_missing_text_is_null);
     ORB_TEST_SUMMARY("test_svc_live");
 }
