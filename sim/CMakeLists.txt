@@ -414,3 +414,26 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P3: MOSS subtitle speech-alignment unit tests (replays live_probe.jsonl + edge cases)
+add_executable(test_moss_align
+    tests/test_moss_align.c
+    ../ui/apps/moss/orb_moss_align.c
+)
+target_include_directories(test_moss_align PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_moss_align PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_moss_align PRIVATE ${CJSON_LIBRARIES} m)
+target_compile_definitions(test_moss_align PRIVATE ORB_REPO_ROOT="${CMAKE_CURRENT_SOURCE_DIR}/..")
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_moss_align PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME moss_align COMMAND test_moss_align WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    moss_align
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

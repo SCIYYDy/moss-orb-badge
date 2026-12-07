@@ -31,6 +31,7 @@ set(ORB_UI_SRCS
     "sys/orb_sys_setup.c"
     "apps/orb_app_settings.c"
     "apps/moss/orb_moss_subtitle.c"
+    "apps/moss/orb_moss_align.c"
 )
 
 if(ESP_PLATFORM)
