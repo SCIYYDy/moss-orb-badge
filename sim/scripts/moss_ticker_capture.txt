@@ -1,0 +1,81 @@
+# moss-orb-badge P3 MOSS Single-Line Subtitle Ticker Capture Script
+# Run with: SDL_VIDEODRIVER=dummy ORB_DISABLE_HOST_SECRETS=1 ./sim/build/orb_sim --fake --script sim/scripts/moss_ticker_capture.txt --out docs/screenshots/p3/moss-ticker
+#
+# Captures 14 screenshots:
+#   - 01..03: Long ASR user input (short centered -> overflowing left-pan -> deep scroll + 24px left fade)
+#   - 04..13: 91-char MOSS reply sampled every 300 ms (10 frames proving char-by-char reveal & smooth left scroll)
+#   - 14:     Tap-on-face barge-in interrupt freezing bot subtitle at spoken position (never jumps to unspoken tail)
+
+# Wait for initial launcher render settle, then tap to enter MOSS (index 0)
+wait 64
+tap 233 233 64
+wait 420
+
+assert_app moss
+assert_state awake non_black
+
+# Start fake backend conversation (Step 0..3 total = 600 + 1600 + 1400 + 2400 = 6000 ms)
+tap 233 210 64
+
+# Advance into Step 4 (Long incremental ASR input: 6000..8400 ms)
+#   +200 ms (t=6200): 10-char short input (centered)
+#   +800 ms (t=6800): 22-char overflowing input (pans left)
+#   +1400 ms (t=7400): 35-char deep-scrolled input (smooth 24px left fade)
+wait 6600
+assert_app moss
+assert_state awake non_black
+shot 01_user_input_short.png
+
+wait 600
+assert_app moss
+assert_state awake non_black
+shot 02_user_input_mid.png
+
+wait 800
+assert_app moss
+assert_state awake non_black
+shot 03_user_input_long.png
+
+# Advance into Step 5 (91-char long MOSS reply starting at t=8400 ms, ~4.5 chars/s)
+# Wait 2200 ms -> t=10200 ms (+1800 ms into Step 5, ~9 chars revealed -> crossing 276px over next 10 frames)
+wait 2200
+assert_app moss
+assert_state awake non_black
+shot 04_bot_reply_01.png
+
+wait 300
+shot 05_bot_reply_02.png
+
+wait 300
+shot 06_bot_reply_03.png
+
+wait 300
+shot 07_bot_reply_04.png
+
+wait 300
+shot 08_bot_reply_05.png
+
+wait 300
+shot 09_bot_reply_06.png
+
+wait 300
+shot 10_bot_reply_07.png
+
+wait 300
+shot 11_bot_reply_08.png
+
+wait 300
+shot 12_bot_reply_09.png
+
+wait 300
+assert_app moss
+assert_state awake non_black
+shot 13_bot_reply_10.png
+
+# Tap face mid-sentence to interrupt -> bot subtitle must freeze at spoken position
+wait 400
+tap 233 210 64
+wait 160
+assert_app moss
+assert_state awake non_black
+shot 14_interrupt_freeze.png

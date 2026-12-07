@@ -292,6 +292,7 @@ jobs:
           expected_counts = {
               "frame_capture": 23,
               "meeting_capture": 6,
+              "moss_ticker_capture": 14,
               "p1_capture": 14,
               "p1_fonts_verify": 7,
               "p1_hourglass_snake": 7,
