@@ -188,6 +188,10 @@ typedef struct {
 
 /* Heap/PSRAM scratch buffers kept strictly OFF both worker and WS RX stacks */
 typedef struct {
+    /* Single-channel subtitle snapshot mailbox (placed first for compact Xtensa offsets) */
+    moss_sub_snapshot_t    sub_state;    /* protected by play_mu */
+    moss_sub_snapshot_t    sub_ui_copy;  /* LVGL-thread-only copy (keeps LVGL stack small) */
+
     /* Worker-thread-only buffers */
     uint8_t          uplink_frame[MOSS_UPLINK_FRAME_BYTES];
     int16_t          downlink_tmp[512];
@@ -198,11 +202,9 @@ typedef struct {
     /* WS-RX-callback-only log buffer */
     char             rx_raw_log_buf[512];
 
-    /* Speech-to-subtitle alignment state, sanitize buffer & single-channel snapshot mailbox */
+    /* Speech-to-subtitle alignment state & sanitize buffer (protected by play_mu) */
     orb_moss_align_t       align;
     char                   align_clean_buf[MOSS_SUB_TEXT_CAP];
-    moss_sub_snapshot_t    sub_state;    /* protected by play_mu */
-    moss_sub_snapshot_t    sub_ui_copy;  /* LVGL-thread-only copy (keeps LVGL stack small) */
     moss_staged_text_run_t staged_text;
     char                   stopped_runs[MOSS_MAX_RETIRED_RUNS][80];
     size_t                 stopped_runs_pos;
