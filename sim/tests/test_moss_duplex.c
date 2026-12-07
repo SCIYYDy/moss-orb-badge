@@ -92,6 +92,7 @@ static test_async_item_t s_async_q[TEST_ASYNC_Q_CAP];
 static size_t            s_async_q_head = 0;
 static size_t            s_async_q_tail = 0;
 static size_t            s_async_q_count = 0;
+static bool              s_use_real_lv_async = false;
 static int               s_async_reject_count = 0;
 static int               s_async_enqueued_total = 0;
 static int               s_async_drained_total = 0;
@@ -126,6 +127,12 @@ static int               s_chunk_fail_count = 0;
 static int               s_chunk_fail_rc = ORB_NET_ERR_QUEUE_FULL;
 static int               s_stop_fail_count = 0;
 static int               s_stop_fail_rc = ORB_NET_ERR_QUEUE_FULL;
+
+static void drain_real_lvgl_tick(void)
+{
+    lv_tick_inc(16);
+    lv_timer_handler();
+}
 
 static bool drain_async_one(void)
 {
@@ -326,6 +333,14 @@ bool orb_live_async_call(lv_async_cb_t cb, void *user_data)
         s_async_reject_count--;
         s_async_rejected_total++;
         return false;
+    }
+    if (s_use_real_lv_async) {
+        if (lv_async_call(cb, user_data) != LV_RESULT_OK) {
+            s_async_rejected_total++;
+            return false;
+        }
+        s_async_enqueued_total++;
+        return true;
     }
     if (s_async_q_count >= TEST_ASYNC_Q_CAP) {
         s_async_rejected_total++;
@@ -902,11 +917,12 @@ static void test_b1_stale_run_progress_and_disconnect_gen_race(void)
     orb_moss_live_test_tick_align(s_now_ms);
     ORB_TEST_EQ_INT((int)s_async_q_count, 1);
 
-    /* Run B starts and delivers text before A's progress reaches LVGL */
+    /* Run B starts and delivers text before A's progress reaches LVGL;
+     * single-channel coalescing keeps 1 pending subtitle callback + 1 state callback. */
     s_played_samples = 16000;
     orb_moss_live_test_inject_audio_started("run-b1-b", "2", "speech");
     orb_moss_live_test_inject_output_transcript("run-b1-b", "2", "第二轮测试", false);
-    ORB_TEST_CHECK(s_async_q_count >= 3);
+    ORB_TEST_EQ_INT((int)s_async_q_count, 2);
 
     /* Reorder A:PROGRESS (index 0) behind B:START + B:TEXT */
     async_q_move_to_tail(0);
@@ -1299,6 +1315,115 @@ static void test_i4_stage_overflow_excludes_dropped_duration_and_ema(void)
     ORB_TEST_CHECK(fabsf(orb_moss_live_test_align_rate_wps() - rate_before) < 0.001f);
 }
 
+static void test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same_frame(void)
+{
+    lv_init();
+    s_use_real_lv_async = true;
+
+    /* 1. Early text adopted with audio.started in a single real LVGL timer cycle */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    orb_moss_live_test_inject_output_transcript("run-r21-early", "1", "文本抢先", true);
+    orb_moss_live_test_inject_audio_started("run-r21-early", "1", "speech");
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_CHECK(s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-r21-early");
+    ORB_TEST_EQ_STR(s_last_bot_text, "文本抢先");
+    ORB_TEST_EQ_INT((int)orb_moss_live_test_align_char_count(), 4);
+
+    /* 2. Pure text reply (transcript.done + response.ended) in a single real LVGL cycle */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    orb_moss_live_test_inject_output_transcript("run-r21-textonly", "2", "嗯", true);
+    orb_moss_live_test_inject_response_ended("run-r21-textonly", "2", "completed");
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_CHECK(!s_last_bot_progressive);
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-r21-textonly");
+    ORB_TEST_EQ_STR(s_last_bot_text, "嗯");
+
+    /* 3. TEXT + FREEZE arriving in the same real LVGL frame (TEXT must apply before FREEZE) */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r21-freeze", "3", "speech");
+    drain_real_lvgl_tick();
+
+    orb_moss_live_test_inject_output_transcript("run-r21-freeze", "3", "同帧到达且立即打断", false);
+    s_played_samples = 4800; /* 300 ms */
+    orb_moss_live_test_inject_audio_stop("run-r21-freeze", "3");
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "同帧到达且立即打断");
+    ORB_TEST_EQ_INT(s_bot_freeze_count, 1);
+    ORB_TEST_CHECK(s_last_bot_frozen_chars >= 1);
+    int text_idx = -1, freeze_idx = -1;
+    for (size_t i = 0; i < s_bot_ev_count; i++) {
+        if (s_bot_evs[i].type == BOT_EV_TEXT) text_idx = (int)i;
+        if (s_bot_evs[i].type == BOT_EV_FREEZE) freeze_idx = (int)i;
+    }
+    ORB_TEST_CHECK(text_idx >= 0 && freeze_idx > text_idx);
+
+    /* 4. TEXT + CLEAR arriving in the same real LVGL frame (both lines must end cleared) */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r21-clear", "4", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r21-clear", "4", "旧字幕", false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "旧用户字", "4", false, false);
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_STR(s_last_bot_text, "旧字幕");
+    ORB_TEST_EQ_STR(s_last_user_text, "旧用户字");
+
+    orb_moss_live_test_inject_output_transcript("run-r21-clear", "4", "同帧待清的新字", false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "同帧待清用户字", "4", false, false);
+    set_state_both(SVC_LIVE_STATE_RECONNECT_WAIT);
+    drain_real_lvgl_tick();
+    ORB_TEST_CHECK(s_bot_clear_count >= 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "");
+    ORB_TEST_EQ_STR(s_last_user_text, "");
+    ORB_TEST_CHECK(s_bot_ev_count > 0 && s_bot_evs[s_bot_ev_count - 1U].type == BOT_EV_CLEAR);
+
+    /* 5. Apply-after-ack under real LVGL: rejected async enqueue keeps pub_ver unacked until applied */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    drain_real_lvgl_tick();
+    s_async_reject_count = 3;
+    orb_moss_live_test_inject_audio_started("run-r21-ack", "5", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r21-ack", "5", "应用后才确认", true);
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_start_count, 0);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 0);
+
+    s_async_reject_count = 0;
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "应用后才确认");
+
+    /* Once applied by LVGL, subsequent idle ticks must NOT re-push duplicate START/TEXT */
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_real_lvgl_tick();
+    ORB_TEST_EQ_INT(s_bot_start_count, 1);
+    ORB_TEST_EQ_INT(s_bot_text_pushes, 1);
+
+    s_use_real_lv_async = false;
+    lv_deinit();
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1313,5 +1438,6 @@ int main(void)
     ORB_TEST_RUN(test_i2_live_ema_not_learned_before_playback_or_after_stop);
     ORB_TEST_RUN(test_i3_interrupted_missing_text_preserves_frozen_chars);
     ORB_TEST_RUN(test_i4_stage_overflow_excludes_dropped_duration_and_ema);
+    ORB_TEST_RUN(test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same_frame);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }

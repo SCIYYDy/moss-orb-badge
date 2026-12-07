@@ -125,41 +125,56 @@ typedef struct {
 } moss_emo_summary_t;
 
 typedef struct {
-    /* Pending explicit disconnect/session clears (retryable until queued) */
-    bool     user_clear_pending;
-    uint32_t user_clear_gen;
-    uint32_t user_clear_conn_gen;
+    /* Monotonic publish version & LVGL-thread apply-confirmed watermark (protected by play_mu) */
+    uint64_t pub_ver;
+    uint64_t applied_ver;
+    bool     cb_pending;
 
-    bool     bot_clear_pending;
-    uint32_t bot_clear_gen;
-    uint32_t bot_clear_conn_gen;
-
-    /* Current active bot subtitle run desired vs acked state (all protected by play_mu) */
-    bool     has_run;
+    /* Session & connection generations stamped at mutation time */
     uint32_t gen;
     uint32_t conn_gen;
-    uint32_t run_seq;
-    char     run_id[80];
-    bool     progressive;
-    bool     start_acked;
 
-    bool     has_text;
-    bool     text_is_final;
-    uint32_t text_rev;
-    uint32_t text_acked_rev;
-    size_t   text_len;
-    char     text[MOSS_SUB_TEXT_CAP];
+    /* Explicit disconnect / session-stop clear sequence */
+    uint32_t clear_seq;
 
-    bool     progress_dirty;
-    size_t   desired_spoken_chars;
-    bool     has_acked_spoken;
-    size_t   acked_spoken_chars;
+    /* User subtitle latest snapshot */
+    uint32_t user_rev;
+    bool     user_is_final;
+    size_t   user_len;
+    char     user_text[MOSS_SUB_TEXT_CAP];
 
-    bool     frozen;
-    size_t   desired_frozen_chars;
-    bool     has_acked_freeze;
-    size_t   acked_frozen_chars;
-} moss_bot_sub_pub_t;
+    /* Bot subtitle latest snapshot */
+    bool     bot_has_run;
+    uint32_t bot_run_seq;
+    char     bot_run_id[80];
+    bool     bot_progressive;
+
+    bool     bot_has_text;
+    bool     bot_text_is_final;
+    uint32_t bot_text_rev;
+    size_t   bot_text_len;
+    char     bot_text[MOSS_SUB_TEXT_CAP];
+
+    uint32_t bot_progress_rev;
+    size_t   bot_spoken_chars;
+
+    bool     bot_frozen;
+    uint32_t bot_freeze_rev;
+    size_t   bot_frozen_chars;
+} moss_sub_snapshot_t;
+
+typedef struct {
+    uint64_t applied_pub_ver;
+    uint32_t clear_seq;
+    uint32_t user_rev;
+    bool     bot_active;
+    uint32_t bot_run_seq;
+    bool     bot_progressive;
+    uint32_t bot_text_rev;
+    uint32_t bot_progress_rev;
+    bool     bot_frozen;
+    uint32_t bot_freeze_rev;
+} moss_ui_sub_state_t;
 
 typedef struct {
     bool     valid;
@@ -183,10 +198,11 @@ typedef struct {
     /* WS-RX-callback-only log buffer */
     char             rx_raw_log_buf[512];
 
-    /* Speech-to-subtitle alignment state, sanitize buffer & retryable publish mailbox (protected by play_mu) */
+    /* Speech-to-subtitle alignment state, sanitize buffer & single-channel snapshot mailbox */
     orb_moss_align_t       align;
     char                   align_clean_buf[MOSS_SUB_TEXT_CAP];
-    moss_bot_sub_pub_t     sub_pub;
+    moss_sub_snapshot_t    sub_state;    /* protected by play_mu */
+    moss_sub_snapshot_t    sub_ui_copy;  /* LVGL-thread-only copy (keeps LVGL stack small) */
     moss_staged_text_run_t staged_text;
     char                   stopped_runs[MOSS_MAX_RETIRED_RUNS][80];
     size_t                 stopped_runs_pos;
@@ -304,22 +320,20 @@ typedef struct {
     uint32_t           run_chunks_acked;
     volatile bool      barge_in_flag;
 
-    /* Coalesced UI audio level push */
+    /* Coalesced UI audio level push & monotonic non-subtitle UI ordering sequences (under cmd_mu) */
     volatile bool level_push_pending;
+    uint64_t      ui_state_seq_tx;
+    uint64_t      ui_usr_spk_seq_tx;
 
-    /* LVGL-thread-only emotion & bot-subtitle arbitration state (never touched off LVGL thread) */
-    uint32_t       ui_emo_gen;
-    uint32_t       ui_emo_conn_gen;
-    uint32_t       ui_emo_round_seq;
-    moss_emo_src_t ui_emo_source;
-    bool           ui_emo_has_applied;
-
-    uint32_t       ui_bot_gen;
-    uint32_t       ui_bot_conn_gen;
-    uint32_t       ui_bot_run_seq;
-    uint32_t       ui_bot_text_rev;
-    bool           ui_bot_active;
-    bool           ui_bot_frozen;
+    /* LVGL-thread-only arbitration state (never touched off LVGL thread) */
+    uint64_t            ui_state_seq_rx;
+    uint64_t            ui_usr_spk_seq_rx;
+    uint32_t            ui_emo_gen;
+    uint32_t            ui_emo_conn_gen;
+    uint32_t            ui_emo_round_seq;
+    moss_emo_src_t      ui_emo_source;
+    bool                ui_emo_has_applied;
+    moss_ui_sub_state_t ui_sub;
 
     /* Turn-correlated concurrent speech & server-rejection tracking (protected by cmd_mu) */
     bool     in_user_speech;
@@ -490,12 +504,6 @@ static svc_live_state_t get_live_state_safe(void)
 typedef enum {
     MOSS_UI_STATE = 0,
     MOSS_UI_EMOTION,
-    MOSS_UI_USER_TEXT,
-    MOSS_UI_BOT_START,
-    MOSS_UI_BOT_TEXT,
-    MOSS_UI_BOT_PROGRESS,
-    MOSS_UI_BOT_FREEZE,
-    MOSS_UI_BOT_CLEAR,
     MOSS_UI_LEVEL,
     MOSS_UI_USER_SPEAKING,
 } moss_ui_msg_type_t;
@@ -508,6 +516,7 @@ typedef struct {
 
 typedef struct {
     moss_ui_msg_hdr_t hdr;
+    uint64_t          seq;
     orb_moss_state_t  state;
 } moss_ui_state_msg_t;
 
@@ -527,29 +536,9 @@ typedef struct {
 
 typedef struct {
     moss_ui_msg_hdr_t hdr;
+    uint64_t          seq;
     bool              active;
 } moss_ui_bool_msg_t;
-
-typedef struct {
-    moss_ui_msg_hdr_t hdr;
-    uint32_t          run_seq;
-    bool              progressive;
-    char              run_id[80];
-} moss_ui_bot_start_msg_t;
-
-typedef struct {
-    moss_ui_msg_hdr_t hdr;
-    uint32_t          run_seq;
-    size_t            chars;
-} moss_ui_bot_chars_msg_t;
-
-typedef struct {
-    moss_ui_msg_hdr_t hdr;
-    uint32_t          run_seq;
-    uint32_t          text_rev;
-    bool              is_final;
-    char              text[];
-} moss_ui_text_msg_t;
 
 static void moss_ui_async_cb(void *arg)
 {
@@ -569,7 +558,7 @@ static void moss_ui_async_cb(void *arg)
         orb_net_free(hdr);
         return;
     }
-    /* Drop stale per-connection UI events (subtitles, emotions, halo) after disconnect */
+    /* Drop stale per-connection UI events (emotions, halo, state) after disconnect */
     if (hdr->conn_gen != 0 && cur_conn_gen != 0 && hdr->conn_gen != cur_conn_gen) {
         orb_net_free(hdr);
         return;
@@ -578,6 +567,10 @@ static void moss_ui_async_cb(void *arg)
     switch (hdr->type) {
         case MOSS_UI_STATE: {
             moss_ui_state_msg_t *m = (moss_ui_state_msg_t *)hdr;
+            if (m->seq <= s_ml.ui_state_seq_rx) {
+                break;
+            }
+            s_ml.ui_state_seq_rx = m->seq;
             lock_cmd();
             s_ml.stats.ui_state = m->state;
             unlock_cmd();
@@ -612,73 +605,6 @@ static void moss_ui_async_cb(void *arg)
             orb_moss_push_emotion(m->emotion, m->intensity);
             break;
         }
-        case MOSS_UI_USER_TEXT: {
-            moss_ui_text_msg_t *m = (moss_ui_text_msg_t *)hdr;
-            orb_moss_push_user_text(m->text, m->is_final);
-            break;
-        }
-        case MOSS_UI_BOT_CLEAR:
-            s_ml.ui_bot_gen      = hdr->gen;
-            s_ml.ui_bot_conn_gen = hdr->conn_gen;
-            s_ml.ui_bot_active   = false;
-            s_ml.ui_bot_frozen   = false;
-            s_ml.ui_bot_text_rev = 0;
-            orb_moss_push_bot_clear();
-            break;
-        case MOSS_UI_BOT_START: {
-            moss_ui_bot_start_msg_t *m = (moss_ui_bot_start_msg_t *)hdr;
-            if (s_ml.ui_bot_gen != hdr->gen || s_ml.ui_bot_conn_gen != hdr->conn_gen) {
-                s_ml.ui_bot_gen      = hdr->gen;
-                s_ml.ui_bot_conn_gen = hdr->conn_gen;
-                s_ml.ui_bot_active   = false;
-                s_ml.ui_bot_frozen   = false;
-                s_ml.ui_bot_text_rev = 0;
-            }
-            if (m->run_seq == 0 || m->run_seq <= s_ml.ui_bot_run_seq) {
-                break;
-            }
-            s_ml.ui_bot_run_seq  = m->run_seq;
-            s_ml.ui_bot_active   = true;
-            s_ml.ui_bot_frozen   = false;
-            s_ml.ui_bot_text_rev = 0;
-            orb_moss_push_bot_start(m->run_seq, m->run_id, m->progressive);
-            break;
-        }
-        case MOSS_UI_BOT_TEXT: {
-            moss_ui_text_msg_t *m = (moss_ui_text_msg_t *)hdr;
-            if (s_ml.ui_bot_gen != hdr->gen || s_ml.ui_bot_conn_gen != hdr->conn_gen ||
-                !s_ml.ui_bot_active || s_ml.ui_bot_frozen ||
-                m->run_seq == 0 || m->run_seq != s_ml.ui_bot_run_seq) {
-                break;
-            }
-            if (m->text_rev < s_ml.ui_bot_text_rev) {
-                break;
-            }
-            s_ml.ui_bot_text_rev = m->text_rev;
-            orb_moss_push_bot_run_text(m->run_seq, m->text, m->is_final);
-            break;
-        }
-        case MOSS_UI_BOT_PROGRESS: {
-            moss_ui_bot_chars_msg_t *m = (moss_ui_bot_chars_msg_t *)hdr;
-            if (s_ml.ui_bot_gen != hdr->gen || s_ml.ui_bot_conn_gen != hdr->conn_gen ||
-                !s_ml.ui_bot_active || s_ml.ui_bot_frozen ||
-                m->run_seq == 0 || m->run_seq != s_ml.ui_bot_run_seq) {
-                break;
-            }
-            orb_moss_push_bot_progress(m->run_seq, m->chars);
-            break;
-        }
-        case MOSS_UI_BOT_FREEZE: {
-            moss_ui_bot_chars_msg_t *m = (moss_ui_bot_chars_msg_t *)hdr;
-            if (s_ml.ui_bot_gen != hdr->gen || s_ml.ui_bot_conn_gen != hdr->conn_gen ||
-                !s_ml.ui_bot_active ||
-                m->run_seq == 0 || m->run_seq != s_ml.ui_bot_run_seq) {
-                break;
-            }
-            s_ml.ui_bot_frozen = true;
-            orb_moss_push_bot_freeze(m->run_seq, m->chars);
-            break;
-        }
         case MOSS_UI_LEVEL: {
             moss_ui_level_msg_t *m = (moss_ui_level_msg_t *)hdr;
             orb_moss_push_level(m->mic, m->spk);
@@ -686,6 +612,10 @@ static void moss_ui_async_cb(void *arg)
         }
         case MOSS_UI_USER_SPEAKING: {
             moss_ui_bool_msg_t *m = (moss_ui_bool_msg_t *)hdr;
+            if (m->seq <= s_ml.ui_usr_spk_seq_rx) {
+                break;
+            }
+            s_ml.ui_usr_spk_seq_rx = m->seq;
             orb_moss_push_user_speaking(m->active);
             break;
         }
@@ -698,9 +628,13 @@ static void post_ui_state(uint32_t gen, uint32_t conn_gen, orb_moss_state_t st)
 {
     moss_ui_state_msg_t *m = (moss_ui_state_msg_t *)orb_net_calloc(1, sizeof(*m));
     if (!m) return;
+    lock_cmd();
+    uint64_t seq = ++s_ml.ui_state_seq_tx;
+    unlock_cmd();
     m->hdr.type     = MOSS_UI_STATE;
     m->hdr.gen      = gen;
     m->hdr.conn_gen = conn_gen;
+    m->seq          = seq;
     m->state        = st;
     if (!orb_live_async_call(moss_ui_async_cb, m)) {
         orb_net_free(m);
@@ -736,58 +670,42 @@ static size_t utf8_clamp_len(const char *s, size_t max_bytes)
     return len;
 }
 
+static void flush_bot_subtitle_publish(void);
+
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
 static bool post_ui_text(uint32_t gen, uint32_t conn_gen, bool is_bot,
                          const char *text, bool is_final)
 {
     (void)is_bot;
+    if (!ensure_scratch()) return false;
     const char *src = text ? text : "";
     size_t copy_len = utf8_clamp_len(src, MOSS_SUB_TEXT_CAP - 1U);
-    moss_ui_text_msg_t *m =
-        (moss_ui_text_msg_t *)orb_net_calloc(1, sizeof(*m) + copy_len + 1U);
-    if (!m) return false;
-    m->hdr.type     = MOSS_UI_USER_TEXT;
-    m->hdr.gen      = gen;
-    m->hdr.conn_gen = conn_gen;
-    m->is_final     = is_final;
+
+    lock_play();
+    if (conn_gen != 0 && conn_gen != s_ml.conn_gen) {
+        unlock_play();
+        return false;
+    }
+    if (gen != 0 && s_ml.pub_gen != 0 && gen != s_ml.pub_gen) {
+        unlock_play();
+        return false;
+    }
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    p->gen      = s_ml.pub_gen ? s_ml.pub_gen : gen;
+    p->conn_gen = s_ml.conn_gen;
     if (copy_len > 0) {
-        memcpy(m->text, src, copy_len);
+        memcpy(p->user_text, src, copy_len);
     }
-    m->text[copy_len] = '\0';
-    if (!orb_live_async_call(moss_ui_async_cb, m)) {
-        orb_net_free(m);
-        return false;
-    }
-    return true;
-}
+    p->user_text[copy_len] = '\0';
+    p->user_len      = copy_len;
+    p->user_is_final = is_final;
+    p->user_rev++;
+    p->pub_ver++;
+    unlock_play();
 
-static bool post_ui_bot_clear(uint32_t gen, uint32_t conn_gen)
-{
-    moss_ui_msg_hdr_t *m = (moss_ui_msg_hdr_t *)orb_net_calloc(1, sizeof(*m));
-    if (!m) return false;
-    m->type     = MOSS_UI_BOT_CLEAR;
-    m->gen      = gen;
-    m->conn_gen = conn_gen;
-    if (!orb_live_async_call(moss_ui_async_cb, m)) {
-        orb_net_free(m);
-        return false;
-    }
-    return true;
-}
-
-static bool post_ui_bot_chars(moss_ui_msg_type_t type, uint32_t gen, uint32_t conn_gen,
-                              uint32_t run_seq, size_t chars)
-{
-    moss_ui_bot_chars_msg_t *m = (moss_ui_bot_chars_msg_t *)orb_net_calloc(1, sizeof(*m));
-    if (!m) return false;
-    m->hdr.type     = type;
-    m->hdr.gen      = gen;
-    m->hdr.conn_gen = conn_gen;
-    m->run_seq      = run_seq;
-    m->chars        = chars;
-    if (!orb_live_async_call(moss_ui_async_cb, m)) {
-        orb_net_free(m);
-        return false;
-    }
+    flush_bot_subtitle_publish();
     return true;
 }
 
@@ -812,9 +730,13 @@ static void post_ui_user_speaking(uint32_t gen, uint32_t conn_gen, bool active)
 {
     moss_ui_bool_msg_t *m = (moss_ui_bool_msg_t *)orb_net_calloc(1, sizeof(*m));
     if (!m) return;
+    lock_cmd();
+    uint64_t seq = ++s_ml.ui_usr_spk_seq_tx;
+    unlock_cmd();
     m->hdr.type     = MOSS_UI_USER_SPEAKING;
     m->hdr.gen      = gen;
     m->hdr.conn_gen = conn_gen;
+    m->seq          = seq;
     m->active       = active;
     if (!orb_live_async_call(moss_ui_async_cb, m)) {
         orb_net_free(m);
@@ -915,97 +837,105 @@ static void reset_run_tracking_locked(void)
 static void sub_pub_begin_run_locked(uint32_t run_seq, const char *run_id, bool progressive)
 {
     if (!s_ml.scratch) return;
-    moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-    p->has_run              = true;
-    p->gen                  = s_ml.pub_gen;
-    p->conn_gen             = s_ml.conn_gen;
-    p->run_seq              = run_seq;
-    snprintf(p->run_id, sizeof(p->run_id), "%s", run_id ? run_id : "");
-    p->progressive          = progressive;
-    p->start_acked          = false;
-    p->has_text             = false;
-    p->text_is_final        = false;
-    p->text_rev             = 0;
-    p->text_acked_rev       = 0;
-    p->text_len             = 0;
-    p->text[0]              = '\0';
-    p->progress_dirty       = false;
-    p->desired_spoken_chars = 0;
-    p->has_acked_spoken     = true;
-    p->acked_spoken_chars   = 0;
-    p->frozen               = false;
-    p->desired_frozen_chars = 0;
-    p->has_acked_freeze     = false;
-    p->acked_frozen_chars   = 0;
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    p->gen               = s_ml.pub_gen;
+    p->conn_gen          = s_ml.conn_gen;
+    p->bot_has_run       = true;
+    p->bot_run_seq       = run_seq;
+    snprintf(p->bot_run_id, sizeof(p->bot_run_id), "%s", run_id ? run_id : "");
+    p->bot_progressive   = progressive;
+    p->bot_has_text      = false;
+    p->bot_text_is_final = false;
+    p->bot_text_rev      = 0;
+    p->bot_text_len      = 0;
+    p->bot_text[0]       = '\0';
+    p->bot_progress_rev  = 0;
+    p->bot_spoken_chars  = 0;
+    p->bot_frozen        = false;
+    p->bot_freeze_rev    = 0;
+    p->bot_frozen_chars  = 0;
+    p->pub_ver++;
 }
 
 static void sub_pub_set_text_locked(const char *clean_text, size_t clean_len, bool is_final)
 {
     if (!s_ml.scratch) return;
-    moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-    if (!p->has_run || p->frozen) return;
-    if (clean_len >= sizeof(p->text)) {
-        clean_len = sizeof(p->text) - 1U;
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    if (!p->bot_has_run || p->bot_frozen) return;
+    if (clean_len >= sizeof(p->bot_text)) {
+        clean_len = sizeof(p->bot_text) - 1U;
     }
     if (clean_len > 0 && clean_text) {
-        memcpy(p->text, clean_text, clean_len);
+        memcpy(p->bot_text, clean_text, clean_len);
     }
-    p->text[clean_len] = '\0';
-    p->text_len        = clean_len;
-    p->text_is_final   = is_final;
-    p->has_text        = true;
-    p->text_rev++;
-    if (p->text_rev == 0) {
-        p->text_rev = 1;
+    p->bot_text[clean_len] = '\0';
+    p->bot_text_len        = clean_len;
+    p->bot_text_is_final   = is_final;
+    p->bot_has_text        = true;
+    p->bot_text_rev++;
+    if (p->bot_text_rev == 0) {
+        p->bot_text_rev = 1;
     }
+    p->pub_ver++;
 }
 
 static void sub_pub_set_progress_locked(size_t spoken_chars)
 {
     if (!s_ml.scratch) return;
-    moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-    if (!p->has_run || !p->progressive || p->frozen) return;
-    p->desired_spoken_chars = spoken_chars;
-    if (!p->has_acked_spoken || spoken_chars != p->acked_spoken_chars) {
-        p->progress_dirty = true;
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    if (!p->bot_has_run || !p->bot_progressive || p->bot_frozen) return;
+    if (p->bot_progress_rev == 0 && spoken_chars == 0) {
+        return;
+    }
+    if (p->bot_progress_rev == 0 || spoken_chars != p->bot_spoken_chars) {
+        p->bot_spoken_chars = spoken_chars;
+        p->bot_progress_rev++;
+        p->pub_ver++;
     }
 }
 
 static void sub_pub_freeze_locked(size_t frozen_chars)
 {
     if (!s_ml.scratch) return;
-    moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-    if (!p->has_run) return;
-    if (p->frozen) {
-        if (frozen_chars < p->desired_frozen_chars) {
-            p->desired_frozen_chars = frozen_chars;
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    if (!p->bot_has_run) return;
+    if (p->bot_frozen) {
+        if (frozen_chars < p->bot_frozen_chars) {
+            p->bot_frozen_chars = frozen_chars;
+            p->bot_freeze_rev++;
+            p->pub_ver++;
         }
     } else {
-        p->frozen               = true;
-        p->desired_frozen_chars = frozen_chars;
-        p->progress_dirty       = false;
+        p->bot_frozen       = true;
+        p->bot_frozen_chars = frozen_chars;
+        p->bot_freeze_rev++;
+        p->pub_ver++;
     }
 }
 
 static void sub_pub_schedule_clear_locked(bool clear_subtitles)
 {
     if (!s_ml.scratch) return;
-    moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-    p->has_run        = false;
-    p->start_acked    = false;
-    p->has_text       = false;
-    p->progress_dirty = false;
-    p->frozen         = false;
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    p->gen               = s_ml.pub_gen;
+    p->conn_gen          = s_ml.conn_gen;
+    p->bot_has_run       = false;
+    p->bot_has_text      = false;
+    p->bot_text_is_final = false;
+    p->bot_text_len      = 0;
+    p->bot_text[0]       = '\0';
+    p->bot_progress_rev  = 0;
+    p->bot_spoken_chars  = 0;
+    p->bot_frozen        = false;
+    p->bot_freeze_rev    = 0;
+    p->bot_frozen_chars  = 0;
     if (clear_subtitles) {
-        p->user_clear_pending  = true;
-        p->user_clear_gen      = s_ml.pub_gen;
-        p->user_clear_conn_gen = s_ml.conn_gen;
-        p->bot_clear_pending   = true;
-        p->bot_clear_gen       = s_ml.pub_gen;
-        p->bot_clear_conn_gen  = s_ml.conn_gen;
-    } else {
-        p->user_clear_pending = false;
-        p->bot_clear_pending  = false;
+        p->clear_seq++;
+        p->user_text[0]  = '\0';
+        p->user_len      = 0;
+        p->user_is_final = true;
+        p->user_rev++;
+        p->pub_ver++;
     }
 }
 
@@ -1031,184 +961,155 @@ static void promote_staged_text_to_direct_locked(void)
     memset(st, 0, sizeof(*st));
 }
 
+static void moss_sub_async_cb(void *arg)
+{
+    (void)arg;
+
+    lock_cmd();
+    uint32_t cur_gen      = s_ml.session_gen;
+    uint32_t cur_conn_gen = s_ml.ui_conn_gen;
+    unlock_cmd();
+
+    bool have_snap = false;
+    lock_play();
+    if (s_ml.scratch) {
+        s_ml.scratch->sub_state.cb_pending = false;
+        s_ml.scratch->sub_ui_copy = s_ml.scratch->sub_state;
+        have_snap = true;
+    }
+    unlock_play();
+
+    if (!have_snap) {
+        return;
+    }
+
+    const moss_sub_snapshot_t *snap = &s_ml.scratch->sub_ui_copy;
+    moss_ui_sub_state_t *ui = &s_ml.ui_sub;
+
+    /* Drop stale session/connection snapshot without advancing applied_ver */
+    if (snap->gen != cur_gen) {
+        return;
+    }
+    if (snap->conn_gen != 0 && cur_conn_gen != 0 && snap->conn_gen != cur_conn_gen) {
+        return;
+    }
+
+    /* Strictly monotonic publish version: older or already-applied snapshot cannot overwrite */
+    if (snap->pub_ver == 0 || snap->pub_ver <= ui->applied_pub_ver) {
+        lock_play();
+        if (s_ml.scratch && snap->pub_ver > s_ml.scratch->sub_state.applied_ver) {
+            s_ml.scratch->sub_state.applied_ver = snap->pub_ver;
+        }
+        unlock_play();
+        return;
+    }
+
+    /* 1. Explicit disconnect / session-stop clear always precedes any post-clear content */
+    if (snap->clear_seq > ui->clear_seq) {
+        ui->clear_seq        = snap->clear_seq;
+        ui->bot_active       = false;
+        ui->bot_progressive  = false;
+        ui->bot_text_rev     = 0;
+        ui->bot_progress_rev = 0;
+        ui->bot_frozen       = false;
+        ui->bot_freeze_rev   = 0;
+        orb_moss_push_bot_clear();
+    }
+
+    /* 2. User subtitle update (including clear-to-empty) */
+    if (snap->user_rev > ui->user_rev) {
+        ui->user_rev = snap->user_rev;
+        orb_moss_push_user_text(snap->user_text, snap->user_is_final);
+    }
+
+    /* 3. Bot subtitle deterministic order: START -> TEXT -> FREEZE / PROGRESS */
+    if (snap->bot_has_run && snap->bot_run_seq != 0) {
+        if (!ui->bot_active || snap->bot_run_seq > ui->bot_run_seq) {
+            ui->bot_active       = true;
+            ui->bot_run_seq      = snap->bot_run_seq;
+            ui->bot_progressive  = snap->bot_progressive;
+            ui->bot_text_rev     = 0;
+            ui->bot_progress_rev = 0;
+            ui->bot_frozen       = false;
+            ui->bot_freeze_rev   = 0;
+            orb_moss_push_bot_start(snap->bot_run_seq, snap->bot_run_id, snap->bot_progressive);
+        }
+
+        if (ui->bot_active && snap->bot_run_seq == ui->bot_run_seq) {
+            /* Apply text strictly BEFORE freeze so same-frame TEXT + FREEZE never drops text */
+            if (snap->bot_has_text && !ui->bot_frozen &&
+                snap->bot_text_rev > ui->bot_text_rev) {
+                ui->bot_text_rev = snap->bot_text_rev;
+                orb_moss_push_bot_run_text(snap->bot_run_seq, snap->bot_text,
+                                           snap->bot_text_is_final);
+            }
+
+            if (snap->bot_frozen) {
+                if (!ui->bot_frozen || snap->bot_freeze_rev > ui->bot_freeze_rev) {
+                    ui->bot_frozen     = true;
+                    ui->bot_freeze_rev = snap->bot_freeze_rev;
+                    orb_moss_push_bot_freeze(snap->bot_run_seq, snap->bot_frozen_chars);
+                }
+            } else if (ui->bot_progressive && !ui->bot_frozen) {
+                if (snap->bot_progress_rev > ui->bot_progress_rev) {
+                    ui->bot_progress_rev = snap->bot_progress_rev;
+                    orb_moss_push_bot_progress(snap->bot_run_seq, snap->bot_spoken_chars);
+                }
+            }
+        }
+    }
+
+    ui->applied_pub_ver = snap->pub_ver;
+
+    /* 4. Acknowledge ONLY AFTER UI actually applied snap->pub_ver; reschedule if mutated mid-apply */
+    bool reschedule = false;
+    lock_play();
+    if (s_ml.scratch) {
+        moss_sub_snapshot_t *st = &s_ml.scratch->sub_state;
+        if (snap->pub_ver > st->applied_ver) {
+            st->applied_ver = snap->pub_ver;
+        }
+        if (st->pub_ver > st->applied_ver && !st->cb_pending) {
+            st->cb_pending = true;
+            reschedule = true;
+        }
+    }
+    unlock_play();
+
+    if (reschedule) {
+        if (!orb_live_async_call(moss_sub_async_cb, NULL)) {
+            lock_play();
+            if (s_ml.scratch) {
+                s_ml.scratch->sub_state.cb_pending = false;
+            }
+            unlock_play();
+        }
+    }
+}
+
 static void flush_bot_subtitle_publish(void)
 {
     if (!ensure_scratch()) return;
 
-    for (int step = 0; step < 8; step++) {
-        moss_ui_msg_type_t act = MOSS_UI_STATE;
-        uint32_t gen = 0, cgen = 0, run_seq = 0;
-        size_t chars = 0, text_len = 0;
+    bool schedule = false;
+    lock_play();
+    moss_sub_snapshot_t *p = &s_ml.scratch->sub_state;
+    if (p->pub_ver > p->applied_ver && !p->cb_pending) {
+        p->cb_pending = true;
+        schedule = true;
+    }
+    unlock_play();
 
+    if (!schedule) {
+        return;
+    }
+
+    if (!orb_live_async_call(moss_sub_async_cb, NULL)) {
         lock_play();
-        moss_bot_sub_pub_t *p = &s_ml.scratch->sub_pub;
-        if (p->user_clear_pending) {
-            act  = MOSS_UI_USER_TEXT;
-            gen  = p->user_clear_gen;
-            cgen = p->user_clear_conn_gen;
-        } else if (p->bot_clear_pending) {
-            act  = MOSS_UI_BOT_CLEAR;
-            gen  = p->bot_clear_gen;
-            cgen = p->bot_clear_conn_gen;
-        } else if (p->has_run && !p->start_acked) {
-            act     = MOSS_UI_BOT_START;
-            gen     = p->gen;
-            cgen    = p->conn_gen;
-            run_seq = p->run_seq;
-        } else if (p->has_run && p->start_acked && p->has_text &&
-                   p->text_acked_rev != p->text_rev) {
-            act      = MOSS_UI_BOT_TEXT;
-            gen      = p->gen;
-            cgen     = p->conn_gen;
-            run_seq  = p->run_seq;
-            text_len = p->text_len;
-        } else if (p->has_run && p->start_acked && p->frozen &&
-                   (!p->has_acked_freeze || p->acked_frozen_chars != p->desired_frozen_chars)) {
-            act     = MOSS_UI_BOT_FREEZE;
-            gen     = p->gen;
-            cgen    = p->conn_gen;
-            run_seq = p->run_seq;
-            chars   = p->desired_frozen_chars;
-        } else if (p->has_run && p->start_acked && !p->frozen && p->progressive &&
-                   p->progress_dirty &&
-                   (!p->has_acked_spoken || p->acked_spoken_chars != p->desired_spoken_chars)) {
-            act     = MOSS_UI_BOT_PROGRESS;
-            gen     = p->gen;
-            cgen    = p->conn_gen;
-            run_seq = p->run_seq;
-            chars   = p->desired_spoken_chars;
+        if (s_ml.scratch) {
+            s_ml.scratch->sub_state.cb_pending = false;
         }
         unlock_play();
-
-        if (act == MOSS_UI_STATE) {
-            break;
-        }
-
-        if (act == MOSS_UI_USER_TEXT) {
-            if (!post_ui_text(gen, cgen, false, "", true)) {
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->user_clear_pending && p->user_clear_gen == gen && p->user_clear_conn_gen == cgen) {
-                p->user_clear_pending = false;
-            }
-            unlock_play();
-        } else if (act == MOSS_UI_BOT_CLEAR) {
-            if (!post_ui_bot_clear(gen, cgen)) {
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->bot_clear_pending && p->bot_clear_gen == gen && p->bot_clear_conn_gen == cgen) {
-                p->bot_clear_pending = false;
-            }
-            unlock_play();
-        } else if (act == MOSS_UI_BOT_START) {
-            moss_ui_bot_start_msg_t *m =
-                (moss_ui_bot_start_msg_t *)orb_net_calloc(1, sizeof(*m));
-            if (!m) break;
-            bool valid = false;
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen && p->run_seq == run_seq) {
-                m->hdr.type     = MOSS_UI_BOT_START;
-                m->hdr.gen      = p->gen;
-                m->hdr.conn_gen = p->conn_gen;
-                m->run_seq      = p->run_seq;
-                m->progressive  = p->progressive;
-                snprintf(m->run_id, sizeof(m->run_id), "%s", p->run_id);
-                valid = true;
-            }
-            unlock_play();
-            if (!valid) {
-                orb_net_free(m);
-                continue;
-            }
-            if (!orb_live_async_call(moss_ui_async_cb, m)) {
-                orb_net_free(m);
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen && p->run_seq == run_seq) {
-                p->start_acked = true;
-            }
-            unlock_play();
-        } else if (act == MOSS_UI_BOT_TEXT) {
-            size_t alloc_cap = text_len + 1U;
-            if (alloc_cap > MOSS_SUB_TEXT_CAP) alloc_cap = MOSS_SUB_TEXT_CAP;
-            moss_ui_text_msg_t *m =
-                (moss_ui_text_msg_t *)orb_net_calloc(1, sizeof(*m) + alloc_cap);
-            if (!m) break;
-            bool valid = false;
-            bool grew  = false;
-            uint32_t copied_rev = 0;
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen &&
-                p->run_seq == run_seq && p->has_text) {
-                if (p->text_len >= alloc_cap) {
-                    grew = true;
-                } else {
-                    m->hdr.type     = MOSS_UI_BOT_TEXT;
-                    m->hdr.gen      = p->gen;
-                    m->hdr.conn_gen = p->conn_gen;
-                    m->run_seq      = p->run_seq;
-                    m->text_rev     = p->text_rev;
-                    m->is_final     = p->text_is_final;
-                    if (p->text_len > 0) {
-                        memcpy(m->text, p->text, p->text_len);
-                    }
-                    m->text[p->text_len] = '\0';
-                    copied_rev = p->text_rev;
-                    valid = true;
-                }
-            }
-            unlock_play();
-            if (grew || !valid) {
-                orb_net_free(m);
-                continue;
-            }
-            if (!orb_live_async_call(moss_ui_async_cb, m)) {
-                orb_net_free(m);
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen &&
-                p->run_seq == run_seq && copied_rev > p->text_acked_rev) {
-                p->text_acked_rev = copied_rev;
-            }
-            unlock_play();
-        } else if (act == MOSS_UI_BOT_FREEZE) {
-            if (!post_ui_bot_chars(MOSS_UI_BOT_FREEZE, gen, cgen, run_seq, chars)) {
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen &&
-                p->run_seq == run_seq && p->frozen) {
-                p->has_acked_freeze   = true;
-                p->acked_frozen_chars = chars;
-            }
-            unlock_play();
-        } else if (act == MOSS_UI_BOT_PROGRESS) {
-            if (!post_ui_bot_chars(MOSS_UI_BOT_PROGRESS, gen, cgen, run_seq, chars)) {
-                break;
-            }
-            lock_play();
-            p = &s_ml.scratch->sub_pub;
-            if (p->has_run && p->gen == gen && p->conn_gen == cgen &&
-                p->run_seq == run_seq && !p->frozen) {
-                p->has_acked_spoken   = true;
-                p->acked_spoken_chars = chars;
-                if (p->desired_spoken_chars == chars) {
-                    p->progress_dirty = false;
-                }
-            }
-            unlock_play();
-        }
     }
 }
 
@@ -1511,8 +1412,8 @@ static uint32_t flush_playback_and_enqueue_acks(const char *stop_run_id,
     uint32_t run_played_ms = (uint32_t)((run_played_samples * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
     if (s_ml.scratch) {
         frozen_chars = orb_moss_align_freeze(&s_ml.scratch->align, eff_run, run_played_ms);
-        if (s_ml.scratch->sub_pub.has_run &&
-            (!eff_run || !eff_run[0] || strcmp(s_ml.scratch->sub_pub.run_id, eff_run) == 0)) {
+        if (s_ml.scratch->sub_state.bot_has_run &&
+            (!eff_run || !eff_run[0] || strcmp(s_ml.scratch->sub_state.bot_run_id, eff_run) == 0)) {
             sub_pub_freeze_locked(frozen_chars);
         }
     }
@@ -2357,8 +2258,8 @@ static void on_live_interrupted(const char *run_id, const char *turn_id,
             }
         }
         size_t cal_chars = orb_moss_align_on_interrupted_text(&s_ml.scratch->align, run_id, clean_p);
-        if (s_ml.scratch->sub_pub.has_run &&
-            (!run_id || !run_id[0] || strcmp(s_ml.scratch->sub_pub.run_id, run_id) == 0)) {
+        if (s_ml.scratch->sub_state.bot_has_run &&
+            (!run_id || !run_id[0] || strcmp(s_ml.scratch->sub_state.bot_run_id, run_id) == 0)) {
             sub_pub_freeze_locked(cal_chars);
         }
     }
