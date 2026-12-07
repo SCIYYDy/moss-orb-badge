@@ -246,7 +246,6 @@ typedef struct {
 
     /* Command flags written by LVGL thread (protected by cmd_mu) */
     uint32_t session_gen;
-    uint32_t ui_conn_gen;
     bool     start_req;
     bool     stop_req;
     bool     interrupt_req;
@@ -484,11 +483,12 @@ static uint32_t session_rel_ms(void)
            : 0U;
 }
 
-static uint32_t get_ui_conn_gen(void)
+/* Single authoritative connection cutoff generation (protected by play_mu) */
+static uint32_t get_conn_gen(void)
 {
-    lock_cmd();
-    uint32_t cg = s_ml.ui_conn_gen;
-    unlock_cmd();
+    lock_play();
+    uint32_t cg = s_ml.conn_gen;
+    unlock_play();
     return cg;
 }
 
@@ -551,9 +551,9 @@ static void moss_ui_async_cb(void *arg)
     }
 
     lock_cmd();
-    uint32_t cur_gen      = s_ml.session_gen;
-    uint32_t cur_conn_gen = s_ml.ui_conn_gen;
+    uint32_t cur_gen = s_ml.session_gen;
     unlock_cmd();
+    uint32_t cur_conn_gen = get_conn_gen();
 
     if (hdr->gen != cur_gen) {
         orb_net_free(hdr);
@@ -984,14 +984,15 @@ static void moss_sub_async_cb(void *arg)
     (void)arg;
 
     lock_cmd();
-    uint32_t cur_gen      = s_ml.session_gen;
-    uint32_t cur_conn_gen = s_ml.ui_conn_gen;
+    uint32_t cur_gen = s_ml.session_gen;
     unlock_cmd();
 
+    uint32_t cur_conn_gen = 0;
     bool have_snap = false;
     lock_play();
     if (s_ml.scratch) {
         s_ml.scratch->sub_state.cb_pending = false;
+        cur_conn_gen = s_ml.conn_gen;
         s_ml.scratch->sub_ui_copy = s_ml.scratch->sub_state;
         have_snap = true;
     }
@@ -1751,7 +1752,7 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
     moss_live_scratch_t *sc = s_ml.scratch;
     uint32_t seq  = 0;
     uint32_t gen  = 0;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
     bool due = false;
 
     lock_cmd();
@@ -1765,7 +1766,6 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
             due  = true;
             seq  = r->seq;
             gen  = s_ml.active_gen;
-            cgen = s_ml.ui_conn_gen;
             snprintf(sc->fb_bot_copy, sizeof(sc->fb_bot_copy), "%s", r->bot_text);
             snprintf(sc->fb_user_copy, sizeof(sc->fb_user_copy), "%s", r->user_text);
             snprintf(sc->fb_run_copy, sizeof(sc->fb_run_copy), "%s", r->run_id);
@@ -1786,9 +1786,10 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
     bool push = false;
     orb_moss_emotion_t push_emo = ORB_MOSS_EMO_NEUTRAL;
     float push_int = 0.0f;
+    uint32_t cgen_now = get_conn_gen();
     lock_cmd();
     if (s_ml.emo_round.active && s_ml.emo_round.seq == seq &&
-        s_ml.ui_conn_gen == cgen &&
+        cgen_now == cgen &&
         !s_ml.emo_round.tool_called && !s_ml.emo_round.fallback_pushed &&
         !s_ml.emo_round.interrupted) {
         if (sc->fb_eval.matched && sc->fb_eval.emotion != ORB_MOSS_EMO_NEUTRAL) {
@@ -1821,6 +1822,10 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
 
 /* ---- Connection-Generation Runtime Cleanup ---- */
 
+#ifdef ORB_MOSS_LIVE_TESTING
+static void (*s_test_disconnect_window_cb)(void) = NULL;
+#endif
+
 static uint32_t reset_connection_runtime_state(uint32_t ui_gen, bool clear_subtitles)
 {
     /* 1. Increment conn_gen and flush playback, staging ring, chunk_q, and pending ACKs */
@@ -1852,14 +1857,19 @@ static uint32_t reset_connection_runtime_state(uint32_t ui_gen, bool clear_subti
     s_ml.run_chunks_acked  = 0;
     unlock_play();
 
+#ifdef ORB_MOSS_LIVE_TESTING
+    if (s_test_disconnect_window_cb) {
+        s_test_disconnect_window_cb();
+    }
+#endif
+
     /* 2. Discard buffered uplink PCM from dead connection */
     uplink_clear();
 
-    /* 3. Advance ui_conn_gen, clear turn-rejection & emotion round state */
+    /* 3. Clear turn-rejection & emotion round state (conn_gen cutoff already updated atomically above) */
     moss_emo_summary_t settled;
     bool had_prev = false;
     lock_cmd();
-    s_ml.ui_conn_gen = new_cgen;
     had_prev = settle_emo_round_locked(&settled);
     moss_reset_rejection_state_locked();
     s_ml.pending_user_text[0] = '\0';
@@ -1869,11 +1879,13 @@ static uint32_t reset_connection_runtime_state(uint32_t ui_gen, bool clear_subti
         log_settled_emo_round(&settled);
     }
 
-    /* 4. Push UI cleanup tagged with the new connection generation (retryable via sub_pub) */
-    post_ui_user_speaking(ui_gen, new_cgen, false);
-    post_ui_level(ui_gen, new_cgen, 0.0f, 0.0f);
-    if (clear_subtitles) {
-        flush_bot_subtitle_publish();
+    /* 4. Push UI cleanup tagged with the new connection generation */
+    if (!s_ml.shutdown_req) {
+        post_ui_user_speaking(ui_gen, new_cgen, false);
+        post_ui_level(ui_gen, new_cgen, 0.0f, 0.0f);
+        if (clear_subtitles) {
+            flush_bot_subtitle_publish();
+        }
     }
 
     return new_cgen;
@@ -1944,14 +1956,14 @@ static void on_live_state(svc_live_state_t st, void *ud)
         unlock_uplink();
     }
 
-    uint32_t cgen = get_ui_conn_gen();
+    uint32_t cgen = get_conn_gen();
     if (conn_dropped) {
         /* Immediately flush playback, stale downlink ring, pending ACKs, halo, and subtitles */
         cgen = reset_connection_runtime_state(gen, true);
     }
 
     MOSS_LOGI("t=+%ums state=%s (conn_gen=%u)", session_rel_ms(), st_name, (unsigned)cgen);
-    if (s_ml.session_active || st == SVC_LIVE_STATE_DISCONNECTED) {
+    if (!s_ml.shutdown_req && (s_ml.session_active || st == SVC_LIVE_STATE_DISCONNECTED)) {
         post_ui_state(gen, cgen, ui_st);
     }
 }
@@ -2206,9 +2218,8 @@ static int32_t on_live_audio_stop(const char *run_id, const char *turn_id,
                                                          NULL, 0, NULL, 0,
                                                          &frozen_chars);
 
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
@@ -2246,9 +2257,8 @@ static void on_live_interrupted(const char *run_id, const char *turn_id,
                                 const char *reason, const char *partial_text, void *ud)
 {
     (void)ud;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
@@ -2387,8 +2397,8 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
         }
     }
 
+    cgen = get_conn_gen();
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     if (is_bot) {
         snprintf(s_ml.stats.last_bot_text, sizeof(s_ml.stats.last_bot_text), "%s", text);
         if (!s_ml.emo_round.active) {
@@ -2536,10 +2546,9 @@ static void on_live_emotion(svc_live_emotion_t emo, const char *emo_str,
     orb_moss_emotion_t ui_emo = orb_moss_emotion_from_str(emo_str);
     bool overrode_fallback = false;
     uint32_t round_seq = 0;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
 
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     s_ml.stats.emotion_events++;
     snprintf(s_ml.stats.last_emotion, sizeof(s_ml.stats.last_emotion),
              "%s", emo_str ? emo_str : "neutral");
@@ -2568,9 +2577,8 @@ static void on_live_emotion(svc_live_emotion_t emo, const char *emo_str,
 static void on_live_watchdog_timeout(void *ud)
 {
     (void)ud;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     s_ml.stats.watchdog_timeouts++;
     unlock_cmd();
     MOSS_LOGW("t=+%ums 10s reply watchdog timeout -> reset to LISTENING", session_rel_ms());
@@ -2582,13 +2590,12 @@ static void on_live_input_speech(bool started, void *ud)
     (void)ud;
     svc_live_state_t lst = get_live_state_safe();
     bool rejected = false;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
 
     /* Voice barge-in is server-driven: NEVER stop local playback on input.speech.started.
      * Wait for explicit response.audio.stop; if input.speech.stopped arrives while still
      * SPEAKING, the server rejected the concurrent speech and MOSS keeps talking. */
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     if (started) {
         s_ml.stats.input_speech_started++;
         if (s_ml.in_user_speech && s_ml.user_speech_during_speaking &&
@@ -2646,10 +2653,9 @@ static void on_live_transcript_revised(const char *text, const char *stable_text
 
     svc_live_state_t lst = get_live_state_safe();
     bool suppress_ui = false;
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
 
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     if (moss_check_or_bind_rejected_locked(turn_id, false, lst)) {
         suppress_ui = true;
     } else {
@@ -2742,6 +2748,11 @@ static void free_session_buffers(void)
 static void worker_stop_session(uint32_t ui_gen, bool push_idle)
 {
     uint32_t gen = ui_gen ? ui_gen : s_ml.active_gen;
+    if (ui_gen != 0) {
+        /* Advance active_gen BEFORE svc_live_disconnect() so any synchronous DISCONNECTED
+         * callback stamps the new session_gen instead of the already-superseded generation. */
+        s_ml.active_gen = ui_gen;
+    }
     s_ml.session_active = false;
     s_ml.barge_in_flag  = true;
 
@@ -2750,31 +2761,6 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
         s_ml.mic_started = false;
     }
     uplink_clear();
-
-    lock_play();
-    s_ml.conn_gen++;
-    s_ml.stage_head  = 0;
-    s_ml.stage_tail  = 0;
-    s_ml.stage_count = 0;
-    uint64_t snap = orb_audio_play_flush();
-    s_ml.q_head = 0;
-    s_ml.q_tail = 0;
-    s_ml.ack_head = 0;
-    s_ml.ack_tail = 0;
-    s_ml.ack_count = 0;
-    s_ml.enqueued_samples = snap;
-    s_ml.run_start_sample = snap;
-    s_ml.run_recv_samples = 0;
-    s_ml.align_last_recv_ms = 0;
-    s_ml.align_done_logged = false;
-    s_ml.active_run_seq = 0;
-    if (s_ml.scratch) {
-        orb_moss_align_reset(&s_ml.scratch->align);
-        sub_pub_schedule_clear_locked(false);
-    }
-    reset_run_tracking_locked();
-    uint32_t cgen = s_ml.conn_gen;
-    unlock_play();
 
     bool had_live = (s_ml.live != NULL);
     if (s_ml.live) {
@@ -2788,12 +2774,32 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
      * once mic & WS threads have fully stopped, preserving PSRAM for Frame imagegen. */
     free_session_buffers();
 
+    /* Atomically advance single cutoff conn_gen, flush playback, reset align/run state,
+     * and schedule explicit subtitle CLEAR (under new session_gen & conn_gen) when stopping
+     * an active session while UI page may remain visible (sleep / idle auto-disconnect). */
+    lock_play();
+    uint32_t cgen = ++s_ml.conn_gen;
+    if (cgen == 0) cgen = ++s_ml.conn_gen;
+    if (gen != 0) s_ml.pub_gen = gen;
+    uint64_t snap = orb_audio_play_flush();
+    s_ml.enqueued_samples = snap;
+    s_ml.run_start_sample = snap;
+    s_ml.run_recv_samples = 0;
+    s_ml.align_last_recv_ms = 0;
+    s_ml.align_done_logged = false;
+    s_ml.active_run_seq = 0;
+    if (s_ml.scratch) {
+        orb_moss_align_reset(&s_ml.scratch->align);
+        sub_pub_schedule_clear_locked(push_idle);
+    }
+    reset_run_tracking_locked();
+    unlock_play();
+
     moss_emo_summary_t last_round;
     bool had_last = false;
     moss_emo_stats_t est;
 
     lock_cmd();
-    s_ml.ui_conn_gen = cgen;
     had_last = settle_emo_round_locked(&last_round);
     est = s_ml.emo_stats;
     memset(&s_ml.emo_stats, 0, sizeof(s_ml.emo_stats));
@@ -2834,7 +2840,8 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
                   (unsigned)sp, (unsigned long long)ss, (unsigned long long)sd, (unsigned)sg);
     }
 
-    if (push_idle) {
+    if (push_idle && !s_ml.shutdown_req) {
+        flush_bot_subtitle_publish();
         post_ui_user_speaking(gen, cgen, false);
         post_ui_level(gen, cgen, 0.0f, 0.0f);
         post_ui_state(gen, cgen, ORB_MOSS_STATE_IDLE);
@@ -2845,7 +2852,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
 {
     worker_stop_session(0, false);
 
-    uint32_t cgen = get_ui_conn_gen();
+    uint32_t cgen = get_conn_gen();
     if (!api_key || api_key[0] == '\0') {
         MOSS_LOGW("MOSS API key missing; entering ERROR");
         post_ui_state(gen, cgen, ORB_MOSS_STATE_ERROR);
@@ -2914,7 +2921,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     s_ml.active_run_seq = 0;
     if (s_ml.scratch) {
         orb_moss_align_reset(&s_ml.scratch->align);
-        sub_pub_schedule_clear_locked(false);
+        sub_pub_schedule_clear_locked(true);
     }
     reset_run_tracking_locked();
     unlock_play();
@@ -2922,7 +2929,6 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     s_ml.last_align_log_ms  = 0;
 
     lock_cmd();
-    s_ml.ui_conn_gen = cgen;
     moss_reset_rejection_state_locked();
     s_ml.pending_user_text[0] = '\0';
     memset(&s_ml.stats, 0, sizeof(s_ml.stats));
@@ -2930,6 +2936,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     s_ml.stats.ui_state = ORB_MOSS_STATE_CONNECTING;
     unlock_cmd();
 
+    flush_bot_subtitle_publish();
     post_ui_state(gen, cgen, ORB_MOSS_STATE_CONNECTING);
 
     svc_live_config_t cfg;
@@ -2960,7 +2967,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     if (!s_ml.live || svc_live_connect(s_ml.live) != ORB_NET_OK) {
         MOSS_LOGW("svc_live_connect failed");
         worker_stop_session(0, false);
-        post_ui_state(gen, get_ui_conn_gen(), ORB_MOSS_STATE_ERROR);
+        post_ui_state(gen, get_conn_gen(), ORB_MOSS_STATE_ERROR);
         return;
     }
 
@@ -2994,9 +3001,8 @@ static void worker_handle_user_interrupt(void)
                                                          turn_id, sizeof(turn_id),
                                                          &frozen_chars);
 
-    uint32_t cgen = 0;
+    uint32_t cgen = get_conn_gen();
     lock_cmd();
-    cgen = s_ml.ui_conn_gen;
     s_ml.speech_barge_in_accepted    = true;
     s_ml.user_speech_during_speaking = false;
     s_ml.rejected_anon_pending = 0;
@@ -3204,11 +3210,15 @@ static void moss_worker_loop(void)
                 float mic_lvl = (muted || !live_ready) ? 0.0f
                               : orb_live_rms_to_level(orb_audio_mic_get_rms());
                 float spk_lvl = live_ready ? orb_live_rms_to_level(orb_audio_play_get_rms()) : 0.0f;
-                post_ui_level(s_ml.active_gen, get_ui_conn_gen(), mic_lvl, spk_lvl);
+                post_ui_level(s_ml.active_gen, get_conn_gen(), mic_lvl, spk_lvl);
             }
 
             wait_worker_ms(10);
         } else {
+            /* Retry any pending stop-clear if LVGL lock/async was momentarily busy */
+            if (!s_ml.shutdown_req) {
+                flush_bot_subtitle_publish();
+            }
             wait_worker_ms(100);
         }
     }
@@ -3399,7 +3409,6 @@ void orb_moss_live_test_reset(void)
     s_ml.pub_gen        = 1;
     s_ml.session_gen    = 1;
     s_ml.conn_gen       = 1;
-    s_ml.ui_conn_gen    = 1;
     s_ml.session_active = true;
     s_ml.cur_live_state = (int)SVC_LIVE_STATE_READY;
     s_ml.session_t0_ms  = orb_net_now_ms();
@@ -3624,6 +3633,41 @@ void orb_moss_live_test_inject_stale_sub_snapshot(uint64_t stale_pub_ver, size_t
     st->bot_progress_rev++;
     moss_sub_async_cb(NULL);
     s_ml.scratch->sub_state = saved;
+}
+
+void orb_moss_live_test_set_disconnect_window_hook(void (*cb)(void))
+{
+    s_test_disconnect_window_cb = cb;
+}
+
+void orb_moss_live_test_flush_subtitles(void)
+{
+    flush_bot_subtitle_publish();
+}
+
+void orb_moss_live_test_explicit_stop(void)
+{
+    lock_cmd();
+    uint32_t gen = ++s_ml.session_gen;
+    unlock_cmd();
+    worker_stop_session(gen, true);
+}
+
+void orb_moss_live_test_start_new_session_gen(void)
+{
+    lock_cmd();
+    uint32_t gen = ++s_ml.session_gen;
+    unlock_cmd();
+    s_ml.active_gen = gen;
+    s_ml.session_active = true;
+    lock_play();
+    s_ml.pub_gen = gen;
+    uint32_t cgen = ++s_ml.conn_gen;
+    if (cgen == 0) cgen = ++s_ml.conn_gen;
+    (void)cgen;
+    sub_pub_schedule_clear_locked(true);
+    unlock_play();
+    flush_bot_subtitle_publish();
 }
 
 void orb_moss_live_test_tick(uint64_t now_ms)

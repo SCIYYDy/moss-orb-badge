@@ -216,6 +216,13 @@ static void clear_subtitle_slot_all(subtitle_slot_t *slot)
     orb_moss_ticker_set_visible_chars(slot->ticker, SIZE_MAX);
 }
 
+static void clear_both_subtitles_for_stop(void)
+{
+    clear_subtitle_slot_all(&s_m.user_sub);
+    clear_subtitle_slot_all(&s_m.bot_sub);
+    s_m.user_speaking = false;
+}
+
 static void ensure_subtitle_visible_opa(subtitle_slot_t *slot)
 {
     if (!slot || !slot->ticker) return;
@@ -427,6 +434,9 @@ void orb_moss_push_state(orb_moss_state_t state)
 
     if (state == ORB_MOSS_STATE_IDLE) {
         s_m.inactivity_ms = 0;
+        if (prev != ORB_MOSS_STATE_IDLE) {
+            clear_both_subtitles_for_stop();
+        }
         orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
     }
 
@@ -689,10 +699,14 @@ static void moss_on_power_sleep(void *user_ctx)
         }
         s_m.state = ORB_MOSS_STATE_IDLE;
         s_m.inactivity_ms = 0;
+        clear_both_subtitles_for_stop();
         if (s_m.face) {
             orb_moss_face_set_state(s_m.face, ORB_MOSS_STATE_IDLE);
             orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
         }
+        update_status_hint();
+    } else if (s_m.user_sub.has_text || s_m.bot_sub.has_text || s_m.bot_sub.has_run) {
+        clear_both_subtitles_for_stop();
         update_status_hint();
     }
     orb_power_hold(ORB_POWER_HOLD_MOSS, false);
@@ -844,6 +858,7 @@ static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
             s_m.state = ORB_MOSS_STATE_IDLE;
             s_m.emotion = ORB_MOSS_EMO_NEUTRAL;
             s_m.intensity = 0.65f;
+            clear_both_subtitles_for_stop();
             orb_moss_face_set_state(s_m.face, ORB_MOSS_STATE_IDLE);
             orb_moss_face_set_levels(s_m.face, 0.0f, 0.0f);
             orb_power_hold(ORB_POWER_HOLD_MOSS, false);

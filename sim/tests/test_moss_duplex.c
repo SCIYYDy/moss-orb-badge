@@ -57,6 +57,10 @@ uint32_t orb_moss_live_test_conn_gen(void);
 uint64_t orb_moss_live_test_sub_pub_ver(void);
 uint64_t orb_moss_live_test_sub_applied_ver(void);
 void orb_moss_live_test_inject_stale_sub_snapshot(uint64_t stale_pub_ver, size_t stale_spoken_chars);
+void orb_moss_live_test_set_disconnect_window_hook(void (*cb)(void));
+void orb_moss_live_test_flush_subtitles(void);
+void orb_moss_live_test_explicit_stop(void);
+void orb_moss_live_test_start_new_session_gen(void);
 
 /* ---- Platform & UI Spies ---- */
 
@@ -99,6 +103,7 @@ static size_t            s_async_q_tail = 0;
 static size_t            s_async_q_count = 0;
 static bool              s_use_real_lv_async = false;
 static bool              s_interleave_worker_tick_on_async = false;
+static bool              s_signal_disconnect_on_live_disconnect = false;
 static int               s_async_reject_count = 0;
 static int               s_async_enqueued_total = 0;
 static int               s_async_drained_total = 0;
@@ -201,6 +206,8 @@ static void reset_spies(void)
     s_async_q_tail = 0;
     s_async_q_count = 0;
     s_interleave_worker_tick_on_async = false;
+    s_signal_disconnect_on_live_disconnect = false;
+    orb_moss_live_test_set_disconnect_window_hook(NULL);
     s_async_reject_count = 0;
     s_async_enqueued_total = 0;
     s_async_drained_total = 0;
@@ -402,7 +409,14 @@ float orb_audio_play_get_rms(void) { return 0.2f; }
 
 svc_live_t *svc_live_create(const svc_live_config_t *cfg) { (void)cfg; return NULL; }
 int svc_live_connect(svc_live_t *live) { (void)live; return -1; }
-void svc_live_disconnect(svc_live_t *live) { (void)live; }
+void svc_live_disconnect(svc_live_t *live)
+{
+    (void)live;
+    if (s_signal_disconnect_on_live_disconnect) {
+        s_spy_live_state = SVC_LIVE_STATE_DISCONNECTED;
+        orb_moss_live_test_inject_state(SVC_LIVE_STATE_DISCONNECTED);
+    }
+}
 void svc_live_destroy(svc_live_t *live) { (void)live; }
 void svc_live_poll(svc_live_t *live) { (void)live; }
 int svc_live_send_pcm(svc_live_t *live, const uint8_t *pcm, size_t len)
@@ -1654,6 +1668,96 @@ static void test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl(void)
     ORB_TEST_EQ_STR(s_last_bot_text, "明确纯文本");
 }
 
+static bool s_r24_window_cleared_immediately = false;
+
+static void r24_disconnect_window_flush_cb(void)
+{
+    orb_moss_live_test_set_disconnect_window_hook(NULL);
+    orb_moss_live_test_flush_subtitles();
+    drain_async_all();
+    s_r24_window_cleared_immediately =
+        (s_bot_clear_count == 1 && strcmp(s_last_bot_text, "") == 0 && strcmp(s_last_user_text, "") == 0);
+}
+
+static void test_r2_4_disconnect_window_race_explicit_stop_and_reconnect_first_reply(void)
+{
+    /* 1. Disconnect window concurrency race: worker flushes + LVGL drains immediately after
+     *    reset_connection_runtime_state releases play_mu. Cutoff conn_gen MUST already match
+     *    atomically so CLEAR is accepted immediately inside the window (never rejected). */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r24-dc", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r24-dc", "1", "掉线前字幕", false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "用户中间结果", "1", false, false);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_text, "掉线前字幕");
+    ORB_TEST_EQ_STR(s_last_user_text, "用户中间结果");
+
+    s_r24_window_cleared_immediately = false;
+    orb_moss_live_test_set_disconnect_window_hook(r24_disconnect_window_flush_cb);
+    set_state_both(SVC_LIVE_STATE_RECONNECT_WAIT);
+    drain_async_all();
+    s_now_ms += 100;
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_CHECK(s_r24_window_cleared_immediately);
+    ORB_TEST_EQ_INT(s_bot_clear_count, 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "");
+    ORB_TEST_EQ_STR(s_last_user_text, "");
+
+    /* New connection after reconnect receives first reply cleanly */
+    set_state_both(SVC_LIVE_STATE_READY);
+    drain_async_all();
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r24-reconn", "2", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r24-reconn", "2", "重连后首次回复", true);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-r24-reconn");
+    ORB_TEST_EQ_STR(s_last_bot_text, "重连后首次回复");
+    step_playback_ms(200, 50, true);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1);
+
+    /* 2. Explicit session stop (moss_live_stop + worker_stop_session) with synchronous
+     *    svc_live_disconnect -> DISCONNECTED callback MUST deliver CLEAR under new session_gen
+     *    and clear BOTH bot and user subtitles (and deactivate align). */
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r24-stop", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r24-stop", "1", "尚未播完", false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "没结束的用户文本", "2", false, false);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_text, "尚未播完");
+    ORB_TEST_EQ_STR(s_last_user_text, "没结束的用户文本");
+
+    s_signal_disconnect_on_live_disconnect = true;
+    orb_moss_live_test_explicit_stop();
+    drain_async_all();
+    s_signal_disconnect_on_live_disconnect = false;
+    ORB_TEST_CHECK(!orb_moss_live_test_align_active());
+    ORB_TEST_CHECK(s_bot_clear_count >= 1);
+    ORB_TEST_EQ_STR(s_last_bot_text, "");
+    ORB_TEST_EQ_STR(s_last_user_text, "");
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_IDLE);
+
+    /* 3. Wake / start new session after explicit stop: first reply delivers cleanly */
+    orb_moss_live_test_start_new_session_gen();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r24-wake", "3", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r24-wake", "3", "停会唤醒后首句", true);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_run_id, "run-r24-wake");
+    ORB_TEST_EQ_STR(s_last_bot_text, "停会唤醒后首句");
+    step_playback_ms(200, 50, true);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 1);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1672,5 +1776,6 @@ int main(void)
     ORB_TEST_RUN(test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses);
     ORB_TEST_RUN(test_r2_3_late_audio_after_400ms_restores_alignment_and_interrupt_truncates);
     ORB_TEST_RUN(test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl);
+    ORB_TEST_RUN(test_r2_4_disconnect_window_race_explicit_stop_and_reconnect_first_reply);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }

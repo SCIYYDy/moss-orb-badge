@@ -77,13 +77,19 @@ void orb_moss_face_tick(moss_face_ctx_t *ctx, uint32_t dt_ms)
     (void)ctx; (void)dt_ms;
 }
 
+static int s_be_stop_count = 0;
+static void noop_be_stop(void *ctx) { (void)ctx; s_be_stop_count++; }
+
 static const orb_moss_backend_t s_noop_backend = {
     .start         = NULL,
-    .stop          = NULL,
+    .stop          = noop_be_stop,
     .interrupt     = NULL,
     .set_mic_muted = NULL,
     .ctx           = NULL,
 };
+
+static orb_power_sleep_cb_t s_registered_sleep_cb = NULL;
+static void                *s_registered_sleep_ctx = NULL;
 
 const orb_moss_backend_t *orb_moss_fake_backend(void) { return &s_noop_backend; }
 void orb_moss_fake_reset(void) {}
@@ -91,10 +97,17 @@ void orb_feedback(orb_feedback_type_t type, lv_obj_t *target) { (void)type; (voi
 void orb_power_hold(orb_power_hold_reason_t reason, bool hold) { (void)reason; (void)hold; }
 bool orb_power_register_sleep_cb(orb_power_sleep_cb_t cb, void *user_ctx)
 {
-    (void)cb; (void)user_ctx;
+    s_registered_sleep_cb  = cb;
+    s_registered_sleep_ctx = user_ctx;
     return true;
 }
-void orb_power_unregister_sleep_cb(orb_power_sleep_cb_t cb) { (void)cb; }
+void orb_power_unregister_sleep_cb(orb_power_sleep_cb_t cb)
+{
+    if (s_registered_sleep_cb == cb) {
+        s_registered_sleep_cb  = NULL;
+        s_registered_sleep_ctx = NULL;
+    }
+}
 bool orb_platform_kv_get_i32(const char *key, int32_t *out_val)
 {
     (void)key;
@@ -458,6 +471,87 @@ static void test_r2_2_ui_rejects_same_run_backward_progress_allows_rev_and_freez
     ORB_TEST_EQ_STR(info.visible_text, "一");
 }
 
+static void test_r2_4_ui_sleep_idle_stop_wake_and_reenter_clear_subtitles(void)
+{
+    enter_fresh_moss_app();
+    s_be_stop_count = 0;
+    orb_moss_subtitle_info_t uinfo, binfo;
+
+    /* 1. Power sleep stop while staying on MOSS page MUST immediately clear BOTH lines
+     *    (including non-final partial bot/user text) and stay clean across 15s + wake. */
+    orb_moss_push_state(ORB_MOSS_STATE_SPEAKING);
+    orb_moss_push_user_text("休眠前未结束用户字幕", false);
+    orb_moss_push_bot_start(1, "SLEEP-1", true);
+    orb_moss_push_bot_run_text(1, "未结束的旧字幕", false);
+    orb_moss_push_bot_progress(1, 3);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(false, &uinfo));
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_EQ_INT((int)binfo.visible_chars, 3);
+    ORB_TEST_CHECK(uinfo.visible_chars > 0);
+
+    ORB_TEST_CHECK(s_registered_sleep_cb != NULL);
+    s_registered_sleep_cb(s_registered_sleep_ctx);
+    orb_moss_push_state(ORB_MOSS_STATE_IDLE);
+    ORB_TEST_EQ_INT(s_be_stop_count, 1);
+
+    tick_ui_ms(15000, 100);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(false, &uinfo));
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_CHECK(!uinfo.has_text);
+    ORB_TEST_EQ_INT((int)uinfo.visible_chars, 0);
+    ORB_TEST_CHECK(!binfo.has_text);
+    ORB_TEST_CHECK(!binfo.has_run);
+    ORB_TEST_EQ_INT((int)binfo.visible_chars, 0);
+
+    /* Wake + new session reply on same page MUST display normally */
+    orb_moss_push_state(ORB_MOSS_STATE_SPEAKING);
+    orb_moss_push_bot_start(2, "WAKE-1", true);
+    orb_moss_push_bot_run_text(2, "唤醒后的新回复", true);
+    orb_moss_push_bot_progress(2, 4);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_EQ_INT((int)binfo.run_seq, 2);
+    ORB_TEST_EQ_INT((int)binfo.visible_chars, 4);
+    ORB_TEST_EQ_STR(binfo.visible_text, "唤醒后的");
+
+    /* 2. 60s inactivity auto-disconnect while staying on MOSS page MUST clear BOTH lines */
+    orb_moss_push_user_text("空闲断线前用户字", false);
+    orb_moss_push_bot_start(3, "IDLE-1", true);
+    orb_moss_push_bot_run_text(3, "空闲断线前旧字", false);
+    orb_moss_push_bot_progress(3, 3);
+    int stops_before_idle = s_be_stop_count;
+    tick_ui_ms(60500, 500);
+    ORB_TEST_EQ_INT(s_be_stop_count, stops_before_idle + 1);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(false, &uinfo));
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_CHECK(!uinfo.has_text);
+    ORB_TEST_EQ_INT((int)uinfo.visible_chars, 0);
+    ORB_TEST_CHECK(!binfo.has_text);
+    ORB_TEST_CHECK(!binfo.has_run);
+    ORB_TEST_EQ_INT((int)binfo.visible_chars, 0);
+
+    /* 3. Exit + re-enter MOSS page: fresh clean state and new connection first reply works */
+    orb_moss_push_state(ORB_MOSS_STATE_SPEAKING);
+    orb_moss_push_user_text("退出前用户", false);
+    orb_moss_push_bot_start(4, "EXIT-1", true);
+    orb_moss_push_bot_run_text(4, "退出前字幕", false);
+    orb_moss_push_bot_progress(4, 2);
+    enter_fresh_moss_app();
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(false, &uinfo));
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_CHECK(!uinfo.has_text);
+    ORB_TEST_CHECK(!binfo.has_text);
+    ORB_TEST_CHECK(!binfo.has_run);
+
+    orb_moss_push_state(ORB_MOSS_STATE_SPEAKING);
+    orb_moss_push_bot_start(5, "REENTER-1", true);
+    orb_moss_push_bot_run_text(5, "重进页面首次回复", true);
+    orb_moss_push_bot_progress(5, 8);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &binfo));
+    ORB_TEST_EQ_INT((int)binfo.run_seq, 5);
+    ORB_TEST_EQ_INT((int)binfo.visible_chars, 8);
+    ORB_TEST_EQ_STR(binfo.visible_text, "重进页面首次回复");
+}
+
 int main(void)
 {
     init_lvgl_and_font();
@@ -466,6 +560,7 @@ int main(void)
     ORB_TEST_RUN(test_b4_ui_align_snapshot_parity_beyond_256_chars);
     ORB_TEST_RUN(test_ui_ticker_scroll_offset_and_left_fade);
     ORB_TEST_RUN(test_r2_2_ui_rejects_same_run_backward_progress_allows_rev_and_freeze_clamp);
+    ORB_TEST_RUN(test_r2_4_ui_sleep_idle_stop_wake_and_reenter_clear_subtitles);
     if (s_host) {
         g_orb_app_moss.on_exit();
         lv_obj_delete(s_host);
