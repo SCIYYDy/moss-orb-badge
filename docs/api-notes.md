@@ -377,15 +377,19 @@
 
 `moss-live-1.0` 不下发逐字时间戳，实测表明 `output.transcript.updated` 相对音频生成存在约 `0.5–1.0 s` 滞后；若直接以到达锚点 `(A_recv_ms, W_text)` 插值，会导致句中字幕系统性落后语音约 5–8 字（~1.1 s）。因此采用**会话自适应加权语速主估计 + 已到文本硬上限 + `audio.done` 收尾校正**：
 
-1. **字符时长权重**：汉字 `1.0`；英文字母 `1/3`（每 3 字母 `1.0`）；数字每位 `0.6`；逗号/顿号/冒号/分号 `1.5`，句号/问号/叹号/省略号 `2.5`（停顿）；空白 `0.0`；轻量括号/引号 `0.2`。中文口语中标点平均将加权长度拉高约 **`1.12×`**（实测 `live_probe.jsonl` Run 1：`77.0 / 69 = 1.116`；`run-df8fcdc5`：`120.0 / 107 = 1.121`）。
-2. **主估计（加权语速 × 已播放时长）**：
-   - `w_est = rate_wps * (P / 1000.0)`，其中 `P = (played_samples - run_start_sample) * 1000 / 16000`；
-   - **初值依据**：三条真实长回复的原始语速为 `4.44–4.74` 字/秒（`live_probe.jsonl` Run 1 `4.74` 字/秒 / `5.29 w/s`；`run-df8fcdc5` `4.44` 字/秒 / `4.98 w/s`；`run-ec5a9420` `4.74` 字/秒 / `5.18 w/s`），均值 `4.64` 字/秒 × `1.11` 标点权重 ≈ **`ORB_MOSS_ALIGN_DEFAULT_RATE_WPS = 5.15` 加权字/秒**（折合 `~4.60` 汉字/秒 × `1.12` 标点停顿系数）；
-   - **会话内 EMA 自适应**：每轮正常播完（未被打断且总音频 `>= 1,500 ms`、总加权字 `>= 4.0`，避免 `"嗯"` 等短附和干扰）后，以真实值 `W_full / T` 按 `alpha = 0.35` 做指数平滑更新（夹持在 `[2.5, 7.5]` 加权字/秒），并在同一会话内跨轮持续沿用；断线或退出会话时复位默认初值。
-3. **已到文本上限与辅助锚点**：已到达文本加权长度 `W_arrived` 仅作为严格上界（`w_target <= W_arrived`）；`(A_recv_ms, W_text)` 锚点仅保留作辅助记录，绝不再把位置往后拖。按 `cum_w[i - 1] < cur_w` 映射回 UTF-8 字符下标，使屏上最新出现的字即为正在说出的字。
-4. **`response.audio.done` 校正**：收到 `response.audio.done` 后锁定总时长 `T = recv_audio_ms`；当全文也到达（`text_done`）时，在剩余播放窗口（上限 `1,000 ms`）内平滑过渡到 `(P / T) * W_full`（若 `audio.done` 早于 `output.transcript.done`，取 `max(w_est, (P / T) * W_arrived)` 避免未齐文本反向拉低位置），全程只进不退且限速。
-5. **硬约束与打断**：位置单调不减（仅文本修订变短时同步裁切）；推进速率上限 **`8.0` 加权字/秒**；永不超过已到达文本长度；播放欠载（`P` 停滞且未播完）时暂停推进。收到 `response.audio.stop` 或点脸打断时以 `orb_audio_play_flush()` 样本精确冻结位置，忽略同 run 迟到文本；`response.interrupted.text` 仅作上界下修校正，绝不跳到未说出内容。
-6. **内存与栈预算**：`orb_moss_align_t` 与 `align_clean_buf[512]` 均置于 PSRAM 分配的 `moss_live_scratch_t` 中，受 `play_mu` 非嵌套保护，不占用静态片内 DRAM `.bss` 与 `6 KiB` 工作任务栈。
+1. **字符时长权重**：汉字 `1.0`；英文字母 `1/3`（每 3 字母 `1.0`）；数字每位 `0.6`；逗号/顿号/冒号/分号 `1.5`，句号/问号/叹号/省略号 `2.5`（停顿）；空白 `0.0`；轻量括号/引号 `0.2`。中文口语中标点平均将加权长度拉高约 **`1.12×`**（实测 `live_probe.jsonl` Run 1 `run-c4f96e43`：`77.0 / 69 = 1.116`；`run-df8fcdc5`：`120.0 / 107 = 1.121`）。
+2. **主估计（轮初加权语速 × 已播放时长）**：
+   - 本轮播放期间固定使用轮初锁定的 `run_rate_wps` 计算 `w_est = run_rate_wps * (P / 1000.0)`，其中 `P = (played_samples - run_start_sample) * 1000 / 16000`；
+   - **初值依据**：两条已入库长回复样本的加权语速分别为 `live_probe.jsonl` Run 1（`run-c4f96e43`，69 字 / `14.56 s`：`4.74` 字/秒 / `5.29 w/s`）与 `run-df8fcdc5`（107 字 / `24.08 s`：`4.44` 字/秒 / `4.98 w/s`），均值 `5.14 w/s`，取 **`ORB_MOSS_ALIGN_DEFAULT_RATE_WPS = 5.15` 加权字/秒**（折合 `~4.60` 汉字/秒 × `1.12` 标点停顿系数）；
+   - **会话内 EMA 自适应**：仅当本轮**文本完整、音频下发完成且本地实际播完**（`audio_done && text_done && playback_completed`），且**未被中途打断（`!frozen`）、未发生下行暂存丢块（`!audio_dropped`）**，且总音频 `>= 1,500 ms`、总加权字 `>= 4.0`（避免 `"嗯"` 等短附和干扰）时，才以真实值 `W_full / T` 按 `alpha = 0.35` 更新跨轮 EMA（夹持在 `[2.5, 7.5]` 加权字/秒）；不会在仅收到 `response.audio.done` 时提前学习。断线或退出会话时复位默认初值。
+3. **统一快照与容量对齐**：对齐层容量为 **`ORB_MOSS_ALIGN_MAX_CHARS = 511`**（覆盖 `orb_moss_ticker` 512 B 缓冲区的全部合法 UTF-8 码点，彻底消除 256 码点后尾文永不显示的问题）。清洗入口 `orb_moss_sanitize_subtitle()` 统一去除 emoji、将 `\r`/`\n` 归一为空格、并在缓冲区满时严格按 UTF-8 边界截停，保证对齐层与显示层始终消费同一份快照。已到达文本加权长度 `W_arrived` 仅作为严格上界（`w_target <= W_arrived`），不再维护已废弃的到达锚点数组。按 `cum_w[i - 1] < cur_w` 映射回 UTF-8 字符下标，使屏上最新出现的字即为正在说出的字。
+4. **`response.audio.done` 校正与丢块保护**：下行音频时长严格按实际写入 512 KiB 暂存环的样本数累计，发生溢出丢块时标记 `audio_dropped = true`（不计入丢弃时长且该轮不参与 EMA 学习）。收到 `response.audio.done` 后锁定总时长 `T = recv_audio_ms`；当全文也到达（`text_done`）时，在剩余播放窗口（上限 `1,000 ms`）内平滑过渡到 `(P / T) * W_full`（若 `audio.done` 早于 `output.transcript.done`，取 `max(w_est, (P / T) * W_arrived)` 避免未齐文本反向拉低位置），全程只进不退且限速。
+5. **事件拆分、跨线程仲裁与打断语义**：
+   - MOSS 行字幕拆分为显式事件：`START(run_seq, run_id, progressive)`、`TEXT(run_seq, text, is_final)`、`PROGRESS(run_seq, spoken_chars)`、`FREEZE(run_seq, frozen_chars)`、`CLEAR`；在同一 `play_mu` 临界区内取 `(pub_gen, conn_gen, run_seq)`，LVGL 消费端拒收过期会话/连接/轮次及冻结后的普通进度，只有 `START` 能建立新字幕槽；`CLEAR` / `START` / `TEXT` / `FREEZE` / `PROGRESS` 通过可重试发布邮箱投递，仅在入队成功后更新已投递标记。
+   - `svc_live` 将 `output.transcript.*` 的 `data.run_id` 与 `response.ended` 透传给上层：早于 `response.audio.started` 到达的文本按 `run_id` 暂存并在同轮 `audio.started` 时无缝绑定；确认无音频的纯文本回复（收到 `response.ended` 或 `output.transcript.done` 350 ms 宽限超时）直接整句显示；打断过滤按 `run_id` 隔离，不会误吞下一轮纯文本。
+   - 清洗后为空的快照（如纯 emoji）仅清当前可见文字，保留 run 身份与进度上限；会话/轮次清理走显式 `CLEAR` 入口。
+   - 收到 `response.audio.stop` 或点脸打断时以 `orb_audio_play_flush()` 样本精确冻结位置；`response.interrupted` 缺少或为非字符串 `text` 时传 `NULL`（保留冻结字数，不裁到 0），仅在存在有效非空校正前缀时作只下修不前进的裁切。
+6. **内存与栈预算**：`orb_moss_align_t`、发布邮箱与 `align_clean_buf[512]` 均置于 PSRAM 分配的 `moss_live_scratch_t` 中，受 `play_mu` 非嵌套保护，跨线程 UI 异步消息按类型分配紧凑结构（不再每条分配 556 B 统一结构），不占用静态片内 DRAM `.bss` 与 `6 KiB` 工作任务栈。
 
 ### 11.2 单行跟随滚动控件与左边缘 24 px 渐隐选型 (`ui/apps/moss/orb_moss_ticker.c/.h`)
 
@@ -398,11 +402,17 @@
   2. 采用 `24 × 1` `ARGB8888` 常量表（`96 B` `.rodata`，`0 B` RAM）配合 `lv_draw_image(..., tile=1)` 覆盖左边缘 `24 × 26` 区域（仅 `624` 像素、1 个绘制任务 + 1 个 `lv_draw_label` 任务），比逐字 `lv_draw_letter`（15–20 个绘制任务）更省调度开销，且在 20 px 汉字跨边界时实现平滑逐像素溶解；
   3. 两行左渐隐区距圆心最大半径分别为 `197.8 px`（用户行）与 `206.0 px`（MOSS 行），均严格位于纯黑 `#000000` 内区（环境光晕半径 `160 px` 之外、外圈光环内缘 `>= 213 px` 之内），与真透明遮罩在任意文字透明度下数学等价。
 
-### 11.3 真实长回复跟随前后对比与回归验收
+### 11.3 对齐样本来源、提取脚本与回归验收
 
-基于真实 MOSS Live 长回复 `run-df8fcdc5-1c1c-4efd-b687-40d2b8b942af`（107 字 / `W_full=120.0` / `T=24,080 ms` / 275 块，69 条 500 ms 实采样本），以真值 `GT = weight_to_char((P / T) * W_full)` 对比改前（锚点主估计）与改后（速率主估计，`5.15 w/s` + 文本上限 + `audio.done` 校正）：
+对齐测试样本统一通过 [`tools/probe/extract_moss_align_samples.py`](../tools/probe/extract_moss_align_samples.py) 提取、脱敏（截断完整 run UUID、校验不含密钥/Bearer）并以 JSONL 形式固化在 `sim/tests/fixtures/`：
 
-| 已播放 `P` | 已到文本 | 真值 `GT` | 改前：锚点主估计（偏差） | 改后：速率主估计（偏差） |
+- **`sim/tests/fixtures/moss_align_c4f96e43.jsonl`**（32 条 500 ms 采样，69 字 / `T=14,560 ms`）：直接由仓库内原始抓包日志 `docs/probe-logs/live_probe.jsonl` Run 1 通过 `--mode probe-jsonl --run-id run-c4f96e43-fd48-43c9-9af5-3bcaf28fee2d` 端到端复现提取。
+- **`sim/tests/fixtures/moss_align_df8fcdc5.jsonl`**（69 条 500 ms 采样，107 字 / `W_full=120.0` / `T=24,080 ms`）：来源于 P3 开发期间 `orb_sim --live` 的 `[moss-live]` stdout 实采（从提交 `2b900f5` 保留并脱敏入库；当时的原始终端日志未随仓归档；后续新采集的 `[moss-live]` 日志均可用同一脚本 `--mode sim-log` 直接提取）。
+- **参考真值说明**：下列回放表中的 `GT = weight_to_char((P / T) * W_full)` 为加权均匀代理参考（非人工逐音素标注）；为避免只测同源线性参考，单元测试另外包含独立的人工分句变速+停顿用例（`test_nonuniform_clause_timing_and_pause_accuracy`）。
+
+`moss_align_df8fcdc5.jsonl` 关键采样点对比（改前：锚点主估计 vs 改后：速率主估计 `5.15 w/s` + 文本上限 + `audio.done` 校正）：
+
+| 已播放 `P` | 已到文本 | 代理参考 `GT` | 改前：锚点主估计（偏差） | 改后：速率主估计（偏差） |
 |---:|---:|---:|---:|---:|
 | `360 ms` | `1` | `2` | `1` (`-1`) | **`1` (`-1`)** |
 | `3,140 ms` | `17` | `16` | `9` (`-7`) | **`16` (`+0`)** |
@@ -416,14 +426,13 @@
 | `23,800 ms` | `105` | `107` | `104` (`-3`) | **`105` (`-2`)** |
 | `24,080 ms` (结束) | `107` | `107` | `107` (`+0`) | **`107` (`+0`)** |
 
-| 汇总指标（全 68 个句中采样） | 改前（锚点主估计） | 改后（速率主估计 `5.15 w/s`） | 验收阈值 |
-|---|---:|---:|---:|
-| `run-df8fcdc5`（107 字 / 24.08 s）句中平均绝对偏差 | `6.07` 字 | **`0.74` 字** | `<= 2.0` 字 |
-| `run-df8fcdc5` 句中最大落后 | `9` 字（~2.0 s） | **`3` 字**（受已到文本上限约束） | `<= 4` 字 |
-| `run-ec5a9420`（140 字 / 29.52 s，样本外实采）平均偏差 / 最大落后 | — | **`0.63` 字 / `3` 字** | `<= 2.0` / `<= 4` |
-| 超前于已到文本次数 | `0` | **`0`** | `0` |
-| 结束位置 | `107 / 107` | **`107 / 107`** | `107 / 107` |
+| 汇总指标（`ctest` 自动回放） | 结果 | 验收阈值 | 说明 |
+|---|---:|---:|---|
+| `moss_align_df8fcdc5.jsonl` 句中平均绝对偏差 / 最大落后 / 相对已到文本最大落后 | **`0.74` / `3` / `0` 字** | `<= 2.0` / `<= 4` / `<= 3` 字 | 改前锚点方案为 `6.07` / `9` 字 |
+| `moss_align_c4f96e43.jsonl` 句中平均绝对偏差 / 最大落后 / 相对已到文本最大落后 | **`2.34` / `9` / `1` 字** | `<= 2.5` / `<= 10` / `<= 3` 字 | `live_probe.jsonl` Run 1 在第 50 字处存在服务端 1.5 s 文本停顿，物理上限为 9 字，相对已到文本仅滞后 1 字 |
+| 非均匀分句变速 + 600 ms 停顿用例平均偏差 / 最大偏差 | **`0.63` / `2` 字** | `<= 2.5` / `<= 5` 字 | 独立分句时间戳，不依赖 `(P/T)*W_full` |
+| 超前于已到文本次数 / 结束位置完整性 | **`0` 次 / `100%`** | `0` / `100%` | 两条样本分别精确收敛至 `107/107` 与 `69/69` |
 
-上述 69 条真实样本回放与阈值断言已固化在 `sim/tests/test_moss_align.c`（`test_real_live_log_accuracy_regression` + `test_session_rate_ema_update`）并接入 `ctest`。
+上述样本回放与回归断言均已纳入 `sim/tests/test_moss_align.c`（`test_real_live_log_accuracy_regression`、`test_nonuniform_clause_timing_and_pause_accuracy`、`test_i2_ema_learns_only_after_natural_local_playback` 等）并接入 `ctest`。
 
 

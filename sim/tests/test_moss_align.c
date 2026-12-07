@@ -452,60 +452,85 @@ static size_t ground_truth_char_idx(const orb_moss_align_t *ref, uint32_t played
     return idx;
 }
 
-static void test_real_live_log_accuracy_regression(void)
+typedef struct {
+    uint32_t t_ms;
+    uint32_t played_ms;
+    uint32_t recv_ms;
+    size_t   arrived_chars;
+    uint8_t  audio_done;
+} live_sample_t;
+
+static void replay_align_fixture_jsonl(const char *rel_path, size_t expected_samples,
+                                       double max_mae, int max_lag_limit,
+                                       int max_achievable_lag_limit)
 {
-    /* Real MOSS Live run-df8fcdc5 (107 chars, 24,080 ms audio) 500 ms telemetry replay */
-    static const char *const k_full_text =
-        "好呀，那我讲一个暖暖的企鹅故事。在南极的冰雪上，有只小企鹅叫豆豆。"
-        "天黑了，他找不到妈妈，急得直掉眼泪。这时一颗星星落下来，轻轻盖在他身上，"
-        "像一条暖暖的被子。豆豆闭上眼睛，梦见妈妈正抱着他，一起数天上的星星。晚安呀。";
-    const uint32_t k_total_audio_ms = 24080U;
+    char path[512];
+    bool found = orb_test_find_repo_file(rel_path, path, sizeof(path));
+    ORB_TEST_CHECK_MSG(found, "missing fixture %s", rel_path);
+    if (!found) return;
 
-    typedef struct {
-        uint32_t t_ms;
-        uint32_t played_ms;
-        uint32_t recv_ms;
-        size_t   arrived_chars;
-        uint8_t  audio_done;
-    } live_sample_t;
+    FILE *fp = fopen(path, "r");
+    ORB_TEST_CHECK_MSG(fp != NULL, "failed to open %s", path);
+    if (!fp) return;
 
-    static const live_sample_t k_samples[] = {
-        {17797, 360, 1735, 1, 0}, {18338, 700, 2600, 4, 0}, {18856, 1020, 2800, 5, 0},
-        {19393, 1360, 3300, 8, 0}, {19941, 1720, 3600, 9, 0}, {20492, 2080, 4035, 12, 0},
-        {21011, 2420, 4336, 14, 0}, {21560, 2800, 4700, 16, 0}, {22068, 3140, 5057, 17, 0},
-        {22572, 3460, 5400, 18, 0}, {23122, 3820, 5735, 21, 0}, {23664, 4160, 6035, 22, 0},
-        {24208, 4520, 6436, 24, 0}, {24754, 4880, 6800, 25, 0}, {25305, 5280, 7200, 27, 0},
-        {25818, 5600, 7500, 28, 0}, {26326, 5940, 7835, 29, 0}, {26835, 6300, 8235, 31, 0},
-        {27379, 6640, 8600, 33, 0}, {27900, 6980, 8900, 33, 0}, {28403, 7300, 9200, 33, 0},
-        {28952, 7680, 9600, 35, 0}, {29505, 8020, 9935, 37, 0}, {30042, 8360, 10300, 38, 0},
-        {30587, 8720, 10600, 40, 0}, {31134, 9100, 11000, 42, 0}, {31679, 9460, 11400, 44, 0},
-        {32217, 9840, 11735, 45, 0}, {32723, 10200, 12035, 47, 0}, {33251, 10560, 12500, 49, 0},
-        {33776, 10960, 12800, 51, 0}, {34281, 11280, 13200, 51, 0}, {34816, 11640, 13600, 53, 0},
-        {35351, 12000, 13935, 55, 0}, {35891, 12360, 14300, 57, 0}, {36395, 12720, 14600, 58, 0},
-        {36931, 13080, 15000, 61, 0}, {37431, 13420, 15300, 61, 0}, {37975, 13800, 15735, 63, 0},
-        {38523, 14160, 16035, 65, 0}, {39029, 14480, 16436, 67, 0}, {39575, 14840, 16800, 69, 0},
-        {40116, 15200, 17157, 69, 0}, {40664, 15540, 17500, 71, 0}, {41167, 15880, 17735, 72, 0},
-        {41676, 16180, 18035, 75, 0}, {42213, 16540, 18500, 76, 0}, {42763, 16900, 18800, 78, 0},
-        {43303, 17240, 19200, 78, 0}, {43814, 17520, 19500, 79, 0}, {44374, 17880, 19835, 81, 0},
-        {44909, 18240, 20135, 82, 0}, {45464, 18560, 20500, 85, 0}, {45972, 18880, 20800, 85, 0},
-        {46472, 19200, 21157, 87, 0}, {47013, 19580, 21500, 89, 0}, {47548, 19920, 21835, 90, 0},
-        {48089, 20300, 22235, 92, 0}, {48608, 20640, 22500, 94, 0}, {49141, 20980, 22900, 94, 0},
-        {49680, 21340, 23300, 96, 0}, {50232, 21720, 23600, 97, 0}, {50792, 22060, 23935, 98, 0},
-        {51301, 22360, 24080, 100, 1}, {51842, 22720, 24080, 101, 1}, {52343, 23040, 24080, 103, 1},
-        {52893, 23440, 24080, 103, 1}, {53446, 23800, 24080, 105, 1}, {54003, 24080, 24080, 107, 1},
-    };
-    const size_t n_samples = sizeof(k_samples) / sizeof(k_samples[0]);
+    char run_id[64] = {0};
+    char full_text[512] = {0};
+    uint32_t total_audio_ms = 0;
+    size_t total_chars = 0;
+    bool have_meta = false;
 
-    /* Precompute full-text cumulative weight reference for ground truth */
+    static live_sample_t samples[256];
+    size_t n_samples = 0;
+    char line[2048];
+    while (fgets(line, sizeof(line), fp)) {
+        if (line[0] == '\0' || line[0] == '\n' || line[0] == '\r') continue;
+        cJSON *root = cJSON_Parse(line);
+        ORB_TEST_CHECK(root != NULL);
+        if (!root) continue;
+        cJSON *jtype = cJSON_GetObjectItemCaseSensitive(root, "type");
+        if (cJSON_IsString(jtype) && strcmp(jtype->valuestring, "meta") == 0) {
+            cJSON *jrid  = cJSON_GetObjectItemCaseSensitive(root, "run_id");
+            cJSON *jtxt  = cJSON_GetObjectItemCaseSensitive(root, "full_text");
+            cJSON *jams  = cJSON_GetObjectItemCaseSensitive(root, "total_audio_ms");
+            cJSON *jcnt  = cJSON_GetObjectItemCaseSensitive(root, "total_chars");
+            if (cJSON_IsString(jrid)) snprintf(run_id, sizeof(run_id), "%s", jrid->valuestring);
+            if (cJSON_IsString(jtxt)) snprintf(full_text, sizeof(full_text), "%s", jtxt->valuestring);
+            if (cJSON_IsNumber(jams)) total_audio_ms = (uint32_t)jams->valuedouble;
+            if (cJSON_IsNumber(jcnt)) total_chars = (size_t)jcnt->valuedouble;
+            have_meta = true;
+        } else if (cJSON_IsString(jtype) && strcmp(jtype->valuestring, "sample") == 0 &&
+                   n_samples < 256U) {
+            live_sample_t *s = &samples[n_samples++];
+            cJSON *jt = cJSON_GetObjectItemCaseSensitive(root, "t_ms");
+            cJSON *jp = cJSON_GetObjectItemCaseSensitive(root, "played_ms");
+            cJSON *jr = cJSON_GetObjectItemCaseSensitive(root, "recv_ms");
+            cJSON *ja = cJSON_GetObjectItemCaseSensitive(root, "arrived_chars");
+            cJSON *jd = cJSON_GetObjectItemCaseSensitive(root, "audio_done");
+            s->t_ms          = cJSON_IsNumber(jt) ? (uint32_t)jt->valuedouble : 0U;
+            s->played_ms     = cJSON_IsNumber(jp) ? (uint32_t)jp->valuedouble : 0U;
+            s->recv_ms       = cJSON_IsNumber(jr) ? (uint32_t)jr->valuedouble : 0U;
+            s->arrived_chars = cJSON_IsNumber(ja) ? (size_t)ja->valuedouble : 0U;
+            s->audio_done    = (cJSON_IsNumber(jd) && jd->valueint != 0) ? 1U : 0U;
+        }
+        cJSON_Delete(root);
+    }
+    fclose(fp);
+
+    ORB_TEST_CHECK(have_meta);
+    ORB_TEST_EQ_INT((int)n_samples, (int)expected_samples);
+    ORB_TEST_CHECK(total_audio_ms > 0);
+    ORB_TEST_CHECK(total_chars > 0);
+
+    /* Precompute full-text cumulative weight reference for linear-weight proxy GT */
     orb_moss_align_t ref;
     orb_moss_align_reset(&ref);
     orb_moss_align_start_run(&ref, "ref");
-    orb_moss_align_on_text(&ref, "ref", k_full_text, true);
-    ORB_TEST_EQ_INT(ref.char_count, 107);
+    orb_moss_align_on_text(&ref, "ref", full_text, true);
+    ORB_TEST_EQ_INT((int)ref.char_count, (int)total_chars);
 
     orb_moss_align_t align;
     orb_moss_align_reset(&align);
-    orb_moss_align_start_run(&align, "run-df8fcdc5");
+    orb_moss_align_start_run(&align, run_id);
 
     uint32_t prev_t = 0;
     uint32_t prev_recv = 0;
@@ -514,52 +539,143 @@ static void test_real_live_log_accuracy_regression(void)
     double abs_err_sum = 0.0;
     size_t mid_count = 0;
     int max_lag = 0;
+    int max_ach_lag = 0;
     char prefix_buf[512];
 
     for (size_t i = 0; i < n_samples; i++) {
-        const live_sample_t *s = &k_samples[i];
+        const live_sample_t *s = &samples[i];
         uint32_t dt_ms = (i == 0) ? 500U : (s->t_ms - prev_t);
         prev_t = s->t_ms;
 
         if (s->recv_ms > prev_recv) {
-            orb_moss_align_on_audio_chunk(&align, "run-df8fcdc5", s->recv_ms - prev_recv);
+            orb_moss_align_on_audio_chunk(&align, run_id, s->recv_ms - prev_recv);
             prev_recv = s->recv_ms;
         }
         if (s->audio_done && !sent_done) {
-            orb_moss_align_on_audio_done(&align, "run-df8fcdc5");
+            orb_moss_align_on_audio_done(&align, run_id);
             sent_done = true;
         }
-        size_t got = copy_utf8_prefix(k_full_text, s->arrived_chars, prefix_buf, sizeof(prefix_buf));
-        ORB_TEST_EQ_INT(got, s->arrived_chars);
-        orb_moss_align_on_text(&align, "run-df8fcdc5", prefix_buf, s->arrived_chars == 107U);
+        size_t got = copy_utf8_prefix(full_text, s->arrived_chars, prefix_buf, sizeof(prefix_buf));
+        ORB_TEST_EQ_INT((int)got, (int)s->arrived_chars);
+        orb_moss_align_on_text(&align, run_id, prefix_buf, s->arrived_chars == total_chars);
 
         size_t spoken = orb_moss_align_update(&align, s->played_ms, dt_ms);
 
         /* Strict invariants: monotonic & never ahead of arrived text */
         ORB_TEST_CHECK_MSG(spoken >= prev_spoken,
-                           "i=%zu spoken=%zu < prev=%zu", i, spoken, prev_spoken);
+                           "%s i=%zu spoken=%zu < prev=%zu", run_id, i, spoken, prev_spoken);
         ORB_TEST_CHECK_MSG(spoken <= s->arrived_chars,
-                           "i=%zu spoken=%zu > arrived=%zu", i, spoken, s->arrived_chars);
+                           "%s i=%zu spoken=%zu > arrived=%zu", run_id, i, spoken, s->arrived_chars);
         prev_spoken = spoken;
 
-        if (s->played_ms > 0 && s->played_ms < k_total_audio_ms) {
-            size_t gt = ground_truth_char_idx(&ref, s->played_ms, k_total_audio_ms);
+        if (s->played_ms > 0 && s->played_ms < total_audio_ms) {
+            size_t gt = ground_truth_char_idx(&ref, s->played_ms, total_audio_ms);
             int lag = (int)gt - (int)spoken;
             if (lag > max_lag) max_lag = lag;
+            size_t ach_gt = (gt < s->arrived_chars) ? gt : s->arrived_chars;
+            int ach_lag = (int)ach_gt - (int)spoken;
+            if (ach_lag > max_ach_lag) max_ach_lag = ach_lag;
             abs_err_sum += fabs((double)spoken - (double)gt);
             mid_count++;
         }
     }
 
-    double mean_abs_err = abs_err_sum / (double)mid_count;
-    printf("  [run-df8fcdc5 regression] mean_abs_err=%.2f chars (<=2.0), max_lag=%d chars (<=4)\n",
-           mean_abs_err, max_lag);
+    double mean_abs_err = (mid_count > 0) ? (abs_err_sum / (double)mid_count) : 0.0;
+    printf("  [%s fixture replay] mean_abs_err=%.2f chars (<=%.1f), max_lag=%d (<=%d), max_achievable_lag=%d (<=%d)\n",
+           run_id, mean_abs_err, max_mae, max_lag, max_lag_limit, max_ach_lag, max_achievable_lag_limit);
 
-    ORB_TEST_CHECK_MSG(mean_abs_err <= 2.0,
-                       "mean_abs_err=%.2f exceeded 2.0 chars", mean_abs_err);
-    ORB_TEST_CHECK_MSG(max_lag <= 4,
-                       "max_lag=%d exceeded 4 chars", max_lag);
-    ORB_TEST_EQ_INT(prev_spoken, 107);
+    ORB_TEST_CHECK_MSG(mean_abs_err <= max_mae,
+                       "%s mean_abs_err=%.2f exceeded %.1f chars", run_id, mean_abs_err, max_mae);
+    ORB_TEST_CHECK_MSG(max_lag <= max_lag_limit,
+                       "%s max_lag=%d exceeded %d chars", run_id, max_lag, max_lag_limit);
+    ORB_TEST_CHECK_MSG(max_ach_lag <= max_achievable_lag_limit,
+                       "%s max_achievable_lag=%d exceeded %d chars", run_id, max_ach_lag, max_achievable_lag_limit);
+    ORB_TEST_EQ_INT((int)prev_spoken, (int)total_chars);
+}
+
+static void test_real_live_log_accuracy_regression(void)
+{
+    /* Both fixtures are verified by tools/probe/extract_moss_align_samples.py:
+     *  - moss_align_df8fcdc5.jsonl: 69 anonymized 500 ms telemetry records preserved from commit 2b900f5
+     *  - moss_align_c4f96e43.jsonl: 32 anonymized 500 ms records extracted directly from docs/probe-logs/live_probe.jsonl
+     *    (note: live_probe.jsonl Run 1 has a ~1.5 s server transcript stall at char 50 before "嘿嘿",
+     *     bounding raw GT lag to 9 chars while algorithmic lag behind arrived text stays <= 3 chars). */
+    replay_align_fixture_jsonl("sim/tests/fixtures/moss_align_df8fcdc5.jsonl", 69U, 2.0, 4, 3);
+    replay_align_fixture_jsonl("sim/tests/fixtures/moss_align_c4f96e43.jsonl", 32U, 2.5, 10, 3);
+}
+
+static void test_nonuniform_clause_timing_and_pause_accuracy(void)
+{
+    /* Independent non-uniform timing test (NOT proportional to uniform (P/T)*W_full):
+     *   Clause 1: "慢一点说，先停一下。" (10 chars, spoken slowly over 0..2400 ms)
+     *   Breath pause: 2400..3000 ms (600 ms silent pause)
+     *   Clause 2: "然后语速变快一口气讲完后面这句。" (16 chars, spoken quickly over 3000..5400 ms)
+     * Arrival text streams ~400 ms behind real speech. Verify monotonicity, zero overshoot
+     * past arrived text, smooth non-jumpy convergence, and exact 26/26 end reveal. */
+    static const char *const k_text = "慢一点说，先停一下。然后语速变快一口气讲完后面这句。";
+    const size_t k_total_chars = 26U;
+    const uint32_t k_total_ms = 5400U;
+
+    /* Hand-annotated true spoken char position at 200 ms steps (independent of (P/T)*W_full) */
+    typedef struct {
+        uint32_t played_ms;
+        size_t   true_spoken;
+        size_t   arrived;
+    } clause_pt_t;
+    static const clause_pt_t k_pts[] = {
+        { 200,  1,  1}, { 400,  2,  2}, { 600,  3,  3}, { 800,  4,  4},
+        {1000,  5,  5}, {1200,  5,  6}, {1400,  6,  7}, {1600,  7,  8},
+        {1800,  8,  9}, {2000,  9, 10}, {2200, 10, 10}, {2400, 10, 10},
+        /* 600 ms silent breath pause */
+        {2600, 10, 10}, {2800, 10, 11}, {3000, 10, 12},
+        /* Faster closing clause (~6.7 chars/sec) */
+        {3200, 12, 13}, {3400, 13, 15}, {3600, 15, 16}, {3800, 16, 18},
+        {4000, 18, 19}, {4200, 19, 21}, {4400, 21, 22}, {4600, 22, 24},
+        {4800, 24, 25}, {5000, 25, 26}, {5200, 26, 26}, {5400, 26, 26},
+    };
+
+    orb_moss_align_t align;
+    orb_moss_align_reset(&align);
+    orb_moss_align_start_run(&align, "run-nonuniform");
+
+    char prefix[256];
+    size_t prev_spoken = 0;
+    double err_sum = 0.0;
+    int max_abs_err = 0;
+    uint32_t prev_recv = 0;
+    bool sent_done = false;
+    const size_t n = sizeof(k_pts) / sizeof(k_pts[0]);
+
+    for (size_t i = 0; i < n; i++) {
+        uint32_t recv_ms = k_pts[i].played_ms + 600U;
+        if (recv_ms > k_total_ms) recv_ms = k_total_ms;
+        if (recv_ms > prev_recv) {
+            orb_moss_align_on_audio_chunk(&align, "run-nonuniform", recv_ms - prev_recv);
+            prev_recv = recv_ms;
+        }
+        if (recv_ms >= k_total_ms && !sent_done) {
+            orb_moss_align_on_audio_done(&align, "run-nonuniform");
+            sent_done = true;
+        }
+        (void)copy_utf8_prefix(k_text, k_pts[i].arrived, prefix, sizeof(prefix));
+        orb_moss_align_on_text(&align, "run-nonuniform", prefix, k_pts[i].arrived == k_total_chars);
+
+        size_t spoken = orb_moss_align_update(&align, k_pts[i].played_ms, 200U);
+        ORB_TEST_CHECK(spoken >= prev_spoken);
+        ORB_TEST_CHECK(spoken <= k_pts[i].arrived);
+        prev_spoken = spoken;
+
+        int err = abs((int)spoken - (int)k_pts[i].true_spoken);
+        if (err > max_abs_err) max_abs_err = err;
+        err_sum += (double)err;
+    }
+
+    double mae = err_sum / (double)n;
+    printf("  [nonuniform clause timing] mae=%.2f chars (<=2.5), max_err=%d chars (<=5)\n",
+           mae, max_abs_err);
+    ORB_TEST_CHECK(mae <= 2.5);
+    ORB_TEST_CHECK(max_abs_err <= 5);
+    ORB_TEST_EQ_INT((int)prev_spoken, (int)k_total_chars);
 }
 
 static void test_i2_ema_learns_only_after_natural_local_playback(void)
@@ -798,6 +914,7 @@ int main(void)
     ORB_TEST_RUN(test_rate_limit_and_underrun_pause);
     ORB_TEST_RUN(test_run_switch_and_reset);
     ORB_TEST_RUN(test_real_live_log_accuracy_regression);
+    ORB_TEST_RUN(test_nonuniform_clause_timing_and_pause_accuracy);
     ORB_TEST_RUN(test_i2_ema_learns_only_after_natural_local_playback);
     ORB_TEST_RUN(test_b4_align_covers_511_codepoints_and_utf8_boundary);
     ORB_TEST_RUN(test_b2_align_bind_audio_preserves_early_text);
