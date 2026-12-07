@@ -45,6 +45,7 @@ typedef struct {
     bool               frozen;
     uint32_t           run_seq;
     uint32_t           last_run_seq;
+    uint32_t           text_rev;
     char               run_id[80];
     size_t             spoken_chars;
     uint32_t           age_ms;
@@ -208,6 +209,7 @@ static void clear_subtitle_slot_all(subtitle_slot_t *slot)
     slot->progress_active = false;
     slot->frozen          = false;
     slot->run_seq         = 0;
+    slot->text_rev        = 0;
     slot->run_id[0]       = '\0';
     slot->spoken_chars    = 0;
     slot->age_ms          = 0;
@@ -247,6 +249,16 @@ static void set_subtitle(subtitle_slot_t *slot, const char *text, bool is_final,
         orb_moss_ticker_set_visible_chars(slot->ticker, slot->spoken_chars);
     }
     orb_moss_ticker_set_text(slot->ticker, clean);
+
+    slot->text_rev++;
+    if (is_bot && slot->progress_active) {
+        size_t total = orb_moss_ticker_get_char_count(slot->ticker);
+        if (slot->spoken_chars > total) {
+            /* Shorter non-empty text revision legitimately clamps spoken_chars down */
+            slot->spoken_chars = total;
+            orb_moss_ticker_set_visible_chars(slot->ticker, slot->spoken_chars);
+        }
+    }
 
     slot->has_text = true;
     slot->is_final = is_final;
@@ -480,6 +492,7 @@ void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progress
     s_m.bot_sub.has_run         = true;
     s_m.bot_sub.run_seq         = run_seq;
     s_m.bot_sub.last_run_seq    = run_seq;
+    s_m.bot_sub.text_rev        = 0;
     s_m.bot_sub.progress_active = progressive;
     s_m.bot_sub.frozen          = false;
     s_m.bot_sub.spoken_chars    = 0;
@@ -510,6 +523,11 @@ void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
     if (!s_m.active || !s_m.bot_sub.ticker || run_seq == 0) return;
     if (!s_m.bot_sub.has_run || run_seq != s_m.bot_sub.run_seq ||
         !s_m.bot_sub.progress_active || s_m.bot_sub.frozen) {
+        return;
+    }
+    /* Reject stale backward progress on the same text revision; legitimate
+     * reductions happen via shorter text revision in set_subtitle() or freeze(). */
+    if (spoken_chars < s_m.bot_sub.spoken_chars) {
         return;
     }
 

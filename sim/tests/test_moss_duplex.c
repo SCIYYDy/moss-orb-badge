@@ -52,6 +52,9 @@ size_t orb_moss_live_test_stage_bytes(void);
 uint32_t orb_moss_live_test_pending_acks(void);
 const char *orb_moss_live_test_pending_user_text(void);
 uint32_t orb_moss_live_test_conn_gen(void);
+uint64_t orb_moss_live_test_sub_pub_ver(void);
+uint64_t orb_moss_live_test_sub_applied_ver(void);
+void orb_moss_live_test_inject_stale_sub_snapshot(uint64_t stale_pub_ver, size_t stale_spoken_chars);
 
 /* ---- Platform & UI Spies ---- */
 
@@ -93,6 +96,7 @@ static size_t            s_async_q_head = 0;
 static size_t            s_async_q_tail = 0;
 static size_t            s_async_q_count = 0;
 static bool              s_use_real_lv_async = false;
+static bool              s_interleave_worker_tick_on_async = false;
 static int               s_async_reject_count = 0;
 static int               s_async_enqueued_total = 0;
 static int               s_async_drained_total = 0;
@@ -194,6 +198,7 @@ static void reset_spies(void)
     s_async_q_head = 0;
     s_async_q_tail = 0;
     s_async_q_count = 0;
+    s_interleave_worker_tick_on_async = false;
     s_async_reject_count = 0;
     s_async_enqueued_total = 0;
     s_async_drained_total = 0;
@@ -329,6 +334,12 @@ void orb_moss_push_user_speaking(bool active)
 
 bool orb_live_async_call(lv_async_cb_t cb, void *user_data)
 {
+    if (s_interleave_worker_tick_on_async && user_data == NULL) {
+        s_interleave_worker_tick_on_async = false;
+        s_now_ms += 500;
+        s_played_samples += 8000;
+        orb_moss_live_test_tick_align(s_now_ms);
+    }
     if (s_async_reject_count > 0) {
         s_async_reject_count--;
         s_async_rejected_total++;
@@ -1424,6 +1435,66 @@ static void test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same
     lv_deinit();
 }
 
+static void test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    s_played_samples = 0;
+    orb_moss_live_test_inject_audio_started("run-r22", "1", "speech");
+    orb_moss_live_test_inject_output_transcript("run-r22", "1", "一二三四五六七八九十", false);
+    drain_async_all();
+
+    /* 1. Reject a 1-char progress publish; then during RX transcript retry, interleave a worker
+     *    tick that advances spoken_chars to 4 before RX finishes enqueueing.
+     *    Delivered progress MUST stay monotonic (4, never 4 -> 1). */
+    s_async_reject_count = 1;
+    s_now_ms += 50;
+    s_played_samples += 1600; /* 100 ms -> 1 char */
+    orb_moss_live_test_tick_align(s_now_ms);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_bot_progress_count, 0);
+
+    s_interleave_worker_tick_on_async = true;
+    orb_moss_live_test_inject_output_transcript("run-r22", "1", "一二三四五六七八九十一", false);
+    drain_async_all();
+
+    size_t prev_chars = 0;
+    int prog_seen = 0;
+    for (size_t i = 0; i < s_bot_ev_count; i++) {
+        if (s_bot_evs[i].type == BOT_EV_PROGRESS) {
+            ORB_TEST_CHECK(s_bot_evs[i].chars >= prev_chars);
+            prev_chars = s_bot_evs[i].chars;
+            prog_seen++;
+        }
+    }
+    ORB_TEST_CHECK(prog_seen >= 1);
+    ORB_TEST_CHECK(s_last_bot_spoken_chars >= 4);
+    uint64_t applied_now = orb_moss_live_test_sub_applied_ver();
+    ORB_TEST_EQ_INT((int)applied_now, (int)orb_moss_live_test_sub_pub_ver());
+
+    /* 2. Direct stale pub_ver snapshot MUST be rejected by LVGL consumer (never overwrites newer) */
+    int prog_before_stale = s_bot_progress_count;
+    size_t chars_before_stale = s_last_bot_spoken_chars;
+    orb_moss_live_test_inject_stale_sub_snapshot(applied_now - 1U, 1);
+    ORB_TEST_EQ_INT(s_bot_progress_count, prog_before_stale);
+    ORB_TEST_EQ_INT((int)s_last_bot_spoken_chars, (int)chars_before_stale);
+
+    /* 3. Legitimate shorter text revision MUST still clamp visible progress down */
+    orb_moss_live_test_inject_output_transcript("run-r22", "1", "一二", false);
+    drain_async_all();
+    ORB_TEST_EQ_STR(s_last_bot_text, "一二");
+    ORB_TEST_EQ_INT((int)s_last_bot_spoken_chars, 2);
+
+    /* 4. Legitimate freeze clamp-down MUST still reduce frozen chars */
+    orb_moss_live_test_inject_audio_stop("run-r22", "1");
+    orb_moss_live_test_inject_interrupted("run-r22", "1", "一");
+    drain_async_all();
+    ORB_TEST_EQ_INT((int)s_last_bot_frozen_chars, 1);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1439,5 +1510,6 @@ int main(void)
     ORB_TEST_RUN(test_i3_interrupted_missing_text_preserves_frozen_chars);
     ORB_TEST_RUN(test_i4_stage_overflow_excludes_dropped_duration_and_ema);
     ORB_TEST_RUN(test_r2_1_real_lvgl_async_early_text_text_only_freeze_and_clear_same_frame);
+    ORB_TEST_RUN(test_r2_2_same_run_rx_retry_worker_tick_interleave_never_regresses);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }

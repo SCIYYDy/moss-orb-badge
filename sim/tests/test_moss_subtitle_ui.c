@@ -417,6 +417,47 @@ static void test_ui_ticker_scroll_offset_and_left_fade(void)
     ORB_TEST_CHECK(info.fade_opa > 0);
 }
 
+static void test_r2_2_ui_rejects_same_run_backward_progress_allows_rev_and_freeze_clamp(void)
+{
+    enter_fresh_moss_app();
+    orb_moss_subtitle_info_t info;
+
+    /* Same run reveals 4 chars, then stale/out-of-order progress=1 arrives -> MUST stay 4 */
+    orb_moss_push_bot_start(1, "R22", true);
+    orb_moss_push_bot_run_text(1, "一二三四五六", false);
+    orb_moss_push_bot_progress(1, 4);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_EQ_INT((int)info.visible_chars, 4);
+
+    orb_moss_push_bot_progress(1, 1);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_EQ_INT((int)info.visible_chars, 4);
+    ORB_TEST_EQ_STR(info.visible_text, "一二三四");
+
+    /* Legitimate shorter text revision MUST still clamp visible & spoken chars down */
+    orb_moss_push_bot_run_text(1, "一二", false);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_EQ_INT((int)info.visible_chars, 2);
+    ORB_TEST_EQ_STR(info.visible_text, "一二");
+
+    /* Expanding text again after shorter revision stays capped at 2 (doesn't jump back to 4) */
+    orb_moss_push_bot_run_text(1, "一二三四五", true);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_EQ_INT((int)info.visible_chars, 2);
+    ORB_TEST_EQ_STR(info.visible_text, "一二");
+
+    /* Advancing forward to 3 works, then freeze clamp-down to 1 MUST still work */
+    orb_moss_push_bot_progress(1, 3);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_EQ_INT((int)info.visible_chars, 3);
+
+    orb_moss_push_bot_freeze(1, 1);
+    ORB_TEST_CHECK(orb_moss_get_subtitle_info(true, &info));
+    ORB_TEST_CHECK(info.frozen);
+    ORB_TEST_EQ_INT((int)info.visible_chars, 1);
+    ORB_TEST_EQ_STR(info.visible_text, "一");
+}
+
 int main(void)
 {
     init_lvgl_and_font();
@@ -424,6 +465,7 @@ int main(void)
     ORB_TEST_RUN(test_b3_emoji_only_snapshot_preserves_run_and_progress_cap);
     ORB_TEST_RUN(test_b4_ui_align_snapshot_parity_beyond_256_chars);
     ORB_TEST_RUN(test_ui_ticker_scroll_offset_and_left_fade);
+    ORB_TEST_RUN(test_r2_2_ui_rejects_same_run_backward_progress_allows_rev_and_freeze_clamp);
     if (s_host) {
         g_orb_app_moss.on_exit();
         lv_obj_delete(s_host);

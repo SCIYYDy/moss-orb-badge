@@ -2411,6 +2411,10 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
                         orb_moss_align_on_text(&s_ml.scratch->align, s_ml.active_run_id,
                                                s_ml.scratch->align_clean_buf, is_final);
                         sub_pub_set_text_locked(s_ml.scratch->align_clean_buf, clen, is_final);
+                        if (clen > 0 &&
+                            s_ml.scratch->align.spoken_chars < s_ml.scratch->sub_state.bot_spoken_chars) {
+                            sub_pub_set_progress_locked(s_ml.scratch->align.spoken_chars);
+                        }
                         flush_bot = true;
                     }
                 } else {
@@ -3532,6 +3536,30 @@ const char *orb_moss_live_test_pending_user_text(void)
 uint32_t orb_moss_live_test_conn_gen(void)
 {
     return s_ml.conn_gen;
+}
+
+uint64_t orb_moss_live_test_sub_pub_ver(void)
+{
+    return s_ml.scratch ? s_ml.scratch->sub_state.pub_ver : 0ULL;
+}
+
+uint64_t orb_moss_live_test_sub_applied_ver(void)
+{
+    return s_ml.scratch ? s_ml.scratch->sub_state.applied_ver : 0ULL;
+}
+
+void orb_moss_live_test_inject_stale_sub_snapshot(uint64_t stale_pub_ver, size_t stale_spoken_chars)
+{
+    if (!s_ml.scratch) return;
+    /* Temporarily craft an older pub_ver snapshot and invoke moss_sub_async_cb directly
+     * to verify LVGL consumer strictly rejects any pub_ver <= ui_sub.applied_pub_ver. */
+    moss_sub_snapshot_t saved = s_ml.scratch->sub_state;
+    moss_sub_snapshot_t *st = &s_ml.scratch->sub_state;
+    st->pub_ver          = stale_pub_ver;
+    st->bot_spoken_chars = stale_spoken_chars;
+    st->bot_progress_rev++;
+    moss_sub_async_cb(NULL);
+    s_ml.scratch->sub_state = saved;
 }
 
 void orb_moss_live_test_tick(uint64_t now_ms)
