@@ -350,6 +350,16 @@ bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out);
 /** Query live Wi-Fi RSSI (dBm) and power-save mode (0=NONE, 1=MIN_MODEM, 2=MAX_MODEM). */
 bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode);
 
+/**
+ * Refcounted realtime low-latency Wi-Fi mode (WIFI_PS_NONE while >0 active
+ * realtime voice sessions such as MOSS Live or Meeting ASR, restored to
+ * WIFI_PS_MIN_MODEM when count returns to 0).
+ */
+void orb_net_set_realtime_ps(bool enable);
+
+/** Returns true if at least one realtime session currently holds WIFI_PS_NONE. */
+bool orb_net_is_realtime_ps_active(void);
+
 /* ---- Image Transcode Helper (PNG -> Baseline 4:2:0 JPEG in PSRAM) ---- */
 
 /**

@@ -184,6 +184,13 @@ esp_err_t orb_hal_display_init(void)
             .mirror_y = 1,
         },
     };
+    /*
+     * Pin LVGL rendering to Core 0 at priority 4 so it never migrates onto
+     * Core 1 (dedicated to realtime audio/AFE at prio 6-8) and never preempts
+     * Core 0 network/WS tasks (wifi/tiT/websocket_task/orb_ws_tx/orb_moss_live at prio 6-23).
+     */
+    cfg.lv_adapter_cfg.task_priority = 4;
+    cfg.lv_adapter_cfg.task_core_id  = 0;
 
     esp_err_t err = esp_lv_adapter_init(&cfg.lv_adapter_cfg);
     if (err != ESP_OK) {

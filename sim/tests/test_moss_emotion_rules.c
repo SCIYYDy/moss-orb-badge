@@ -171,6 +171,8 @@ void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
     (void)reset;
     if (out) memset(out, 0, sizeof(*out));
 }
+void orb_net_set_realtime_ps(bool enable) { (void)enable; }
+bool orb_net_is_realtime_ps_active(void) { return false; }
 
 svc_live_t *svc_live_create(const svc_live_config_t *cfg) { (void)cfg; return NULL; }
 int svc_live_connect(svc_live_t *live) { (void)live; return -1; }

@@ -29,8 +29,8 @@ static const char *TAG = "orb_moss_live";
 #define MOSS_LOGW(fmt, ...) do { fprintf(stderr, "[moss-live] WARN: " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
 #endif
 
-/* 32 KB uplink ring buffer (1000 ms @ 16 kHz mono s16le in PSRAM) for zero-drop full duplex */
-#define MOSS_UPLINK_RING_BYTES     32768U
+/* 64 KB uplink ring buffer (2000 ms @ 16 kHz mono s16le in PSRAM) for zero-drop full duplex */
+#define MOSS_UPLINK_RING_BYTES     65536U
 #define MOSS_UPLINK_FRAME_BYTES    1280U  /* 40 ms @ 16 kHz mono s16le */
 #define MOSS_UPLINK_MAX_BURST      32U    /* Drain full ring per pass without artificial 4-frame choke */
 #define MOSS_DOWNLINK_ACK_BURST    4U     /* Cap per-pass ACK sends so downlink never stalls uplink */
@@ -41,7 +41,7 @@ static const char *TAG = "orb_moss_live";
 #define MOSS_ACK_Q_CAP             64U
 #define MOSS_MAX_REJECTED_TURNS    8U
 #define MOSS_WORKER_STACK_BYTES    6144U
-#define MOSS_WORKER_PRIO           4
+#define MOSS_WORKER_PRIO           6
 #define MOSS_WORKER_CORE           0
 #define MOSS_EMO_FALLBACK_DELAY_MS 600U
 #define MOSS_ALIGN_PUSH_INTERVAL_MS 50U
@@ -273,6 +273,7 @@ typedef struct {
     svc_live_t *live;
     uint32_t    active_gen;
     bool        session_active;
+    bool        rt_ps_held;
     bool        mic_started;
     uint64_t    session_t0_ms;
     uint64_t    last_level_push_ms;
@@ -2284,6 +2285,7 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
     lock_cmd();
     s_ml.stats.chunks_received++;
     unlock_cmd();
+    wake_worker();
 }
 
 static void on_live_audio_done(const char *run_id, const char *turn_id, void *ud)
@@ -2929,6 +2931,10 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
         orb_audio_mic_stop();
         s_ml.mic_started = false;
     }
+    if (s_ml.rt_ps_held) {
+        orb_net_set_realtime_ps(false);
+        s_ml.rt_ps_held = false;
+    }
     uplink_clear();
 
     bool had_live = (s_ml.live != NULL);
@@ -3049,6 +3055,10 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     s_ml.active_gen    = gen;
     s_ml.session_t0_ms = orb_net_now_ms();
     s_ml.barge_in_flag = false;
+    if (!s_ml.rt_ps_held) {
+        orb_net_set_realtime_ps(true);
+        s_ml.rt_ps_held = true;
+    }
     uplink_clear();
     lock_uplink();
     s_ml.cur_live_state        = (int)SVC_LIVE_STATE_CONNECTING;

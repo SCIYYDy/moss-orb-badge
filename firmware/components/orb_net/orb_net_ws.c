@@ -18,17 +18,17 @@
 static const char *TAG = "orb_net_ws";
 
 #define ORB_WS_DEFAULT_RX_BUF        (64U * 1024U)
-#define ORB_WS_TX_MAX_ITEMS          48U
+#define ORB_WS_TX_MAX_ITEMS          96U
 #define ORB_WS_TX_CTRL_RESERVE_ITEMS 16U
-#define ORB_WS_TX_AUDIO_MAX_ITEMS    (ORB_WS_TX_MAX_ITEMS - ORB_WS_TX_CTRL_RESERVE_ITEMS) /* 32 */
-#define ORB_WS_TX_MAX_BYTES          (96U * 1024U)
+#define ORB_WS_TX_AUDIO_MAX_ITEMS    (ORB_WS_TX_MAX_ITEMS - ORB_WS_TX_CTRL_RESERVE_ITEMS) /* 80 (~3.2 s @ 40 ms) */
+#define ORB_WS_TX_MAX_BYTES          (160U * 1024U)
 #define ORB_WS_TX_CTRL_RESERVE_BYTES (24U * 1024U)
-#define ORB_WS_TX_AUDIO_MAX_BYTES    (ORB_WS_TX_MAX_BYTES - ORB_WS_TX_CTRL_RESERVE_BYTES) /* 72 KiB */
+#define ORB_WS_TX_AUDIO_MAX_BYTES    (ORB_WS_TX_MAX_BYTES - ORB_WS_TX_CTRL_RESERVE_BYTES) /* 136 KiB PSRAM */
 #define ORB_WS_TX_SEND_TIMEOUT_MS    2000U
 /* Give SDK close handshake (>= 1s poll_read + close wait) clean headroom before forced stop */
 #define ORB_WS_TX_CLOSE_TIMEOUT_MS   2000U
 #define ORB_WS_TX_TASK_STACK        5120U /* Internal SRAM: send errors may dispatch callbacks */
-#define ORB_WS_TX_TASK_PRIO          5
+#define ORB_WS_TX_TASK_PRIO          6
 #define ORB_WS_TX_TASK_CORE          0
 
 typedef struct orb_ws_tx_node {
@@ -602,6 +602,9 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
         .crt_bundle_attach = esp_crt_bundle_attach,
         .network_timeout_ms = (int)(cfg->connect_timeout_ms ? cfg->connect_timeout_ms : 10000),
         .buffer_size = 4096,
+        .task_core_id_set = true,
+        .task_core_id = 0,
+        .task_prio = 7, /* Above LVGL (4) & orb_ws_tx (6) so downlink audio never starves */
         .task_stack = 6144,
         .disable_auto_reconnect = true, /* Reconnect backoff managed by svc_live */
     };

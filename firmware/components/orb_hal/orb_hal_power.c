@@ -1,5 +1,6 @@
 #include "orb_hal.h"
 #include "orb_imu_cal.h"
+#include "orb_platform_net.h"
 #include "orb_power.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -222,7 +223,9 @@ esp_err_t orb_hal_power_configure_pm(void)
 
 void orb_hal_power_apply_wifi_ps(bool screen_off)
 {
-    wifi_ps_type_t ps = screen_off ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM;
+    wifi_ps_type_t ps = screen_off
+                      ? WIFI_PS_MAX_MODEM
+                      : (orb_net_is_realtime_ps_active() ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
     esp_err_t err = esp_wifi_set_ps(ps);
     if (err != ESP_OK && err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
         ESP_LOGD(TAG, "esp_wifi_set_ps(%d): %s", (int)ps, esp_err_to_name(err));

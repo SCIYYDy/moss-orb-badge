@@ -103,6 +103,7 @@ typedef struct {
     atomic_uint   asr_epoch;
     atomic_bool   asr_dropped;
     bool          reconnecting;
+    bool          rt_ps_held;
     uint64_t      reconn_start_ms;
     uint64_t      reconn_next_ms;
     uint32_t      reconn_backoff_ms;
@@ -1444,6 +1445,10 @@ static void worker_abort_recording(void)
         orb_audio_mic_stop();
         s_mtg.mic_started = false;
     }
+    if (s_mtg.rt_ps_held) {
+        orb_net_set_realtime_ps(false);
+        s_mtg.rt_ps_held = false;
+    }
     uplink_clear();
     if (s_mtg.asr) {
         svc_asr_rt_destroy(s_mtg.asr);
@@ -1504,6 +1509,10 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
     if (!s_mtg.asr) {
         post_error(gen, "转写建连失败", false);
         return;
+    }
+    if (!s_mtg.rt_ps_held) {
+        orb_net_set_realtime_ps(true);
+        s_mtg.rt_ps_held = true;
     }
 
     atomic_store(&s_mtg.recording, true);
@@ -1660,6 +1669,10 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
 
     /* Flush remaining buffered mic audio and gracefully finish ASR */
     mtg_finish_asr_session(tail_buf, sizeof(tail_buf));
+    if (s_mtg.rt_ps_held) {
+        orb_net_set_realtime_ps(false);
+        s_mtg.rt_ps_held = false;
+    }
 
     /* Collect any unfinalized partial segments as fallback so text is never lost */
     lock_data();

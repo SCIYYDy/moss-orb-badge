@@ -75,6 +75,11 @@ static const char *TAG = "orb_hal_audio";
 #define ORB_SFX_BUF_SAMPLES          4096U  /* 8 KB in PSRAM   = 256 ms UI cue @ 16 kHz */
 #define ORB_PA_IDLE_TAIL_MS          200U
 #define ORB_PA_IDLE_FRAMES           (ORB_PA_IDLE_TAIL_MS / ORB_AUDIO_FRAME_MS) /* 10 x 20ms */
+#define ORB_JBUF_PREBUF_MS           260U   /* Initial per-response jitter prebuffer (~260 ms) */
+#define ORB_JBUF_REBUF_MS            220U   /* Mid-response rebuffer target after true underrun */
+#define ORB_JBUF_MAX_WAIT_MS         1500U  /* Safety cap so stalled partial audio never hangs */
+#define ORB_JBUF_PREBUF_SAMPLES      ((ORB_AUDIO_SAMPLE_RATE * ORB_JBUF_PREBUF_MS) / 1000U)
+#define ORB_JBUF_REBUF_SAMPLES       ((ORB_AUDIO_SAMPLE_RATE * ORB_JBUF_REBUF_MS) / 1000U)
 #define ORB_I2S_DMA_DESC_NUM         6U
 #define ORB_I2S_DMA_FRAME_NUM        160U   /* 10 ms/desc -> 60 ms DMA ring (~15.4 KB internal DMA) */
 #define ORB_REFRAME_FIFO_SAMPLES     2048U  /* PSRAM accumulator to emit exact 320-sample (20 ms) frames */
@@ -108,11 +113,14 @@ static float             s_play_rms        = 0.0f;
 static uint8_t           s_volume          = 70;
 static bool              s_pa_enabled      = false;
 
-/* Streaming playback telemetry (protected by s_play_mtx) */
-static bool              s_stream_active    = false;
-static bool              s_stream_had_audio = false;
-static bool              s_in_underrun      = false;
-static uint32_t          s_stat_min_buf_ms  = UINT32_MAX;
+/* Streaming playback telemetry & jitter buffer state (protected by s_play_mtx) */
+static bool              s_stream_active       = false;
+static bool              s_stream_had_audio    = false;
+static bool              s_in_underrun         = false;
+static bool              s_jbuf_buffering      = false;
+static size_t            s_jbuf_target_samples = 0;
+static uint32_t          s_jbuf_enter_ms       = 0;
+static uint32_t          s_stat_min_buf_ms     = UINT32_MAX;
 static uint32_t          s_stat_max_buf_ms  = 0;
 static uint32_t          s_stat_underruns   = 0;
 static uint32_t          s_stat_underrun_ms = 0;
@@ -221,16 +229,36 @@ static bool render_mixed_frame(int16_t *out_320)
     bool any_sfx    = false;
 
     size_t stream_taken = 0;
+    uint32_t now_ms = orb_platform_uptime_ms();
     xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+
+    /*
+     * Jitter buffer gate: hold initial per-response prebuffer (~260 ms) or
+     * mid-response rebuffer (~220 ms) before draining s_play_ring. While
+     * buffering, s_played_samples does NOT advance and speaker outputs silence
+     * (keeping subtitle played_ms alignment and MIC3 AEC reference exact).
+     * UI SFX cues bypass the gate and still play immediately.
+     */
+    if (s_jbuf_buffering) {
+        bool ready = (s_play_count >= s_jbuf_target_samples) ||
+                     !s_stream_active ||
+                     (s_play_count > 0 && (now_ms - s_jbuf_enter_ms) >= ORB_JBUF_MAX_WAIT_MS);
+        if (ready) {
+            s_jbuf_buffering = false;
+            s_in_underrun    = false;
+        }
+    }
+
     size_t pre_count = s_play_count;
     uint32_t pre_ms = (uint32_t)((pre_count * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
     if (pre_ms > s_stat_max_buf_ms) s_stat_max_buf_ms = pre_ms;
-    if (s_stream_active && s_stream_had_audio && pre_ms < s_stat_min_buf_ms) {
+    if (s_stream_active && s_stream_had_audio && !s_jbuf_buffering && pre_ms < s_stat_min_buf_ms) {
         s_stat_min_buf_ms = pre_ms;
     }
 
+    bool allow_stream = !s_jbuf_buffering;
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
-        bool has_stream = (s_play_count > 0);
+        bool has_stream = allow_stream && (s_play_count > 0);
         bool has_sfx    = (s_sfx_pos < s_sfx_len);
         int32_t s_stream = 0;
         int32_t s_sfx    = 0;
@@ -266,7 +294,19 @@ static bool render_mixed_frame(int16_t *out_320)
     }
 
     if (s_stream_active && s_stream_had_audio) {
-        if (stream_taken < ORB_AUDIO_FRAME_SAMPLES) {
+        if (s_jbuf_buffering) {
+            /* Mid-response rebuffering after an underrun: honestly count gap ms */
+            s_stat_underrun_ms += ORB_AUDIO_FRAME_MS;
+        } else if (stream_taken < ORB_AUDIO_FRAME_SAMPLES) {
+            /* Gentle 2 ms fade-out on partial tail to avoid click before rebuffer */
+            if (stream_taken > 1 && !any_sfx) {
+                size_t ramp = stream_taken < 32 ? stream_taken : 32;
+                size_t start = stream_taken - ramp;
+                for (size_t k = 0; k < ramp; k++) {
+                    out_320[start + k] = (int16_t)(((int32_t)out_320[start + k] *
+                                                    (int32_t)(ramp - 1U - k)) / (int32_t)ramp);
+                }
+            }
             uint32_t missing_ms = (uint32_t)(((ORB_AUDIO_FRAME_SAMPLES - stream_taken) * 1000ULL) /
                                              ORB_AUDIO_SAMPLE_RATE);
             if (missing_ms == 0) missing_ms = 1;
@@ -275,6 +315,10 @@ static bool render_mixed_frame(int16_t *out_320)
                 s_in_underrun = true;
                 s_stat_underruns++;
             }
+            /* Rebuffer cleanly to ~220 ms instead of rapid 20 ms micro-chops */
+            s_jbuf_buffering      = true;
+            s_jbuf_target_samples = ORB_JBUF_REBUF_SAMPLES;
+            s_jbuf_enter_ms       = now_ms;
         } else {
             s_in_underrun = false;
         }
@@ -320,11 +364,18 @@ static void audio_play_task(void *arg)
          */
         if (!s_pa_enabled) {
             bool has_work = false;
+            bool jbuf_pending = false;
             xSemaphoreTake(s_play_mtx, portMAX_DELAY);
-            has_work = (s_play_count > 0) || (s_sfx_pos < s_sfx_len);
+            bool sfx_ready = (s_sfx_pos < s_sfx_len);
+            bool stream_ready = (s_play_count > 0) &&
+                                (!s_jbuf_buffering || !s_stream_active ||
+                                 s_play_count >= s_jbuf_target_samples);
+            has_work = sfx_ready || stream_ready;
+            jbuf_pending = s_jbuf_buffering && (s_play_count > 0);
             xSemaphoreGive(s_play_mtx);
             if (!has_work) {
-                xSemaphoreTake(s_play_wake_sem, portMAX_DELAY);
+                xSemaphoreTake(s_play_wake_sem,
+                               jbuf_pending ? pdMS_TO_TICKS(50) : portMAX_DELAY);
             }
         }
 
@@ -694,12 +745,13 @@ esp_err_t orb_hal_audio_init(void)
     /*
      * Place permanent non-flash-touching audio daemon stacks in PSRAM to preserve
      * internal SRAM for DMA, Wi-Fi/TLS, and flash-accessing tasks (LVGL/NVS/FATFS).
+     * Core 1 audio hierarchy: orb_audio_play (8) > orb_afe_fetch (7) > orb_afe_feed (6).
      */
     if (xTaskCreatePinnedToCoreWithCaps(audio_play_task, "orb_audio_play",
-                                        ORB_AUDIO_PLAY_STACK_BYTES, NULL, 6, &s_play_task, 1,
+                                        ORB_AUDIO_PLAY_STACK_BYTES, NULL, 8, &s_play_task, 1,
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         xTaskCreatePinnedToCore(audio_play_task, "orb_audio_play",
-                                ORB_AUDIO_PLAY_STACK_BYTES, NULL, 6, &s_play_task, 1);
+                                ORB_AUDIO_PLAY_STACK_BYTES, NULL, 8, &s_play_task, 1);
     }
     if (xTaskCreatePinnedToCoreWithCaps(audio_serial_cli_task, "orb_audio_cli",
                                         ORB_AUDIO_CLI_STACK_BYTES, NULL, 1, &s_cli_task, 0,
@@ -1081,7 +1133,7 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
                                         ORB_AFE_FEED_STACK_BYTES, NULL, 6, &s_afe_feed_task, 1);
             }
             xTaskCreatePinnedToCore(afe_fetch_task, "orb_afe_fetch",
-                                    ORB_AFE_FETCH_STACK_BYTES, NULL, 5, &s_afe_fetch_task, 1);
+                                    ORB_AFE_FETCH_STACK_BYTES, NULL, 7, &s_afe_fetch_task, 1);
             return true;
         }
 
@@ -1091,7 +1143,7 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
     }
 
     xTaskCreatePinnedToCore(raw_mic_task, "orb_mic_raw",
-                            ORB_MIC_RAW_STACK_BYTES, NULL, 5, &s_raw_mic_task, 1);
+                            ORB_MIC_RAW_STACK_BYTES, NULL, 7, &s_raw_mic_task, 1);
     return true;
 }
 
@@ -1195,6 +1247,7 @@ uint64_t orb_audio_play_flush(void)
     s_play_count       = 0;
     s_stream_active    = false;
     s_stream_had_audio = false;
+    s_jbuf_buffering   = false;
     s_in_underrun      = false;
     uint64_t snapshot  = s_played_samples;
     xSemaphoreGive(s_play_mtx);
@@ -1273,13 +1326,25 @@ bool orb_audio_pa_is_enabled(void)
 void orb_audio_play_set_stream_active(bool active)
 {
     if (!s_play_mtx) return;
+    bool wake = false;
     xSemaphoreTake(s_play_mtx, portMAX_DELAY);
     s_stream_active = active;
-    if (!active) {
+    if (active) {
+        s_stream_had_audio    = false;
+        s_in_underrun         = false;
+        s_jbuf_buffering      = true;
+        s_jbuf_target_samples = ORB_JBUF_PREBUF_SAMPLES;
+        s_jbuf_enter_ms       = orb_platform_uptime_ms();
+    } else {
+        s_jbuf_buffering   = false;
         s_stream_had_audio = false;
         s_in_underrun      = false;
+        wake = (s_play_count > 0);
     }
     xSemaphoreGive(s_play_mtx);
+    if (wake && s_play_wake_sem) {
+        xSemaphoreGive(s_play_wake_sem);
+    }
 }
 
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)

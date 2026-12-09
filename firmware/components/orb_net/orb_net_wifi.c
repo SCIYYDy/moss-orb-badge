@@ -111,6 +111,7 @@ static bool                s_inited = false;
 static bool                s_sntp_started = false;
 static bool                s_prov_mgr_inited = false;
 static bool                s_bt_mem_released = false;
+static int                 s_rt_ps_refs = 0;
 static orb_net_status_t    s_status;
 static orb_net_prov_info_t s_prov;
 static orb_net_status_cb_t s_status_cb = NULL;
@@ -797,4 +798,42 @@ bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode)
     if (out_rssi) *out_rssi = rssi;
     if (out_ps_mode) *out_ps_mode = ps_mode;
     return (ps_mode >= 0);
+}
+
+bool orb_net_is_realtime_ps_active(void)
+{
+    lock_state();
+    bool active = (s_rt_ps_refs > 0);
+    unlock_state();
+    return active;
+}
+
+void orb_net_set_realtime_ps(bool enable)
+{
+    int prev = 0, next = 0;
+    lock_state();
+    prev = s_rt_ps_refs;
+    if (enable) {
+        s_rt_ps_refs++;
+    } else if (s_rt_ps_refs > 0) {
+        s_rt_ps_refs--;
+    }
+    next = s_rt_ps_refs;
+    unlock_state();
+
+    if (prev == 0 && next > 0) {
+        esp_err_t err = esp_wifi_set_ps(WIFI_PS_NONE);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi PS -> NONE (realtime voice session active)");
+        } else if (err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
+            ESP_LOGW(TAG, "esp_wifi_set_ps(NONE) failed: %s", esp_err_to_name(err));
+        }
+    } else if (prev > 0 && next == 0) {
+        esp_err_t err = esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
+        if (err == ESP_OK) {
+            ESP_LOGI(TAG, "Wi-Fi PS -> MIN_MODEM (realtime voice session ended)");
+        } else if (err != ESP_ERR_WIFI_NOT_INIT && err != ESP_ERR_WIFI_NOT_STARTED) {
+            ESP_LOGW(TAG, "esp_wifi_set_ps(MIN_MODEM) failed: %s", esp_err_to_name(err));
+        }
+    }
 }

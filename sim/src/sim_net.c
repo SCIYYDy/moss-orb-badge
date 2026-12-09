@@ -1728,3 +1728,16 @@ bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode)
     if (out_ps_mode) *out_ps_mode = 0;
     return true;
 }
+
+static int s_sim_rt_ps_refs = 0;
+
+void orb_net_set_realtime_ps(bool enable)
+{
+    if (enable) s_sim_rt_ps_refs++;
+    else if (s_sim_rt_ps_refs > 0) s_sim_rt_ps_refs--;
+}
+
+bool orb_net_is_realtime_ps_active(void)
+{
+    return s_sim_rt_ps_refs > 0;
+}

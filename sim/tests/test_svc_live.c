@@ -1395,13 +1395,13 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
     }
     ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.tx_entered_send), 1);
 
-    /* Saturate AUDIO quota with 32 Base64 TEXT frames (ASR uplink) */
+    /* Saturate AUDIO quota with ORB_WS_TX_AUDIO_MAX_ITEMS (80) Base64 TEXT frames (ASR uplink) */
     const char *asr_audio = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AAAA\"}";
-    for (int i = 0; i < 32; i++) {
+    for (int i = 0; i < (int)ORB_WS_TX_AUDIO_MAX_ITEMS; i++) {
         ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
                         ORB_NET_OK);
     }
-    /* 33rd audio text frame and binary PCM frame MUST both fail with ORB_NET_ERR_QUEUE_FULL */
+    /* Next audio text frame and binary PCM frame MUST both fail with ORB_NET_ERR_QUEUE_FULL */
     ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
                     ORB_NET_ERR_QUEUE_FULL);
     uint8_t pcm[64] = {0};
@@ -1409,10 +1409,10 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
 
     /* Reserved 16 CONTROL slots MUST still accept control frames despite 100% audio saturation */
     const char *ctrl = "{\"action\":\"playback.stopped\"}";
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < (int)ORB_WS_TX_CTRL_RESERVE_ITEMS; i++) {
         ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_OK);
     }
-    /* 17th control frame exceeds total 48-slot FIFO -> ORB_NET_ERR_QUEUE_FULL */
+    /* Next control frame exceeds total 96-slot FIFO -> ORB_NET_ERR_QUEUE_FULL */
     ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_ERR_QUEUE_FULL);
 
     /* Release gate and inject 2 write failures -> verify SENT vs FAILED reporting */
@@ -1422,10 +1422,11 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
     pthread_cond_broadcast(&g_fw_ws.gate_cv);
     pthread_mutex_unlock(&g_fw_ws.gate_mu);
 
-    for (int i = 0; i < 200; i++) {
+    const uint32_t expected_total = ORB_WS_TX_MAX_ITEMS + 1U; /* 1 prime + 96 queued */
+    for (int i = 0; i < 300; i++) {
         orb_ws_tx_stats_t st;
         fw_orb_ws_get_tx_stats(ws, &st);
-        if (st.sent_control + st.failed_control + st.sent_audio + st.failed_audio >= 49) {
+        if (st.sent_control + st.failed_control + st.sent_audio + st.failed_audio >= expected_total) {
             break;
         }
         fw_ws_sleep_ms(5);
@@ -1433,16 +1434,16 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
 
     orb_ws_tx_stats_t st;
     ORB_TEST_CHECK(fw_orb_ws_get_tx_stats(ws, &st));
-    ORB_TEST_EQ_INT(st.enqueued_audio, 32);
-    ORB_TEST_EQ_INT(st.enqueued_control, 17); /* 1 prime + 16 control */
+    ORB_TEST_EQ_INT(st.enqueued_audio, (int)ORB_WS_TX_AUDIO_MAX_ITEMS);
+    ORB_TEST_EQ_INT(st.enqueued_control, (int)(ORB_WS_TX_CTRL_RESERVE_ITEMS + 1U)); /* 1 prime + 16 control */
     ORB_TEST_EQ_INT(st.rejected_queue_full, 3);
     /* First 2 writes failed (1 priming ctrl + 1 first audio frame) */
     ORB_TEST_EQ_INT(st.failed_control + st.failed_audio, 2);
-    ORB_TEST_EQ_INT(st.sent_control + st.sent_audio, 47);
+    ORB_TEST_EQ_INT(st.sent_control + st.sent_audio, (int)(expected_total - 2U));
     ORB_TEST_EQ_INT(atomic_load(&obs.tx_failed_ctrl) + atomic_load(&obs.tx_failed_audio), 2);
-    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl) + atomic_load(&obs.tx_sent_audio), 47);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl) + atomic_load(&obs.tx_sent_audio), (int)(expected_total - 2U));
 
-    /* Verify audio byte-cap (72 KiB) leaves 24 KiB reserved for control frames */
+    /* Verify audio byte-cap (136 KiB) leaves 24 KiB reserved for control frames */
     fw_ws_set_tx_gate(true);
     int entered_before = atomic_load(&g_fw_ws.tx_entered_send);
     ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, prime, strlen(prime)), ORB_NET_OK);
@@ -1451,7 +1452,7 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
     }
     uint8_t big_audio[4096];
     memset(big_audio, 0x33, sizeof(big_audio));
-    for (int i = 0; i < 18; i++) { /* 18 * 4096 = 73,728 B = 72 KiB */
+    for (int i = 0; i < (int)(ORB_WS_TX_AUDIO_MAX_BYTES / sizeof(big_audio)); i++) { /* 34 * 4096 = 136 KiB */
         ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_OK);
     }
     ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_ERR_QUEUE_FULL);

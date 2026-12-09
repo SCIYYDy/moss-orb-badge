@@ -420,6 +420,9 @@ typedef struct {
     esp_err_t (*crt_bundle_attach)(void *conf);
     int         network_timeout_ms;
     int         buffer_size;
+    bool        task_core_id_set;
+    int         task_core_id;
+    int         task_prio;
     int         task_stack;
     bool        disable_auto_reconnect;
 } esp_websocket_client_config_t;
