@@ -279,6 +279,7 @@ static void ws_tx_task_fn(void *arg)
                 int err_code = ORB_NET_ERR_CLOSED;
 
                 if (client && conn && esp_websocket_client_is_connected(client)) {
+                    uint64_t tx_t0 = orb_net_now_ms();
                     int r;
                     if (node->binary) {
                         r = esp_websocket_client_send_bin(
@@ -289,6 +290,13 @@ static void ws_tx_task_fn(void *arg)
                             client, (const char *)node->data, (int)node->len,
                             pdMS_TO_TICKS(ORB_WS_TX_SEND_TIMEOUT_MS));
                     }
+                    uint32_t tx_dur = (uint32_t)(orb_net_now_ms() - tx_t0);
+                    xSemaphoreTake(ws->q_mu, portMAX_DELAY);
+                    ws->tx_stats.total_tx_ms += tx_dur;
+                    if (tx_dur > ws->tx_stats.max_tx_ms) {
+                        ws->tx_stats.max_tx_ms = tx_dur;
+                    }
+                    xSemaphoreGive(ws->q_mu);
                     /* ESP-IDF esp_websocket_client.c:742-768 returns 0 (and aborts the
                      * connection) when esp_transport_ws_send_raw() writes 0 bytes for a
                      * positive-length frame; treat any return < 0 or short write < len
@@ -677,6 +685,9 @@ static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len,
         }
         ws->tx_tail = node;
         ws->tx_count++;
+        if (ws->tx_count > ws->tx_stats.max_q_depth) {
+            ws->tx_stats.max_q_depth = (uint32_t)ws->tx_count;
+        }
         ws->tx_bytes += len;
         if (tx_class == ORB_WS_TX_AUDIO) {
             ws->tx_audio_count++;

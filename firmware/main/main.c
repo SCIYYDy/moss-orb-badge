@@ -73,12 +73,96 @@ static void imu_diag_power_hold_async_cb(void *arg)
     }
 }
 
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+typedef struct {
+    TaskHandle_t handle;
+    uint32_t     runtime;
+} cpu_prev_entry_t;
+
+static cpu_prev_entry_t s_cpu_prev[32];
+static UBaseType_t      s_cpu_prev_cnt = 0;
+static uint32_t         s_cpu_prev_total = 0;
+
+void orb_diag_log_task_cpu(const char *tag)
+{
+    TaskStatus_t *arr = (TaskStatus_t *)heap_caps_calloc(32, sizeof(TaskStatus_t),
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!arr) return;
+
+    uint32_t total = 0;
+    UBaseType_t n = uxTaskGetSystemState(arr, 32, &total);
+    uint32_t d_total = total - s_cpu_prev_total;
+
+    bool imu_en = true;
+    uint32_t imu_calls = 0, imu_avg = 0, imu_max = 0;
+    orb_ui_get_imu_poll_stats(&imu_en, &imu_calls, &imu_avg, &imu_max, true);
+
+    if (d_total > 0 && s_cpu_prev_cnt > 0) {
+        /* 2 cores -> total counter sums across single clock; normalize to 100% per core (200% max) */
+        char *buf = (char *)heap_caps_calloc(1, 320, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf) {
+            size_t pos = (size_t)snprintf(buf, 320, "[CPU:%s]", tag ? tag : "snap");
+            static const char *const kWatch[] = {
+                "orb_audio_play", "orb_afe_feed", "orb_afe_fetch",
+                "websocket_task", "orb_ws_tx", "orb_moss_live",
+                "lvgl", "lv_draw_sw", "wifi", "tiT", "IDLE0", "IDLE1"
+            };
+            for (size_t w = 0; w < sizeof(kWatch) / sizeof(kWatch[0]); w++) {
+                for (UBaseType_t i = 0; i < n; i++) {
+                    if (strncmp(arr[i].pcTaskName, kWatch[w], strlen(kWatch[w])) == 0) {
+                        uint32_t prev_rt = 0;
+                        for (UBaseType_t p = 0; p < s_cpu_prev_cnt; p++) {
+                            if (s_cpu_prev[p].handle == arr[i].xHandle) {
+                                prev_rt = s_cpu_prev[p].runtime;
+                                break;
+                            }
+                        }
+                        uint32_t d_rt = arr[i].ulRunTimeCounter - prev_rt;
+                        unsigned pct10 = (unsigned)(((uint64_t)d_rt * 1000ULL) / d_total);
+                        if (pos + 24 < 320) {
+                            pos += (size_t)snprintf(buf + pos, 320 - pos, " %s=%u.%u%%",
+                                                    arr[i].pcTaskName, pct10 / 10u, pct10 % 10u);
+                        }
+                        break;
+                    }
+                }
+            }
+            ESP_LOGI(TAG, "%s | imu_poll=%s(%u calls avg=%uus max=%uus)",
+                     buf, imu_en ? "ON" : "OFF",
+                     (unsigned)imu_calls, (unsigned)imu_avg, (unsigned)imu_max);
+            free(buf);
+        }
+    }
+
+    s_cpu_prev_cnt = n < 32 ? n : 32;
+    for (UBaseType_t i = 0; i < s_cpu_prev_cnt; i++) {
+        s_cpu_prev[i].handle  = arr[i].xHandle;
+        s_cpu_prev[i].runtime = arr[i].ulRunTimeCounter;
+    }
+    s_cpu_prev_total = total;
+    free(arr);
+}
+#else
+void orb_diag_log_task_cpu(const char *tag)
+{
+    (void)tag;
+}
+#endif
+
 static void on_serial_cli_cmd(const char *line)
 {
     if (!line) return;
     if (strcmp(line, "mem") == 0) {
         log_mem_snapshot("cli_mem");
         heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    } else if (strcmp(line, "cpu") == 0) {
+        orb_diag_log_task_cpu("cli");
+    } else if (strcmp(line, "imu_poll off") == 0 || strcmp(line, "imu_poll 0") == 0) {
+        orb_ui_set_imu_poll_enabled(false);
+        ESP_LOGI(TAG, "CLI: IMU 60 Hz polling DISABLED (A/B test mode)");
+    } else if (strcmp(line, "imu_poll on") == 0 || strcmp(line, "imu_poll 1") == 0) {
+        orb_ui_set_imu_poll_enabled(true);
+        ESP_LOGI(TAG, "CLI: IMU 60 Hz polling ENABLED");
     } else if (strcmp(line, "imu_diag") == 0 || strcmp(line, "imu_diag on") == 0 || strcmp(line, "imu_diag 1") == 0) {
         orb_hal_imu_set_diag(true);
         (void)orb_live_async_call(imu_diag_power_hold_async_cb, (void *)(uintptr_t)1u);

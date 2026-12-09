@@ -73,6 +73,13 @@ void orb_app_set_back_gesture_enabled(bool enabled);
 /** Query whether the global right-swipe back gesture is currently enabled. */
 bool orb_app_is_back_gesture_enabled(void);
 
+/** Diagnostic toggle to enable/disable 60 Hz IMU polling in the LVGL tick (A/B stutter test). */
+void orb_ui_set_imu_poll_enabled(bool enabled);
+
+/** Query IMU polling state and execution latency stats in microseconds. */
+void orb_ui_get_imu_poll_stats(bool *enabled, uint32_t *calls, uint32_t *avg_us,
+                               uint32_t *max_us, bool reset);
+
 #ifdef __cplusplus
 }
 #endif

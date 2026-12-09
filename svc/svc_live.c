@@ -1542,3 +1542,13 @@ const char *svc_live_get_session_id(const svc_live_t *live)
 {
     return live ? live->session_id : "";
 }
+
+bool svc_live_get_ws_stats(const svc_live_t *live, orb_ws_tx_stats_t *out)
+{
+    if (!live || !out) return false;
+    svc_live_t *m = (svc_live_t *)live;
+    live_lock(m);
+    orb_ws_t *ws = m->ws;
+    live_unlock(m);
+    return ws ? orb_ws_get_tx_stats(ws, out) : false;
+}

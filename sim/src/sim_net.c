@@ -1721,3 +1721,10 @@ int orb_net_png_to_jpeg(
     orb_net_free(final_rgb);
     return rc;
 }
+
+bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode)
+{
+    if (out_rssi) *out_rssi = -45;
+    if (out_ps_mode) *out_ps_mode = 0;
+    return true;
+}

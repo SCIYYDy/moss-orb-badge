@@ -13,6 +13,36 @@
 #include "sys/orb_sys_setup.h"
 #include <math.h>
 #include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+#endif
+
+static volatile bool     s_imu_poll_enabled = true;
+static volatile uint32_t s_imu_poll_calls   = 0;
+static volatile uint64_t s_imu_poll_sum_us  = 0;
+static volatile uint32_t s_imu_poll_max_us  = 0;
+
+void orb_ui_set_imu_poll_enabled(bool enabled)
+{
+    s_imu_poll_enabled = enabled;
+}
+
+void orb_ui_get_imu_poll_stats(bool *enabled, uint32_t *calls, uint32_t *avg_us,
+                               uint32_t *max_us, bool reset)
+{
+    uint32_t c = s_imu_poll_calls;
+    uint64_t s = s_imu_poll_sum_us;
+    uint32_t m = s_imu_poll_max_us;
+    if (enabled) *enabled = s_imu_poll_enabled;
+    if (calls)   *calls   = c;
+    if (avg_us)  *avg_us  = c ? (uint32_t)(s / c) : 0u;
+    if (max_us)  *max_us  = m;
+    if (reset) {
+        s_imu_poll_calls  = 0;
+        s_imu_poll_sum_us = 0;
+        s_imu_poll_max_us = 0;
+    }
+}
 
 typedef enum {
     UI_STATE_HOME = 0,
@@ -112,8 +142,22 @@ bool orb_app_is_back_gesture_enabled(void)
 
 static void update_imu(uint32_t now_ms)
 {
+    if (!s_imu_poll_enabled) {
+        orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
+        return;
+    }
+#ifdef ESP_PLATFORM
+    int64_t t0 = esp_timer_get_time();
+#endif
     orb_imu_data_t sample;
-    if (!orb_platform_imu_read(&sample) || !sample.valid) {
+    bool ok = orb_platform_imu_read(&sample) && sample.valid;
+#ifdef ESP_PLATFORM
+    uint32_t dur = (uint32_t)(esp_timer_get_time() - t0);
+    s_imu_poll_calls++;
+    s_imu_poll_sum_us += dur;
+    if (dur > s_imu_poll_max_us) s_imu_poll_max_us = dur;
+#endif
+    if (!ok) {
         orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
         return;
     }

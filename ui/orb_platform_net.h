@@ -284,6 +284,9 @@ typedef struct {
     uint32_t failed_control;
     uint32_t failed_audio;
     uint32_t dropped_on_close;
+    uint32_t max_tx_ms;
+    uint32_t total_tx_ms;
+    uint32_t max_q_depth;
 } orb_ws_tx_stats_t;
 
 typedef struct {
@@ -343,6 +346,9 @@ uint16_t orb_ws_last_close_code(const orb_ws_t *ws);
 
 /** Snapshot asynchronous TX enqueue / wire-write / drop counters. */
 bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out);
+
+/** Query live Wi-Fi RSSI (dBm) and power-save mode (0=NONE, 1=MIN_MODEM, 2=MAX_MODEM). */
+bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode);
 
 /* ---- Image Transcode Helper (PNG -> Baseline 4:2:0 JPEG in PSRAM) ---- */
 

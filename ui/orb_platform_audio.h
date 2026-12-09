@@ -178,6 +178,25 @@ uint8_t orb_audio_play_get_volume(void);
 /** Returns true when the speaker PA (GPIO46 on firmware) is currently powered on. */
 bool orb_audio_pa_is_enabled(void);
 
+/** Streaming playback telemetry snapshot (for MOSS choppiness & loudness diagnostics). */
+typedef struct {
+    uint32_t buffered_ms;     /**< Current playback ring depth in ms */
+    uint32_t min_buf_ms;      /**< Min ring depth observed while stream active */
+    uint32_t max_buf_ms;      /**< Max ring depth observed */
+    uint32_t underrun_count;  /**< Number of starvation episodes while stream active */
+    uint32_t underrun_ms;     /**< Total ms of zero-fill gaps while stream active */
+    uint16_t pcm_peak;        /**< Peak |sample| (0..32767) sent to DAC */
+    float    pcm_rms_dbfs;    /**< Active playback RMS in dBFS (-96.0 when silent) */
+    uint8_t  vol_pct;         /**< Current user volume 0..100 */
+    uint8_t  es8311_reg32;    /**< Hardware ES8311 DAC volume reg 0x32 (0 on sim) */
+} orb_audio_play_stats_t;
+
+/** Mark whether an active cloud speech response is currently streaming (for exact underrun stats). */
+void orb_audio_play_set_stream_active(bool active);
+
+/** Snapshot playback buffer/underrun/loudness telemetry (optionally resetting window counters). */
+void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset);
+
 /* ---- Bring-Up Diagnostics ---- */
 
 /**

@@ -778,3 +778,23 @@ void orb_net_set_status_cb(orb_net_status_cb_t cb, void *user_data)
     s_status_cb_ud = user_data;
     unlock_state();
 }
+
+bool orb_net_get_wifi_diag(int *out_rssi, int *out_ps_mode)
+{
+    int rssi = -127;
+    int ps_mode = -1;
+    wifi_ap_record_t *ap = (wifi_ap_record_t *)orb_net_calloc(1, sizeof(wifi_ap_record_t));
+    if (ap) {
+        if (esp_wifi_sta_get_ap_info(ap) == ESP_OK) {
+            rssi = (int)ap->rssi;
+        }
+        orb_net_free(ap);
+    }
+    wifi_ps_type_t ps = WIFI_PS_NONE;
+    if (esp_wifi_get_ps(&ps) == ESP_OK) {
+        ps_mode = (int)ps;
+    }
+    if (out_rssi) *out_rssi = rssi;
+    if (out_ps_mode) *out_ps_mode = ps_mode;
+    return (ps_mode >= 0);
+}

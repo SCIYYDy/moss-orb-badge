@@ -7,6 +7,7 @@
 #include "orb_platform_net.h"
 #include "svc_live.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -17,6 +18,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+extern void orb_diag_log_task_cpu(const char *tag);
 static const char *TAG = "orb_moss_live";
 #define MOSS_LOGI(fmt, ...) ESP_LOGI(TAG, fmt, ##__VA_ARGS__)
 #define MOSS_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
@@ -220,6 +222,18 @@ typedef struct {
     char                fb_turn_copy[32];
     char                fb_kind_copy[24];
     orb_moss_emo_eval_t fb_eval;
+
+    /* Low-rate MOSS choppiness & loudness telemetry (kept off worker/WS stacks) */
+    uint64_t               diag_last_log_ms;
+    uint64_t               diag_last_rx_ms;
+    uint32_t               diag_rx_hist[6]; /* <50, 50-100, 100-200, 200-400, 400-800, >=800 ms */
+    uint32_t               diag_rx_max_dt_ms;
+    uint32_t               diag_rx_chunks;
+    uint16_t               diag_rx_peak;
+    double                 diag_rx_sq_sum;
+    uint64_t               diag_rx_samples;
+    orb_audio_play_stats_t diag_play_stats;
+    orb_ws_tx_stats_t      diag_ws_stats;
 } moss_live_scratch_t;
 
 typedef struct {
@@ -2058,6 +2072,10 @@ static void on_live_audio_started(const char *run_id, const char *turn_id,
     snprintf(s_ml.active_turn_id, sizeof(s_ml.active_turn_id), "%s", tid);
     s_ml.active_run_has_audio = true;
     s_ml.run_audio_done = false;
+    if (s_ml.scratch) {
+        s_ml.scratch->diag_last_rx_ms = 0;
+    }
+    orb_audio_play_set_stream_active(true);
     s_ml.run_chunks_rx = 0;
     s_ml.run_chunks_acked = 0;
     if (s_ml.q_head == s_ml.q_tail && s_ml.stage_count == 0 &&
@@ -2203,6 +2221,33 @@ static void on_live_audio_chunk(const svc_live_audio_chunk_t *chunk, void *ud)
     s_ml.run_chunks_rx++;
     s_ml.run_recv_samples += (uint64_t)written_samples;
     if (s_ml.scratch) {
+        /* Downlink WS inter-arrival histogram + raw MOSS PCM peak/RMS measurement */
+        uint64_t rx_now = orb_net_now_ms();
+        if (s_ml.scratch->diag_last_rx_ms > 0 && rx_now >= s_ml.scratch->diag_last_rx_ms) {
+            uint32_t dt = (uint32_t)(rx_now - s_ml.scratch->diag_last_rx_ms);
+            if (dt > s_ml.scratch->diag_rx_max_dt_ms) s_ml.scratch->diag_rx_max_dt_ms = dt;
+            int b = (dt < 50u) ? 0 : (dt < 100u) ? 1 : (dt < 200u) ? 2 :
+                    (dt < 400u) ? 3 : (dt < 800u) ? 4 : 5;
+            s_ml.scratch->diag_rx_hist[b]++;
+        }
+        s_ml.scratch->diag_last_rx_ms = rx_now;
+        s_ml.scratch->diag_rx_chunks++;
+        const int16_t *pcm16 = (const int16_t *)chunk->pcm;
+        size_t n_s = pcm_bytes / sizeof(int16_t);
+        double sq = 0.0;
+        uint16_t pk = s_ml.scratch->diag_rx_peak;
+        for (size_t i = 0; i < n_s; i++) {
+            int32_t v = pcm16[i];
+            int32_t a = v < 0 ? -v : v;
+            if (a > 32767) a = 32767;
+            if ((uint16_t)a > pk) pk = (uint16_t)a;
+            double nf = (double)v / 32768.0;
+            sq += nf * nf;
+        }
+        s_ml.scratch->diag_rx_peak = pk;
+        s_ml.scratch->diag_rx_sq_sum += sq;
+        s_ml.scratch->diag_rx_samples += (uint64_t)n_s;
+
         /* Account strictly by samples actually buffered; never fall back to chunk->duration_ms
          * when staging rejected bytes, and exclude dropped runs from EMA speech-rate learning. */
         uint32_t cum_ms = (uint32_t)((s_ml.run_recv_samples * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
@@ -2248,6 +2293,7 @@ static void on_live_audio_done(const char *run_id, const char *turn_id, void *ud
     if (!is_run_stopped_locked(run_id, turn_id) && !is_run_retired_locked(run_id)) {
         if (!run_id || !run_id[0] || strcmp(s_ml.active_run_id, run_id) == 0) {
             s_ml.run_audio_done = true;
+            orb_audio_play_set_stream_active(false);
         }
         if (s_ml.scratch) {
             orb_moss_align_on_audio_done(&s_ml.scratch->align, run_id);
@@ -2796,6 +2842,78 @@ static void free_session_buffers(void)
     unlock_play();
 }
 
+static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
+{
+    if (!s_ml.scratch) return;
+    moss_live_scratch_t *sc = s_ml.scratch;
+
+    uint32_t hist[6], max_dt, rx_chunks;
+    uint16_t rx_pk;
+    double   rx_sq;
+    uint64_t rx_ns;
+    lock_play();
+    memcpy(hist, sc->diag_rx_hist, sizeof(hist));
+    max_dt    = sc->diag_rx_max_dt_ms;
+    rx_chunks = sc->diag_rx_chunks;
+    rx_pk     = sc->diag_rx_peak;
+    rx_sq     = sc->diag_rx_sq_sum;
+    rx_ns     = sc->diag_rx_samples;
+    if (reset_window) {
+        memset(sc->diag_rx_hist, 0, sizeof(sc->diag_rx_hist));
+        sc->diag_rx_max_dt_ms = 0;
+        sc->diag_rx_chunks    = 0;
+        sc->diag_rx_peak      = 0;
+        sc->diag_rx_sq_sum    = 0.0;
+        sc->diag_rx_samples   = 0;
+    }
+    unlock_play();
+
+    float rx_pk_db  = (rx_pk > 0) ? (float)(20.0 * log10((double)rx_pk / 32768.0)) : -96.0f;
+    float rx_rms_db = (rx_ns > 0 && rx_sq > 0.0)
+                    ? (float)(10.0 * log10(rx_sq / (double)rx_ns))
+                    : -96.0f;
+
+    orb_audio_play_get_stats(&sc->diag_play_stats, reset_window);
+    orb_audio_play_stats_t *ps = &sc->diag_play_stats;
+
+    memset(&sc->diag_ws_stats, 0, sizeof(sc->diag_ws_stats));
+    if (s_ml.live) {
+        (void)svc_live_get_ws_stats(s_ml.live, &sc->diag_ws_stats);
+    }
+    orb_ws_tx_stats_t *ws = &sc->diag_ws_stats;
+
+    int rssi = -127, wifi_ps = -1;
+#ifdef ESP_PLATFORM
+    (void)orb_net_get_wifi_diag(&rssi, &wifi_ps);
+#endif
+
+    lock_uplink();
+    uint64_t ul_drop = s_ml.ul_ready_drop + s_ml.ul_spk_drop;
+    uint32_t ul_gap  = s_ml.ul_spk_max_gap_ms > s_ml.ul_ready_max_gap_ms
+                     ? s_ml.ul_spk_max_gap_ms : s_ml.ul_ready_max_gap_ms;
+    unlock_uplink();
+
+    uint32_t sent_tot = ws->sent_audio + ws->sent_control;
+    uint32_t avg_tx = sent_tot ? (ws->total_tx_ms / sent_tot) : 0u;
+
+    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | ul_drop=%lluB ul_gap=%ums ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u fail=%u)",
+              tag ? tag : "5s", rssi, wifi_ps,
+              (unsigned)rx_chunks,
+              (unsigned)hist[0], (unsigned)hist[1], (unsigned)hist[2],
+              (unsigned)hist[3], (unsigned)hist[4], (unsigned)hist[5],
+              (unsigned)max_dt, (unsigned)rx_pk, rx_pk_db, rx_rms_db,
+              (unsigned)ps->buffered_ms, (unsigned)ps->min_buf_ms, (unsigned)ps->max_buf_ms,
+              (unsigned)ps->underrun_count, (unsigned)ps->underrun_ms,
+              (unsigned)ps->pcm_peak, ps->pcm_rms_dbfs, (unsigned)ps->es8311_reg32, (unsigned)ps->vol_pct,
+              (unsigned long long)ul_drop, (unsigned)ul_gap,
+              (unsigned)sent_tot, (unsigned)avg_tx, (unsigned)ws->max_tx_ms,
+              (unsigned)ws->max_q_depth, (unsigned)ws->rejected_queue_full,
+              (unsigned)(ws->failed_audio + ws->failed_control));
+#ifdef ESP_PLATFORM
+    orb_diag_log_task_cpu(tag ? tag : "moss");
+#endif
+}
+
 static void worker_stop_session(uint32_t ui_gen, bool push_idle)
 {
     uint32_t gen = ui_gen ? ui_gen : s_ml.active_gen;
@@ -2815,6 +2933,7 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
 
     bool had_live = (s_ml.live != NULL);
     if (s_ml.live) {
+        emit_moss_diag_snapshot("stop", true);
         MOSS_LOGI("t=+%ums disconnecting MOSS Live (close 1000)", session_rel_ms());
         svc_live_disconnect(s_ml.live);
         svc_live_destroy(s_ml.live);
@@ -2957,6 +3076,20 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     s_ml.stage_head  = 0;
     s_ml.stage_tail  = 0;
     s_ml.stage_count = 0;
+    if (s_ml.scratch) {
+        s_ml.scratch->diag_last_log_ms  = orb_net_now_ms();
+        s_ml.scratch->diag_last_rx_ms   = 0;
+        memset(s_ml.scratch->diag_rx_hist, 0, sizeof(s_ml.scratch->diag_rx_hist));
+        s_ml.scratch->diag_rx_max_dt_ms = 0;
+        s_ml.scratch->diag_rx_chunks    = 0;
+        s_ml.scratch->diag_rx_peak      = 0;
+        s_ml.scratch->diag_rx_sq_sum    = 0.0;
+        s_ml.scratch->diag_rx_samples   = 0;
+    }
+    orb_audio_play_set_stream_active(false);
+    if (s_ml.scratch) {
+        orb_audio_play_get_stats(&s_ml.scratch->diag_play_stats, true);
+    }
     uint64_t snap = orb_audio_play_flush();
     s_ml.q_head = 0;
     s_ml.q_tail = 0;
@@ -3254,8 +3387,14 @@ static void moss_worker_loop(void)
                 flush_bot_subtitle_publish();
             }
 
-            /* ~25 Hz audio level updates to face mouth & outer listening ring */
+            /* Low-rate 5 s MOSS telemetry (RSSI/PS, WS RX hist, playback buf/underrun, uplink, CPU) */
             uint64_t now = orb_net_now_ms();
+            if (s_ml.scratch && (now - s_ml.scratch->diag_last_log_ms) >= 5000ULL) {
+                s_ml.scratch->diag_last_log_ms = now;
+                emit_moss_diag_snapshot("5s", true);
+            }
+
+            /* ~25 Hz audio level updates to face mouth & outer listening ring */
             if (now - s_ml.last_level_push_ms >= 40) {
                 s_ml.last_level_push_ms = now;
                 float mic_lvl = (muted || !live_ready) ? 0.0f

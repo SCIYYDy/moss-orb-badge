@@ -1327,3 +1327,18 @@ bool orb_audio_selftest(void)
 {
     return sim_audio_selftest_to_wav(NULL);
 }
+
+void orb_audio_play_set_stream_active(bool active)
+{
+    (void)active;
+}
+
+void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pcm_rms_dbfs = -96.0f;
+    out->vol_pct      = orb_audio_play_get_volume();
+    out->buffered_ms  = (uint32_t)((orb_audio_play_get_buffered_samples() * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
+}

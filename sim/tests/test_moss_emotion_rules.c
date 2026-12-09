@@ -165,6 +165,12 @@ uint64_t orb_audio_play_flush(void) { return 0; }
 uint64_t orb_audio_play_get_played_samples(void) { return 0; }
 size_t orb_audio_play_get_buffered_samples(void) { return 0; }
 float orb_audio_play_get_rms(void) { return 0.0f; }
+void orb_audio_play_set_stream_active(bool active) { (void)active; }
+void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (out) memset(out, 0, sizeof(*out));
+}
 
 svc_live_t *svc_live_create(const svc_live_config_t *cfg) { (void)cfg; return NULL; }
 int svc_live_connect(svc_live_t *live) { (void)live; return -1; }
@@ -191,6 +197,13 @@ svc_live_state_t svc_live_get_state(const svc_live_t *live)
 {
     (void)live;
     return SVC_LIVE_STATE_READY;
+}
+
+bool svc_live_get_ws_stats(const svc_live_t *live, orb_ws_tx_stats_t *out)
+{
+    (void)live;
+    if (out) memset(out, 0, sizeof(*out));
+    return false;
 }
 svc_live_emotion_t svc_live_parse_emotion(const char *str)
 {

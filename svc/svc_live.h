@@ -1,5 +1,6 @@
 #pragma once
 
+#include "orb_platform_net.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -202,6 +203,7 @@ uint32_t         svc_live_get_conn_gen(const svc_live_t *live);
 const char      *svc_live_get_session_id(const svc_live_t *live);
 svc_live_emotion_t svc_live_parse_emotion(const char *str);
 const char      *svc_live_emotion_name(svc_live_emotion_t emo);
+bool             svc_live_get_ws_stats(const svc_live_t *live, orb_ws_tx_stats_t *out);
 
 #ifdef __cplusplus
 }

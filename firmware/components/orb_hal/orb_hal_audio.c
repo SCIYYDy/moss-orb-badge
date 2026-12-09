@@ -108,6 +108,18 @@ static float             s_play_rms        = 0.0f;
 static uint8_t           s_volume          = 70;
 static bool              s_pa_enabled      = false;
 
+/* Streaming playback telemetry (protected by s_play_mtx) */
+static bool              s_stream_active    = false;
+static bool              s_stream_had_audio = false;
+static bool              s_in_underrun      = false;
+static uint32_t          s_stat_min_buf_ms  = UINT32_MAX;
+static uint32_t          s_stat_max_buf_ms  = 0;
+static uint32_t          s_stat_underruns   = 0;
+static uint32_t          s_stat_underrun_ms = 0;
+static uint16_t          s_stat_pcm_peak    = 0;
+static double            s_stat_rms_sq_sum  = 0.0;
+static uint32_t          s_stat_rms_frames  = 0;
+
 /* UI feedback SFX buffer (additive mixed with playback stream) */
 static int16_t          *s_sfx_buf         = NULL; /* PSRAM: 8 KB */
 static size_t            s_sfx_pos         = 0;
@@ -208,7 +220,15 @@ static bool render_mixed_frame(int16_t *out_320)
     bool any_stream = false;
     bool any_sfx    = false;
 
+    size_t stream_taken = 0;
     xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+    size_t pre_count = s_play_count;
+    uint32_t pre_ms = (uint32_t)((pre_count * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
+    if (pre_ms > s_stat_max_buf_ms) s_stat_max_buf_ms = pre_ms;
+    if (s_stream_active && s_stream_had_audio && pre_ms < s_stat_min_buf_ms) {
+        s_stat_min_buf_ms = pre_ms;
+    }
+
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
         bool has_stream = (s_play_count > 0);
         bool has_sfx    = (s_sfx_pos < s_sfx_len);
@@ -220,7 +240,9 @@ static bool render_mixed_frame(int16_t *out_320)
             s_play_head = (s_play_head + 1U) % ORB_PLAY_RING_SAMPLES;
             s_play_count--;
             s_played_samples++;
+            stream_taken++;
             any_stream = true;
+            s_stream_had_audio = true;
         }
         if (has_sfx) {
             s_sfx = s_sfx_buf[s_sfx_pos++];
@@ -242,10 +264,38 @@ static bool render_mixed_frame(int16_t *out_320)
         }
         out_320[i] = clamp_i16(mixed);
     }
-    xSemaphoreGive(s_play_mtx);
+
+    if (s_stream_active && s_stream_had_audio) {
+        if (stream_taken < ORB_AUDIO_FRAME_SAMPLES) {
+            uint32_t missing_ms = (uint32_t)(((ORB_AUDIO_FRAME_SAMPLES - stream_taken) * 1000ULL) /
+                                             ORB_AUDIO_SAMPLE_RATE);
+            if (missing_ms == 0) missing_ms = 1;
+            s_stat_underrun_ms += missing_ms;
+            if (!s_in_underrun) {
+                s_in_underrun = true;
+                s_stat_underruns++;
+            }
+        } else {
+            s_in_underrun = false;
+        }
+    } else {
+        s_in_underrun = false;
+    }
 
     bool active = any_stream || any_sfx;
-    s_play_rms = active ? compute_rms_i16(out_320, ORB_AUDIO_FRAME_SAMPLES) : 0.0f;
+    float rms = active ? compute_rms_i16(out_320, ORB_AUDIO_FRAME_SAMPLES) : 0.0f;
+    if (any_stream) {
+        for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
+            int32_t a = out_320[i] < 0 ? -(int32_t)out_320[i] : (int32_t)out_320[i];
+            if (a > 32767) a = 32767;
+            if ((uint16_t)a > s_stat_pcm_peak) s_stat_pcm_peak = (uint16_t)a;
+        }
+        s_stat_rms_sq_sum += (double)rms * (double)rms;
+        s_stat_rms_frames++;
+    }
+    xSemaphoreGive(s_play_mtx);
+
+    s_play_rms = rms;
     return active;
 }
 
@@ -1140,10 +1190,13 @@ uint64_t orb_audio_play_flush(void)
 {
     if (!s_play_mtx) return 0;
     xSemaphoreTake(s_play_mtx, portMAX_DELAY);
-    s_play_head  = 0;
-    s_play_tail  = 0;
-    s_play_count = 0;
-    uint64_t snapshot = s_played_samples;
+    s_play_head        = 0;
+    s_play_tail        = 0;
+    s_play_count       = 0;
+    s_stream_active    = false;
+    s_stream_had_audio = false;
+    s_in_underrun      = false;
+    uint64_t snapshot  = s_played_samples;
     xSemaphoreGive(s_play_mtx);
     s_play_rms = 0.0f;
     return snapshot;
@@ -1215,6 +1268,56 @@ uint8_t orb_audio_play_get_volume(void)
 bool orb_audio_pa_is_enabled(void)
 {
     return s_pa_enabled;
+}
+
+void orb_audio_play_set_stream_active(bool active)
+{
+    if (!s_play_mtx) return;
+    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+    s_stream_active = active;
+    if (!active) {
+        s_stream_had_audio = false;
+        s_in_underrun      = false;
+    }
+    xSemaphoreGive(s_play_mtx);
+}
+
+void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
+{
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pcm_rms_dbfs = -96.0f;
+    out->vol_pct      = s_volume;
+
+    if (s_spk_ctrl_if && s_spk_ctrl_if->read_reg) {
+        int rv = 0;
+        if (s_spk_ctrl_if->read_reg(s_spk_ctrl_if, 0x32, 1, &rv, 1) == 0) {
+            out->es8311_reg32 = (uint8_t)(rv & 0xFF);
+        }
+    }
+
+    if (!s_play_mtx) return;
+    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+    out->buffered_ms    = (uint32_t)((s_play_count * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
+    out->min_buf_ms     = (s_stat_min_buf_ms == UINT32_MAX) ? out->buffered_ms : s_stat_min_buf_ms;
+    out->max_buf_ms     = s_stat_max_buf_ms;
+    out->underrun_count = s_stat_underruns;
+    out->underrun_ms    = s_stat_underrun_ms;
+    out->pcm_peak       = s_stat_pcm_peak;
+    if (s_stat_rms_frames > 0) {
+        double mean_rms = sqrt(s_stat_rms_sq_sum / (double)s_stat_rms_frames);
+        out->pcm_rms_dbfs = (mean_rms > 1e-5) ? (float)(20.0 * log10(mean_rms)) : -96.0f;
+    }
+    if (reset) {
+        s_stat_min_buf_ms  = UINT32_MAX;
+        s_stat_max_buf_ms  = 0;
+        s_stat_underruns   = 0;
+        s_stat_underrun_ms = 0;
+        s_stat_pcm_peak    = 0;
+        s_stat_rms_sq_sum  = 0.0;
+        s_stat_rms_frames  = 0;
+    }
+    xSemaphoreGive(s_play_mtx);
 }
 
 void orb_hal_audio_force_pa_off(void)
