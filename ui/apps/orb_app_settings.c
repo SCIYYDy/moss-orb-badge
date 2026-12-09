@@ -119,6 +119,8 @@ typedef struct {
     lv_obj_t *vol_sub_lbl;
     lv_obj_t *vol_minus_btn;
     lv_obj_t *vol_plus_btn;
+    uint8_t   vol_drag_step;
+    uint32_t  vol_last_tick_ms;
 
     lv_obj_t *sound_rows[2];
     lv_obj_t *sound_dots[2];
@@ -829,21 +831,34 @@ static void brightness_arc_event_cb(lv_event_t *e)
     }
 }
 
-static void apply_volume_from_ui(uint8_t new_vol, bool play_preview)
-{
-    uint8_t applied = orb_volume_set(new_vol);
-    if (s_st.vol_arc) {
-        lv_arc_set_value(s_st.vol_arc, (int32_t)applied);
-    }
-    refresh_subpage_dynamic();
-    refresh_list_values();
+#define ORB_VOL_PREVIEW_THROTTLE_MS 120u
 
+static void play_volume_preview_tick(bool throttled)
+{
+    uint32_t now = orb_platform_uptime_ms();
+    if (throttled && s_st.vol_last_tick_ms != 0u &&
+        (now - s_st.vol_last_tick_ms) < ORB_VOL_PREVIEW_THROTTLE_MS) {
+        return;
+    }
+    s_st.vol_last_tick_ms = now;
     /*
      * Always play a short preview tick on volume changes (when volume > 0), even if the
      * ambient UI click toggle ("提示音") is off, so the user hears the actual speaker loudness.
      */
+    orb_platform_play_sound(ORB_SOUND_TICK);
+}
+
+static void apply_volume_from_ui(uint8_t new_vol, bool play_preview, bool throttled_preview)
+{
+    uint8_t applied = orb_volume_set(new_vol);
+    if (s_st.vol_arc && !s_st.arc_dragging) {
+        lv_arc_set_value(s_st.vol_arc, (int32_t)(applied / ORB_VOLUME_STEP));
+    }
+    refresh_subpage_dynamic();
+    refresh_list_values();
+
     if (play_preview && applied > 0u) {
-        orb_platform_play_sound(ORB_SOUND_TICK);
+        play_volume_preview_tick(throttled_preview);
     }
 }
 
@@ -852,35 +867,45 @@ static void volume_step_btn_cb(lv_event_t *e)
     int delta = (int)(intptr_t)lv_event_get_user_data(e);
     uint8_t prev = orb_volume_get();
     uint8_t next = orb_volume_step(delta);
-    apply_volume_from_ui(next, (next > 0u) || (next != prev));
+    s_st.vol_drag_step = next;
+    apply_volume_from_ui(next, (next > 0u) || (next != prev), false);
 }
 
 static void volume_arc_event_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
     if (code == LV_EVENT_PRESSED) {
-        s_st.arc_dragging = true;
+        s_st.arc_dragging  = true;
+        s_st.vol_drag_step = orb_volume_get();
+        return;
+    }
+    if (code == LV_EVENT_VALUE_CHANGED && s_st.vol_arc) {
+        int32_t step = lv_arc_get_value(s_st.vol_arc);
+        if (step < 0) step = 0;
+        if (step > (int32_t)(ORB_VOLUME_MAX / ORB_VOLUME_STEP)) {
+            step = (int32_t)(ORB_VOLUME_MAX / ORB_VOLUME_STEP);
+        }
+        uint8_t snapped = (uint8_t)(step * (int32_t)ORB_VOLUME_STEP);
+        if (snapped != s_st.vol_drag_step) {
+            s_st.vol_drag_step = snapped;
+            apply_volume_from_ui(snapped, true, true);
+        }
         return;
     }
     if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
         s_st.arc_dragging = false;
         if (s_st.vol_arc) {
-            int32_t raw = lv_arc_get_value(s_st.vol_arc);
-            int32_t snapped = ((raw + 5) / 10) * 10;
-            if (snapped < 0) snapped = 0;
-            if (snapped > 100) snapped = 100;
-            apply_volume_from_ui((uint8_t)snapped, true);
+            int32_t step = lv_arc_get_value(s_st.vol_arc);
+            if (step < 0) step = 0;
+            if (step > (int32_t)(ORB_VOLUME_MAX / ORB_VOLUME_STEP)) {
+                step = (int32_t)(ORB_VOLUME_MAX / ORB_VOLUME_STEP);
+            }
+            uint8_t snapped = (uint8_t)(step * (int32_t)ORB_VOLUME_STEP);
+            bool changed = (snapped != s_st.vol_drag_step);
+            s_st.vol_drag_step = snapped;
+            apply_volume_from_ui(snapped, changed, true);
         }
         return;
-    }
-    if (code == LV_EVENT_VALUE_CHANGED && s_st.vol_arc) {
-        int32_t raw = lv_arc_get_value(s_st.vol_arc);
-        int32_t snapped = ((raw + 5) / 10) * 10;
-        if (snapped < 0) snapped = 0;
-        if (snapped > 100) snapped = 100;
-        if ((uint8_t)snapped != orb_volume_get()) {
-            apply_volume_from_ui((uint8_t)snapped, true);
-        }
     }
 }
 
@@ -1522,7 +1547,7 @@ static void build_sub_brightness(lv_obj_t *root)
 }
 
 static lv_obj_t *create_round_step_btn(lv_obj_t *parent, int32_t x, int32_t y,
-                                       const char *sym, int delta)
+                                       bool is_plus, int delta)
 {
     lv_obj_t *btn = lv_obj_create(parent);
     orb_theme_style_clean(btn);
@@ -1537,11 +1562,26 @@ static lv_obj_t *create_round_step_btn(lv_obj_t *parent, int32_t x, int32_t y,
     lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(btn, volume_step_btn_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)delta);
 
-    lv_obj_t *lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, sym);
-    lv_obj_set_style_text_font(lbl, ORB_FONT_TITLE, 0);
-    lv_obj_set_style_text_color(lbl, orb_color_hex(0xFFFFFF), 0);
-    lv_obj_center(lbl);
+    /* Crisp geometric bars so minus and plus have identical stroke weight and arm span */
+    lv_obj_t *hbar = lv_obj_create(btn);
+    orb_theme_style_clean(hbar);
+    lv_obj_set_size(hbar, 22, 4);
+    lv_obj_set_style_radius(hbar, 2, 0);
+    lv_obj_set_style_bg_color(hbar, orb_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_bg_opa(hbar, LV_OPA_COVER, 0);
+    lv_obj_remove_flag(hbar, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_center(hbar);
+
+    if (is_plus) {
+        lv_obj_t *vbar = lv_obj_create(btn);
+        orb_theme_style_clean(vbar);
+        lv_obj_set_size(vbar, 4, 22);
+        lv_obj_set_style_radius(vbar, 2, 0);
+        lv_obj_set_style_bg_color(vbar, orb_color_hex(0xFFFFFF), 0);
+        lv_obj_set_style_bg_opa(vbar, LV_OPA_COVER, 0);
+        lv_obj_remove_flag(vbar, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_center(vbar);
+    }
     return btn;
 }
 
@@ -1550,18 +1590,22 @@ static void build_sub_volume(lv_obj_t *root)
     create_top_pill(root, "音量", SET_CYAN_HEX, 114);
 
     uint8_t cur = orb_volume_get();
+    s_st.vol_drag_step = cur;
 
     s_st.vol_arc = lv_arc_create(root);
     orb_theme_style_clean(s_st.vol_arc);
     lv_obj_set_size(s_st.vol_arc, 252, 252);
     lv_obj_set_pos(s_st.vol_arc, (ORB_SCREEN_W - 252) / 2, 82);
     lv_arc_set_bg_angles(s_st.vol_arc, 150, 30);
-    lv_arc_set_range(s_st.vol_arc, ORB_VOLUME_MIN, ORB_VOLUME_MAX);
-    lv_arc_set_value(s_st.vol_arc, cur);
-    lv_obj_set_style_arc_width(s_st.vol_arc, 16, LV_PART_MAIN);
+    /* 0..10 native steps = 0%..100% in 10% increments, so dragging snaps cleanly per notch */
+    lv_arc_set_range(s_st.vol_arc, 0, (int32_t)(ORB_VOLUME_MAX / ORB_VOLUME_STEP));
+    lv_arc_set_change_rate(s_st.vol_arc, 3600);
+    lv_arc_set_value(s_st.vol_arc, (int32_t)(cur / ORB_VOLUME_STEP));
+    lv_obj_set_ext_click_area(s_st.vol_arc, 16);
+    lv_obj_set_style_arc_width(s_st.vol_arc, 18, LV_PART_MAIN);
     lv_obj_set_style_arc_color(s_st.vol_arc, orb_color_hex(0x1D222C), LV_PART_MAIN);
     lv_obj_set_style_arc_rounded(s_st.vol_arc, true, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_st.vol_arc, 16, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_width(s_st.vol_arc, 18, LV_PART_INDICATOR);
     lv_obj_set_style_arc_color(s_st.vol_arc, orb_color_hex(SET_CYAN_HEX), LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(s_st.vol_arc, true, LV_PART_INDICATOR);
     lv_obj_set_style_bg_color(s_st.vol_arc, orb_color_hex(0xFFFFFF), LV_PART_KNOB);
@@ -1586,10 +1630,10 @@ static void build_sub_volume(lv_obj_t *root)
     lv_obj_set_style_text_align(s_st.vol_sub_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_pos(s_st.vol_sub_lbl, (ORB_SCREEN_W - 180) / 2, 248);
 
-    s_st.vol_minus_btn = create_round_step_btn(root, 126, 312, "-", -(int)ORB_VOLUME_STEP);
-    s_st.vol_plus_btn  = create_round_step_btn(root, 272, 312, "+",  (int)ORB_VOLUME_STEP);
+    s_st.vol_minus_btn = create_round_step_btn(root, 126, 312, false, -(int)ORB_VOLUME_STEP);
+    s_st.vol_plus_btn  = create_round_step_btn(root, 272, 312, true,   (int)ORB_VOLUME_STEP);
 
-    create_bottom_hint(root, "点击 -/+ · 右滑返回");
+    create_bottom_hint(root, "拖动圆弧或 -/+ · 右滑返回");
 }
 
 static void build_sub_sound(lv_obj_t *root)
@@ -1922,7 +1966,7 @@ static void refresh_subpage_dynamic(void)
     } else if (s_st.page == ORB_SETTINGS_PAGE_VOLUME) {
         uint8_t cur = orb_volume_get();
         if (s_st.vol_arc && !s_st.arc_dragging) {
-            lv_arc_set_value(s_st.vol_arc, (int32_t)cur);
+            lv_arc_set_value(s_st.vol_arc, (int32_t)(cur / ORB_VOLUME_STEP));
         }
         if (s_st.vol_val_lbl) {
             char buf[16];
