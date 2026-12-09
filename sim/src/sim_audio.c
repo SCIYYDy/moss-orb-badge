@@ -403,7 +403,13 @@ static void render_mixed_16k_locked(int16_t *out, size_t n)
 {
     bool any_stream = false;
     bool any_sfx    = false;
-    float vol_scale = (float)s_volume / 100.0f;
+    float vol_scale = 0.0f;
+    if (s_volume > 0) {
+        /* Match firmware ES8311 perceptual dB curve (-30.4 dB @ 10% -> 0 dB @ 100%) */
+        float db = -30.4f + ((float)((int)s_volume - 10) * 30.4f / 90.0f);
+        if (db > 0.0f) db = 0.0f;
+        vol_scale = powf(10.0f, db / 20.0f);
+    }
 
     for (size_t i = 0; i < n; i++) {
         bool has_stream = (s_play_count > 0);

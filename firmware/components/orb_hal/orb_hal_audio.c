@@ -269,6 +269,19 @@ static void audio_play_task(void *arg)
 
         bool active = render_mixed_frame(frame);
         if (active) {
+            if (s_volume == 0) {
+                /* Master volume muted (0%): keep PA OFF & output silence while preserving 20 ms pacing */
+                pa_set(false);
+                idle_frames = 0;
+                s_play_rms = 0.0f;
+                memset(frame, 0, ORB_AUDIO_FRAME_BYTES);
+                if (s_spk_dev) {
+                    esp_codec_dev_write(s_spk_dev, frame, (int)ORB_AUDIO_FRAME_BYTES);
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(ORB_AUDIO_FRAME_MS));
+                }
+                continue;
+            }
             if (!s_pa_enabled) {
                 /* Ramp-in first 32 samples (2 ms) to avoid speaker turn-on pop */
                 for (size_t i = 0; i < 32 && i < ORB_AUDIO_FRAME_SAMPLES; i++) {
@@ -514,6 +527,27 @@ static esp_err_t init_codecs(void)
     }
 
     if (s_spk_dev) {
+        /*
+         * Install a smooth, clip-free ES8311 DAC volume curve:
+         * With pa_voltage=5.0V / dac_voltage=3.3V (hw_gain = -3.61 dB),
+         * es8311_set_vol subtracts hw_gain (+3.61 dB), so mapping:
+         *   vol=0   -> -96.0 dB (hardware mute + PA off)
+         *   vol=10  -> -34.0 dB (DAC -30.4 dB: quiet but clearly audible)
+         *   vol=70  -> -13.7 dB (DAC -10.1 dB: comfortable desktop default)
+         *   vol=100 ->  -3.6 dB (DAC   0.0 dB / reg 0xBF: full clean unclipped output)
+         * gives an even ~3.38 dB per 10% step across 10..100 without digital clipping.
+         */
+        static const esp_codec_dev_vol_map_t k_es8311_vol_map[3] = {
+            { .vol = 0,   .db_value = -96.0f },
+            { .vol = 10,  .db_value = -34.0f },
+            { .vol = 100, .db_value =  -3.6f },
+        };
+        esp_codec_dev_vol_curve_t curve = {
+            .vol_map = (esp_codec_dev_vol_map_t *)k_es8311_vol_map,
+            .count   = 3,
+        };
+        (void)esp_codec_dev_set_vol_curve(s_spk_dev, &curve);
+
         esp_codec_dev_sample_info_t tx_fs = {
             .bits_per_sample = ORB_AUDIO_BITS_PER_SAMPLE,
             .channel         = 1,
@@ -523,6 +557,7 @@ static esp_err_t init_codecs(void)
         };
         if (esp_codec_dev_open(s_spk_dev, &tx_fs) == ESP_CODEC_DEV_OK) {
             esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
+            esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
         } else {
             ESP_LOGW(TAG, "ES8311 open failed");
         }
@@ -1154,6 +1189,10 @@ void orb_audio_play_set_volume(uint8_t percent)
     s_volume = percent;
     if (s_spk_dev) {
         esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
+        esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
+    }
+    if (s_volume == 0) {
+        pa_set(false);
     }
 }
 

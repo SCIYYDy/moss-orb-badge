@@ -4,6 +4,7 @@
 #include "orb_imu_filter.h"
 #include "orb_launcher.h"
 #include "orb_theme.h"
+#include "orb_volume.h"
 #include "orb_orb_art.h"
 #include "orb_platform.h"
 #include "orb_power.h"
@@ -542,6 +543,7 @@ bool orb_ui_init(void)
     }
 
     orb_feedback_init();
+    orb_volume_init();
     orb_apps_register_all();
 
     s_ui.root_scr = lv_screen_active();

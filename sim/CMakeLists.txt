@@ -492,3 +492,21 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Persistent volume settings unit tests
+add_executable(test_volume
+    tests/test_volume.c
+    ../ui/orb_volume.c
+)
+target_include_directories(test_volume PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_volume PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME volume COMMAND test_volume WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    volume
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

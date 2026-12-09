@@ -1,6 +1,7 @@
 set(ORB_UI_SRCS
     "orb_theme.c"
     "orb_feedback.c"
+    "orb_volume.c"
     "orb_orb_art.c"
     "orb_launcher.c"
     "orb_imu_filter.c"
