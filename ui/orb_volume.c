@@ -1,6 +1,8 @@
 #include "orb_volume.h"
 #include "orb_platform.h"
 #include "orb_platform_audio.h"
+#include <math.h>
+#include <string.h>
 
 static uint8_t s_vol           = ORB_VOLUME_DEFAULT;
 static int16_t s_persisted_vol = -1;
@@ -86,6 +88,76 @@ bool orb_volume_reset(void)
     }
     int32_t dummy = 0;
     return orb_platform_kv_get_i32_ex(ORB_VOLUME_KV_KEY, &dummy) == ORB_KV_NOT_FOUND;
+}
+
+void orb_voice_dsp_reset(orb_voice_dsp_t *dsp)
+{
+    if (!dsp) return;
+    memset(dsp, 0, sizeof(*dsp));
+}
+
+int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample)
+{
+    if (!dsp) {
+        return orb_volume_boost_voice_sample(sample);
+    }
+
+    /* 1. 2nd-order Butterworth HPF @ 350 Hz (fs=16 kHz, Q=0.7071): cuts sub-350 Hz buzz */
+    static const float k_hpf_b0 =  0.9073752f;
+    static const float k_hpf_b1 = -1.8147504f;
+    static const float k_hpf_b2 =  0.9073752f;
+    static const float k_hpf_a1 = -1.8061527f;
+    static const float k_hpf_a2 =  0.8233481f;
+
+    /* 2. 2nd-order Peaking Presence EQ @ 2500 Hz (+5.0 dB, Q=0.8, fs=16 kHz) */
+    static const float k_pk_b0  =  1.2182438f;
+    static const float k_pk_b1  = -0.7995563f;
+    static const float k_pk_b2  =  0.2209194f;
+    static const float k_pk_a1  = -0.7995563f;
+    static const float k_pk_a2  =  0.4391633f;
+
+    /* 3. Fast-attack (4 ms) / smooth-release (100 ms) 4:1 speech DRC */
+    static const float k_env_att     = 0.9844964f; /* exp(-1 / (0.004 * 16000)) */
+    static const float k_env_rel     = 0.9993752f; /* exp(-1 / (0.100 * 16000)) */
+    static const float k_drc_thresh  = 4125.0f;    /* -18.0 dBFS peak envelope */
+    static const float k_noise_floor = 164.0f;     /* -46.0 dBFS silence gate */
+    static const float k_makeup      = 6.3095734f; /* +16.0 dB */
+    static const float k_inv_makeup  = 0.1584893f; /* 1 / k_makeup */
+
+    float xf = (float)sample;
+    float yh = k_hpf_b0 * xf + dsp->hpf_z1;
+    dsp->hpf_z1 = k_hpf_b1 * xf - k_hpf_a1 * yh + dsp->hpf_z2;
+    dsp->hpf_z2 = k_hpf_b2 * xf - k_hpf_a2 * yh;
+
+    float yp = k_pk_b0 * yh + dsp->pk_z1;
+    dsp->pk_z1 = k_pk_b1 * yh - k_pk_a1 * yp + dsp->pk_z2;
+    dsp->pk_z2 = k_pk_b2 * yh - k_pk_a2 * yp;
+
+    float ax = (yp < 0.0f) ? -yp : yp;
+    float env = dsp->env;
+    env = (ax > env) ? (k_env_att * env + (1.0f - k_env_att) * ax)
+                     : (k_env_rel * env + (1.0f - k_env_rel) * ax);
+    dsp->env = env;
+
+    float gain;
+    if (env > k_drc_thresh) {
+        /* Exact 4:1 compression ratio: gain = makeup * (thresh / env)^(3/4) */
+        float r = k_drc_thresh / env;
+        float sr = sqrtf(r);
+        gain = k_makeup * sqrtf(r * sr);
+    } else if (env < k_noise_floor) {
+        /* Smoothly taper makeup toward unity in silence to avoid lifting noise floor */
+        float t = env / k_noise_floor;
+        gain = 1.0f + (k_makeup - 1.0f) * t;
+        (void)k_inv_makeup;
+    } else {
+        gain = k_makeup;
+    }
+
+    float y = yp * gain;
+    if (y > 200000.0f)  y = 200000.0f;
+    if (y < -200000.0f) y = -200000.0f;
+    return (int32_t)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
 }
 
 int32_t orb_volume_boost_voice_sample(int16_t sample)

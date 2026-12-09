@@ -133,6 +133,7 @@ static uint32_t          s_stat_rms_frames  = 0;
 static int16_t          *s_sfx_buf         = NULL; /* PSRAM: 8 KB */
 static size_t            s_sfx_pos         = 0;
 static size_t            s_sfx_len         = 0;
+static orb_voice_dsp_t   s_voice_dsp;
 static TaskHandle_t      s_play_task       = NULL;
 
 /* Microphone / AFE capture state */
@@ -265,7 +266,7 @@ static bool render_mixed_frame(int16_t *out_320)
         int32_t s_sfx    = 0;
 
         if (has_stream) {
-            s_stream = orb_volume_boost_voice_sample(s_play_ring[s_play_head]);
+            s_stream = orb_voice_dsp_process(&s_voice_dsp, s_play_ring[s_play_head]);
             s_play_head = (s_play_head + 1U) % ORB_PLAY_RING_SAMPLES;
             s_play_count--;
             s_played_samples++;
@@ -592,8 +593,13 @@ static esp_err_t init_codecs(void)
             .digital_mic = false,
             .invert_mclk = false,
             .invert_sclk = false,
+            /*
+             * Waveshare 1.75C schematic (ESP32-S3-Touch-AMOLED-1.75.pdf): NS4150B U7
+             * pin 6 (VDD) is tied to VCC3V3 (3.3 V), matching ES8311 AVDD = A3V3 = 3.3 V
+             * (hw_gain = 0 dB).
+             */
             .hw_gain = {
-                .pa_voltage        = 5.0f,
+                .pa_voltage        = 3.3f,
                 .codec_dac_voltage = 3.3f,
             },
         };
@@ -641,23 +647,22 @@ static esp_err_t init_codecs(void)
 
     if (s_spk_dev) {
         /*
-         * Two-stage high-loudness clip-free ES8311 DAC volume curve:
-         * Pre-DAC voice stream receives +8.0 dB makeup gain and a smooth C1 soft
-         * limiter strictly capped below -6.02 dBFS (16384), so ES8311 DAC digital
-         * gain can safely reach +6.0 dB (REG32 = 0xCB) at vol=100% with zero
-         * digital DAC clipping (+14.0 dB total voice boost over MOSS -25 dBFS PCM).
-         * With pa_voltage=5.0V / dac_voltage=3.3V (hw_gain = -3.61 dB),
-         * es8311_set_vol subtracts hw_gain (+3.61 dB), so mapping:
+         * Clip-free high-loudness ES8311 DAC volume curve (hw_gain = 0 dB since
+         * NS4150B VDD = VCC3V3 = 3.3 V == ES8311 AVDD = 3.3 V):
+         * Pre-DAC voice stream runs through Voice EQ (350 Hz HPF + 2.5 kHz +5 dB)
+         * + 4:1 speech DRC (~-12 dBFS active RMS) + C1 soft limiter strictly < -6.02 dBFS
+         * (16384), so ES8311 DAC digital gain safely reaches +6.0 dB (REG32 = 0xCB)
+         * at vol=100% with zero digital DAC clipping:
          *   vol=0   -> -96.0 dB (hardware mute + PA off)
-         *   vol=10  -> -26.4 dB (DAC -22.8 dB / reg 0x91: gentle quiet level)
-         *   vol=70  ->  -7.2 dB (DAC  -3.6 dB / reg 0xB8: crisp desktop default)
-         *   vol=100 ->  +2.4 dB (DAC  +6.0 dB / reg 0xCB: max clean speaker ceiling)
-         * gives an even 3.20 dB per 10% step across 10..100 without clipping.
+         *   vol=10  -> -22.8 dB (DAC reg 0x91: gentle quiet level)
+         *   vol=70  ->  -3.6 dB (DAC reg 0xB8: crisp desktop default)
+         *   vol=100 ->  +6.0 dB (DAC reg 0xCB: max clean speaker ceiling)
+         * Even 3.20 dB per 10% step across 10..100 without clipping.
          */
         static const esp_codec_dev_vol_map_t k_es8311_vol_map[3] = {
             { .vol = 0,   .db_value = -96.0f },
-            { .vol = 10,  .db_value = -26.4f },
-            { .vol = 100, .db_value =   2.4f },
+            { .vol = 10,  .db_value = -22.8f },
+            { .vol = 100, .db_value =   6.0f },
         };
         esp_codec_dev_vol_curve_t curve = {
             .vol_map = (esp_codec_dev_vol_map_t *)k_es8311_vol_map,
@@ -1254,6 +1259,7 @@ uint64_t orb_audio_play_flush(void)
     s_stream_had_audio = false;
     s_jbuf_buffering   = false;
     s_in_underrun      = false;
+    orb_voice_dsp_reset(&s_voice_dsp);
     uint64_t snapshot  = s_played_samples;
     xSemaphoreGive(s_play_mtx);
     s_play_rms = 0.0f;
@@ -1340,6 +1346,7 @@ void orb_audio_play_set_stream_active(bool active)
         s_jbuf_buffering      = true;
         s_jbuf_target_samples = ORB_JBUF_PREBUF_SAMPLES;
         s_jbuf_enter_ms       = orb_platform_uptime_ms();
+        orb_voice_dsp_reset(&s_voice_dsp);
     } else {
         s_jbuf_buffering   = false;
         s_stream_had_audio = false;

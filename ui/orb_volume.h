@@ -53,17 +53,41 @@ uint8_t orb_volume_step(int delta);
 bool orb_volume_reset(void);
 
 /*
- * Two-stage clip-free speaker loudness constants (calibrated to Waveshare 1.75C
- * ES8311 + NS4150B + 8-ohm small-cavity speaker and MOSS -25 dBFS downlink speech):
- *   1. Voice stream makeup gain: +8.0 dB (2.512x linear)
- *   2. Smooth C1 soft limiter: transparent below knee -10.0 dBFS (10362),
+ * Clip-free small-cavity speaker loudness DSP constants (calibrated to Waveshare 1.75C
+ * ES8311 AVDD=3.3V + NS4150B VDD=VCC3V3=3.3V, R26=R28=150k -> Av=1.6 V/V + 1511 8-ohm
+ * micro-speaker and MOSS -25 dBFS downlink speech):
+ *   1. Voice EQ (16 kHz): 2nd-order Butterworth HPF @ 350 Hz (eliminates sub-350 Hz
+ *      cavity buzz/excursion) + 2nd-order peaking presence boost +5.0 dB @ 2500 Hz (Q=0.8)
+ *   2. Fast-attack / smooth-release 4:1 speech DRC (+16.0 dB makeup, -18 dBFS threshold,
+ *      -46 dBFS noise-floor gate) lifting active MOSS speech RMS from -25 dBFS -> ~-12 dBFS
+ *   3. Smooth C1 soft limiter: transparent below knee -8.5 dBFS (12288),
  *      asymptotically bounded strictly below -6.02 dBFS (16384)
- *   3. ES8311 DAC digital gain at vol=100%: +6.0 dB (REG32 = 0xCB)
- *   -> Total +14.0 dB voice loudness while keeping ES8311 internal DAC <= 0.0 dBFS.
+ *   4. ES8311 DAC digital gain at vol=100%: +6.0 dB (REG32 = 0xCB)
+ *   -> Keeps ES8311 internal DAC <= 0.0 dBFS with zero digital clipping while tripling
+ *      continuous speech power (~100 mW vs ~30 mW) and boosting 1.5-4 kHz vocal clarity.
  */
-#define ORB_VOLUME_VOICE_MAKEUP_MILLE  2512  /* +8.0 dB (10^(8/20) * 1000) */
-#define ORB_VOLUME_LIMITER_KNEE        10362 /* -10.0 dBFS linear passband */
+#define ORB_VOLUME_VOICE_MAKEUP_MILLE  2512  /* Legacy +8.0 dB helper (10^(8/20) * 1000) */
+#define ORB_VOLUME_LIMITER_KNEE        12288 /* -8.5 dBFS linear passband */
 #define ORB_VOLUME_LIMITER_CEILING     16384 /* -6.02 dBFS strict asymptotic ceiling */
+
+/** Stateful 16 kHz mono voice EQ + 4:1 DRC processor (20 bytes, no heap). */
+typedef struct {
+    float hpf_z1;
+    float hpf_z2;
+    float pk_z1;
+    float pk_z2;
+    float env;
+} orb_voice_dsp_t;
+
+/** Zero filter & compressor envelope state (call at stream start / flush). */
+void orb_voice_dsp_reset(orb_voice_dsp_t *dsp);
+
+/**
+ * Process one 16 kHz mono voice sample through HPF(350 Hz) -> Presence(+5 dB @ 2.5 kHz)
+ * -> 4:1 speech DRC (+16 dB makeup, -18 dBFS threshold, -46 dBFS floor gate).
+ * Feed result into mixer + orb_volume_soft_limit_i16().
+ */
+int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample);
 
 /** Apply +8.0 dB voice makeup gain prior to mixing and soft limiting. */
 int32_t orb_volume_boost_voice_sample(int16_t sample);

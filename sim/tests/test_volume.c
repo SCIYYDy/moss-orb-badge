@@ -1,6 +1,7 @@
 #include "orb_volume.h"
 #include "orb_platform.h"
 #include "orb_platform_audio.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -182,12 +183,83 @@ static void test_voice_makeup_and_soft_limiter(void)
     }
 }
 
+static double measure_tone_rms(orb_voice_dsp_t *dsp, double freq_hz, double amp, int samples)
+{
+    orb_voice_dsp_reset(dsp);
+    double sq = 0.0;
+    int skip = samples / 4;
+    for (int i = 0; i < samples; i++) {
+        double s = amp * sin(2.0 * 3.14159265358979323846 * freq_hz * (double)i / 16000.0);
+        int16_t in = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+        int16_t out = orb_volume_soft_limit_i16(orb_voice_dsp_process(dsp, in));
+        if (i >= skip) {
+            sq += (double)out * (double)out;
+        }
+    }
+    return sqrt(sq / (double)(samples - skip));
+}
+
+static void test_voice_eq_drc_and_buzz_rejection(void)
+{
+    orb_voice_dsp_t dsp;
+
+    /* 1. Frequency shaping at low linear level (-30 dBFS = 1000 amp):
+     *    350 Hz HPF attenuates 150 Hz cavity buzz while +5 dB @ 2.5 kHz boosts presence. */
+    double rms_150  = measure_tone_rms(&dsp, 150.0,  600.0, 3200);
+    double rms_2500 = measure_tone_rms(&dsp, 2500.0, 600.0, 3200);
+    double ratio_db = 20.0 * log10((rms_2500 + 1e-6) / (rms_150 + 1e-6));
+    CHECK(ratio_db > 14.0, "2.5 kHz presence must be >14 dB stronger than 150 Hz low-freq buzz");
+
+    /* 2. Synthetic MOSS-like speech (~-25 dBFS active RMS) lifted toward -12 dBFS with zero clip */
+    orb_voice_dsp_reset(&dsp);
+    double in_sq = 0.0, out_sq = 0.0;
+    int active_n = 0;
+    int32_t out_pk = 0;
+    for (int i = 0; i < 32000; i++) {
+        double t = (double)i / 16000.0;
+        double syl = sin(2.0 * 3.14159265358979323846 * 2.2 * t);
+        if (syl < 0.0) syl = 0.0;
+        double x = 0.45 * sin(2.0 * 3.14159265358979323846 * 180.0 * t)
+                 + 0.55 * sin(2.0 * 3.14159265358979323846 * 550.0 * t + 0.3)
+                 + 0.30 * sin(2.0 * 3.14159265358979323846 * 1800.0 * t + 1.1)
+                 + 0.20 * sin(2.0 * 3.14159265358979323846 * 3000.0 * t + 2.0);
+        double v = x * syl * 4600.0;
+        int16_t in = (int16_t)v;
+        int16_t out = orb_volume_soft_limit_i16(orb_voice_dsp_process(&dsp, in));
+        int32_t a = out < 0 ? -(int32_t)out : (int32_t)out;
+        if (a > out_pk) out_pk = a;
+        if (syl > 0.25) {
+            in_sq  += (double)in * (double)in;
+            out_sq += (double)out * (double)out;
+            active_n++;
+        }
+    }
+    double in_db  = 20.0 * log10(sqrt(in_sq / active_n) / 32768.0);
+    double out_db = 20.0 * log10(sqrt(out_sq / active_n) / 32768.0);
+    CHECK(in_db > -27.0 && in_db < -22.0, "synthetic speech input around -25 dBFS");
+    CHECK(out_db > -13.5 && out_db < -9.5, "EQ+DRC lifts speech active RMS toward -12 dBFS");
+    CHECK(out_pk > 14000 && out_pk < ORB_VOLUME_LIMITER_CEILING,
+          "peaks stay strictly below -6.02 dBFS soft-limiter ceiling");
+
+    /* 3. Silence / low floor noise (-60 dBFS) must NOT be amplified into loud hiss */
+    orb_voice_dsp_reset(&dsp);
+    int32_t floor_pk = 0;
+    for (int i = 0; i < 4000; i++) {
+        int16_t in = (int16_t)(((i * 37) % 61) - 30);
+        int16_t out = orb_volume_soft_limit_i16(orb_voice_dsp_process(&dsp, in));
+        int32_t a = out < 0 ? -(int32_t)out : (int32_t)out;
+        if (a > floor_pk) floor_pk = a;
+    }
+    CHECK(floor_pk < 250, "noise floor gate keeps silence quiet (<250 peak)");
+}
+
 int main(void)
 {
     test_default_boot_and_persistence();
     test_step_clamping_mute_and_reset();
     test_deferred_commit_during_drag();
     test_voice_makeup_and_soft_limiter();
+    test_voice_eq_drc_and_buzz_rejection();
 
     if (s_fail == 0) {
         printf("ALL test_volume tests PASSED.\n");
