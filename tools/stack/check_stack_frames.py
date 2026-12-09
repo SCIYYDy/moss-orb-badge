@@ -724,14 +724,16 @@ def _find_desync_resync_target(
     if not branch_targets:
         return None
 
+    earliest_hit = min(hit_addrs)
+    best: tuple[int, int] | None = None
     for insn in insns:
         if not _UNCOND_TERM_RE.match(insn.text):
             continue
         gap_start = insn.addr + insn.byte_len
         if gap_start < min_gap_start:
             continue
-        if not any(h >= gap_start for h in hit_addrs):
-            continue
+        if gap_start > earliest_hit:
+            break
 
         # Earliest reachable branch target strictly after the unreachable gap start.
         cands = [t for t in branch_targets if gap_start < t <= gap_start + _MAX_INLINE_GAP_BYTES]
@@ -747,8 +749,8 @@ def _find_desync_resync_target(
             gap_start <= h < next_target for h in hit_addrs
         )
         if desynced:
-            return (gap_start, next_target)
-    return None
+            best = (gap_start, next_target)
+    return best
 
 
 def _scan_function_dyn_sp(
