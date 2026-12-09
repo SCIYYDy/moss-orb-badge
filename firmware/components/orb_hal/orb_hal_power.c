@@ -47,6 +47,8 @@ static bool                    s_req_sleep = false;
 static bool                    s_req_facedown = false;
 static bool                    s_req_poweroff = false;
 static volatile uint32_t       s_wake_bits = 0;
+static bool                    s_isr_service_installed = false;
+static bool                    s_imu_wake_armed = false;
 
 static esp_err_t axp_read_reg(uint8_t reg, uint8_t *val)
 {
@@ -109,13 +111,23 @@ static void pm_set_no_light_sleep(bool hold)
 #endif
 }
 
+static void ensure_gpio_isr_service_once(void)
+{
+    if (s_isr_service_installed) {
+        return;
+    }
+    esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+        s_isr_service_installed = true;
+    } else {
+        ESP_LOGW(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
+    }
+}
+
 static void arm_wake_gpios(bool enable)
 {
     if (enable) {
-        esp_err_t isr_err = gpio_install_isr_service(0);
-        if (isr_err != ESP_OK && isr_err != ESP_ERR_INVALID_STATE) {
-            ESP_LOGW(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
-        }
+        ensure_gpio_isr_service_once();
 
         s_wake_bits = 0;
 
@@ -127,11 +139,28 @@ static void arm_wake_gpios(bool enable)
          */
         (void)orb_hal_display_arm_touch_wake(true, on_touch_wake_isr, NULL);
 
-        /* QMI8658 IMU INT1 WoM (GPIO21, active-high) */
-        gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
-        gpio_isr_handler_add(ORB_GPIO_IMU_INT1, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_IMU);
-        gpio_wakeup_enable(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
-        gpio_intr_enable(ORB_GPIO_IMU_INT1);
+        /*
+         * QMI8658 IMU INT1 WoM (GPIO21, active-high):
+         * Verify INT1 is actually LOW before enabling HIGH_LEVEL wake so a stuck
+         * or uncleared INT1 latch can never cause an immediate 1 ms wake loop.
+         */
+        int imu_lvl = gpio_get_level(ORB_GPIO_IMU_INT1);
+        if (imu_lvl != 0) {
+            (void)orb_hal_imu_clear_wom_status();
+            vTaskDelay(pdMS_TO_TICKS(5));
+            imu_lvl = gpio_get_level(ORB_GPIO_IMU_INT1);
+        }
+        if (imu_lvl == 0) {
+            gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+            gpio_isr_handler_add(ORB_GPIO_IMU_INT1, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_IMU);
+            gpio_wakeup_enable(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
+            gpio_intr_enable(ORB_GPIO_IMU_INT1);
+            s_imu_wake_armed = true;
+        } else {
+            s_imu_wake_armed = false;
+            ESP_LOGW(TAG, "QMI8658 INT1 (GPIO%d) stuck HIGH before sleep; skipping IMU wake (touch/PWR remain armed)",
+                     ORB_GPIO_IMU_INT1);
+        }
 
         /* PWR button (GPIO3, active-high) */
         gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_HIGH_LEVEL);
@@ -144,13 +173,16 @@ static void arm_wake_gpios(bool enable)
         /* Restore GPIO11 to CST9217 edge trigger (NEGEDGE) with adapter ISR intact */
         (void)orb_hal_display_arm_touch_wake(false, NULL, NULL);
 
-        gpio_intr_disable(ORB_GPIO_IMU_INT1);
+        if (s_imu_wake_armed) {
+            gpio_intr_disable(ORB_GPIO_IMU_INT1);
+            gpio_isr_handler_remove(ORB_GPIO_IMU_INT1);
+            gpio_wakeup_disable(ORB_GPIO_IMU_INT1);
+            gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_DISABLE);
+            s_imu_wake_armed = false;
+        }
         gpio_intr_disable(ORB_GPIO_BTN_PWR);
-        gpio_isr_handler_remove(ORB_GPIO_IMU_INT1);
         gpio_isr_handler_remove(ORB_GPIO_BTN_PWR);
-        gpio_wakeup_disable(ORB_GPIO_IMU_INT1);
         gpio_wakeup_disable(ORB_GPIO_BTN_PWR);
-        gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_DISABLE);
         gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_DISABLE);
     }
 }
@@ -392,6 +424,7 @@ static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, ui
     orb_hal_power_apply_wifi_ps(true);
 
     orb_power_activity_t wake_src = ORB_POWER_ACT_TOUCH;
+    bool imu_already_restored = false;
 
     for (;;) {
         /* Clear any stale wake semaphore token before arming wake GPIOs */
@@ -422,14 +455,21 @@ static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, ui
         if ((bits & WAKE_BIT_IMU) != 0u) {
             (void)orb_hal_imu_clear_wom_status();
             if (facedown) {
-                /* When face-down, ignore desk bumps; only wake once flipped past hysteresis exit (-0.25g) */
+                /*
+                 * QMI8658 freezes AX_L..GZ_H while in 21 Hz LP-WoM. Briefly exit WoM
+                 * to take a fresh gravity reading; re-enter WoM if still face-down.
+                 */
+                (void)orb_hal_imu_set_low_power_wom(false);
+                vTaskDelay(pdMS_TO_TICKS(15));
                 orb_imu_data_t sample;
                 if (orb_hal_imu_read(&sample) && sample.valid) {
                     orb_imu_cal_apply(&sample);
                     if (sample.az < -0.25f) {
+                        (void)orb_hal_imu_set_low_power_wom(true);
                         continue;
                     }
                 }
+                imu_already_restored = true;
                 wake_src = ORB_POWER_ACT_FLIP_UP;
             } else {
                 wake_src = ORB_POWER_ACT_IMU_MOTION;
@@ -441,7 +481,9 @@ static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, ui
 
     /* Restore active peripherals and wake panel while LVGL is still paused */
     orb_hal_power_apply_wifi_ps(false);
-    (void)orb_hal_imu_set_low_power_wom(false);
+    if (!imu_already_restored) {
+        (void)orb_hal_imu_set_low_power_wom(false);
+    }
     (void)orb_hal_display_panel_sleep(false, false);
 
     /*

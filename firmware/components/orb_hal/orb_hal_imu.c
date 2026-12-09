@@ -19,12 +19,13 @@
 #define QMI8658_REG_STATUSINT     0x2Du /* bit 7 = CmdDone */
 #define QMI8658_REG_RESET         0x60u /* Soft reset: write 0xB0, wait 15 ms */
 #define QMI8658_RESET_MAGIC       0xB0u
-#define QMI8658_CTRL1_DEFAULT     0x60u /* ADDR_AI=1, little-endian, internal 2 MHz osc enabled */
-#define QMI8658_CTRL9_CMD_NOP     0x00u
-#define QMI8658_CTRL9_CMD_WOM     0x08u
-#define QMI8658_CTRL1_INT1_EN     0x08u
-#define QMI8658_WOM_THRESH_MG     120u  /* ~0.12g pick-up threshold (ignores desk hum) */
-#define QMI8658_WOM_CFG_INT1_HIGH 0x02u /* INT1 initial LOW -> HIGH on motion, 2-sample blanking */
+#define QMI8658_CTRL1_DEFAULT             0x60u /* ADDR_AI=1, little-endian, internal 2 MHz osc enabled */
+#define QMI8658_CTRL8_HANDSHAKE_STATUSINT 0x80u /* bit 7: CTRL9 handshake via STATUSINT.CmdDone, NOT INT1 */
+#define QMI8658_CTRL9_CMD_NOP             0x00u
+#define QMI8658_CTRL9_CMD_WOM             0x08u
+#define QMI8658_CTRL1_INT1_EN             0x08u
+#define QMI8658_WOM_THRESH_MG             120u  /* ~0.12g pick-up threshold (ignores desk hum) */
+#define QMI8658_WOM_CFG_INT1_HIGH         0x04u /* INT1 initial LOW -> HIGH on motion, 4-sample (~190ms) blanking */
 
 /*
  * Explicit QMI8658 scale factors for active mode:
@@ -231,6 +232,7 @@ esp_err_t orb_hal_imu_init(void)
     (void)qmi8658_write_register(&s_qmi, QMI8658_REG_RESET, QMI8658_RESET_MAGIC);
     vTaskDelay(pdMS_TO_TICKS(20));
     (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL1, QMI8658_CTRL1_DEFAULT);
+    (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL8, QMI8658_CTRL8_HANDSHAKE_STATUSINT);
     (void)configure_active_mode();
     vTaskDelay(pdMS_TO_TICKS(15));
     uint8_t c1 = 0, c2 = 0, c3 = 0, c7 = 0, c8 = 0, s0 = 0, s1 = 0;
@@ -323,27 +325,34 @@ esp_err_t orb_hal_imu_set_low_power_wom(bool enable)
         err = qmi8658_enable_sensors(&s_qmi, QMI8658_DISABLE_ALL);
         if (err != ESP_OK) goto out;
 
-        /* 2. Low-power 21 Hz accel only (~40 uA) */
+        /*
+         * 2. Route CTRL9 handshake to STATUSINT.CmdDone (CTRL8 bit 7 = 1) so
+         *    CTRL9=0x08 never latches INT1 HIGH, and enable INT1 push-pull output.
+         */
+        (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL8, QMI8658_CTRL8_HANDSHAKE_STATUSINT);
+        (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL1,
+                                     (uint8_t)(QMI8658_CTRL1_DEFAULT | QMI8658_CTRL1_INT1_EN));
+
+        /* 3. Low-power 21 Hz accel only (~40 uA) */
         qmi8658_set_accel_range(&s_qmi, QMI8658_ACCEL_RANGE_8G);
         qmi8658_set_accel_odr(&s_qmi, QMI8658_ACCEL_ODR_LOWPOWER_21HZ);
 
-        /* 3. Program WoM threshold & INT1 routing via CTRL9=0x08 */
+        /* 4. Program WoM threshold & INT1 routing (initial LOW -> HIGH on motion) via CTRL9=0x08 */
         qmi8658_write_register(&s_qmi, QMI8658_REG_CAL1_L, QMI8658_WOM_THRESH_MG);
         qmi8658_write_register(&s_qmi, QMI8658_REG_CAL1_H, QMI8658_WOM_CFG_INT1_HIGH);
         (void)qmi_issue_ctrl9(QMI8658_CTRL9_CMD_WOM);
 
-        /* 4. Enable INT1 pin output in CTRL1 (preserve auto-increment) */
-        uint8_t ctrl1 = QMI8658_CTRL1_DEFAULT;
-        (void)qmi8658_read_register(&s_qmi, QMI8658_CTRL1, &ctrl1, 1);
-        qmi8658_write_register(&s_qmi, QMI8658_CTRL1, (uint8_t)(ctrl1 | QMI8658_CTRL1_INT1_EN));
-
-        /* 5. Clear any stale WoM status & enable accel only */
-        uint8_t st1 = 0;
+        /* 5. Clear any stale WoM status, enable accel only, and let INT1 settle LOW */
+        uint8_t st1 = 0, stint = 0;
         (void)qmi8658_read_register(&s_qmi, QMI8658_STATUS1, &st1, 1);
         err = qmi8658_enable_sensors(&s_qmi, QMI8658_ENABLE_ACCEL);
+        vTaskDelay(pdMS_TO_TICKS(5));
+        (void)qmi8658_read_register(&s_qmi, QMI8658_STATUS1, &st1, 1);
+        (void)qmi8658_read_register(&s_qmi, QMI8658_REG_STATUSINT, &stint, 1);
+        int int1_lvl = gpio_get_level(ORB_GPIO_IMU_INT1);
         s_wom_active = (err == ESP_OK);
-        ESP_LOGI(TAG, "QMI8658 entered 21 Hz low-power WoM (thresh=%umg, INT1=GPIO%d)",
-                 (unsigned)QMI8658_WOM_THRESH_MG, ORB_GPIO_IMU_INT1);
+        ESP_LOGI(TAG, "QMI8658 entered 21 Hz low-power WoM (thresh=%umg, INT1=GPIO%d lvl=%d S1=%02X SI=%02X)",
+                 (unsigned)QMI8658_WOM_THRESH_MG, ORB_GPIO_IMU_INT1, int1_lvl, st1, stint);
         goto out;
     }
 
@@ -355,6 +364,7 @@ esp_err_t orb_hal_imu_set_low_power_wom(bool enable)
     (void)qmi8658_write_register(&s_qmi, QMI8658_REG_RESET, QMI8658_RESET_MAGIC);
     vTaskDelay(pdMS_TO_TICKS(15));
     (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL1, QMI8658_CTRL1_DEFAULT);
+    (void)qmi8658_write_register(&s_qmi, QMI8658_CTRL8, QMI8658_CTRL8_HANDSHAKE_STATUSINT);
     err = configure_active_mode();
     s_wom_active = false;
     ESP_LOGI(TAG, "QMI8658 restored 125 Hz active mode (post-WoM soft reset)");
