@@ -16,6 +16,7 @@ static int s_fail = 0;
 /* Minimal in-memory KV + audio spy stubs */
 static bool    s_kv_has_vol   = false;
 static int32_t s_kv_vol       = 0;
+static int     s_kv_writes    = 0;
 static bool    s_kv_fail_io   = false;
 static uint8_t s_audio_vol    = 255;
 static int     s_audio_writes = 0;
@@ -36,6 +37,7 @@ orb_kv_err_t orb_platform_kv_set_i32_ex(const char *key, int32_t val)
     if (key && strcmp(key, ORB_VOLUME_KV_KEY) == 0) {
         s_kv_has_vol = true;
         s_kv_vol     = val;
+        s_kv_writes++;
         return ORB_KV_OK;
     }
     return ORB_KV_ERR_IO;
@@ -124,10 +126,35 @@ static void test_step_clamping_mute_and_reset(void)
     s_kv_fail_io = false;
 }
 
+static void test_deferred_commit_during_drag(void)
+{
+    s_kv_has_vol = false;
+    s_kv_writes  = 0;
+    s_kv_fail_io = false;
+    s_audio_vol  = 255;
+    orb_volume_init();
+
+    /* Dragging across multiple steps updates audio live with zero NVS writes */
+    CHECK(orb_volume_set_live(60) == 60, "live(60) returns 60");
+    CHECK(orb_volume_set_live(50) == 50, "live(50) returns 50");
+    CHECK(orb_volume_set_live(30) == 30, "live(30) returns 30");
+    CHECK(s_audio_vol == 30, "live updates audio immediately");
+    CHECK(s_kv_writes == 0 && !s_kv_has_vol, "live drag must not write KV/NVS");
+
+    /* Commit on release persists once */
+    orb_volume_commit();
+    CHECK(s_kv_writes == 1 && s_kv_has_vol && s_kv_vol == 30, "commit persists once");
+
+    /* Repeated commit with same value is a no-op */
+    orb_volume_commit();
+    CHECK(s_kv_writes == 1, "redundant commit must not rewrite KV");
+}
+
 int main(void)
 {
     test_default_boot_and_persistence();
     test_step_clamping_mute_and_reset();
+    test_deferred_commit_during_drag();
 
     if (s_fail == 0) {
         printf("ALL test_volume tests PASSED.\n");

@@ -34,6 +34,16 @@ uint8_t orb_volume_get(void);
 uint8_t orb_volume_set(uint8_t percent);
 
 /**
+ * Clamp `percent` to 0..100 and apply immediately to the audio backend WITHOUT
+ * writing KV/NVS flash (for smooth arc dragging without SPI flash cache stalls).
+ * Pair with `orb_volume_commit()` on release/exit.
+ */
+uint8_t orb_volume_set_live(uint8_t percent);
+
+/** Persist the current master volume to KV `"aud_vol"` if changed since last write. */
+void orb_volume_commit(void);
+
+/**
  * Adjust volume by `delta` (e.g. -10 or +10), snapped to ORB_VOLUME_STEP (10),
  * clamped to 0..100, applied immediately, and persisted.
  */

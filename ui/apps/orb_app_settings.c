@@ -848,9 +848,9 @@ static void play_volume_preview_tick(bool throttled)
     orb_platform_play_sound(ORB_SOUND_TICK);
 }
 
-static void apply_volume_from_ui(uint8_t new_vol, bool play_preview, bool throttled_preview)
+static void apply_volume_from_ui(uint8_t new_vol, bool play_preview, bool throttled_preview, bool persist)
 {
-    uint8_t applied = orb_volume_set(new_vol);
+    uint8_t applied = persist ? orb_volume_set(new_vol) : orb_volume_set_live(new_vol);
     if (s_st.vol_arc && !s_st.arc_dragging) {
         lv_arc_set_value(s_st.vol_arc, (int32_t)(applied / ORB_VOLUME_STEP));
     }
@@ -868,7 +868,7 @@ static void volume_step_btn_cb(lv_event_t *e)
     uint8_t prev = orb_volume_get();
     uint8_t next = orb_volume_step(delta);
     s_st.vol_drag_step = next;
-    apply_volume_from_ui(next, (next > 0u) || (next != prev), false);
+    apply_volume_from_ui(next, (next > 0u) || (next != prev), false, true);
 }
 
 static void volume_arc_event_cb(lv_event_t *e)
@@ -888,7 +888,8 @@ static void volume_arc_event_cb(lv_event_t *e)
         uint8_t snapped = (uint8_t)(step * (int32_t)ORB_VOLUME_STEP);
         if (snapped != s_st.vol_drag_step) {
             s_st.vol_drag_step = snapped;
-            apply_volume_from_ui(snapped, true, true);
+            /* Live audio + UI update only during drag; defer NVS write until release */
+            apply_volume_from_ui(snapped, true, true, false);
         }
         return;
     }
@@ -903,7 +904,7 @@ static void volume_arc_event_cb(lv_event_t *e)
             uint8_t snapped = (uint8_t)(step * (int32_t)ORB_VOLUME_STEP);
             bool changed = (snapped != s_st.vol_drag_step);
             s_st.vol_drag_step = snapped;
-            apply_volume_from_ui(snapped, changed, true);
+            apply_volume_from_ui(snapped, changed, true, true);
         }
         return;
     }
@@ -2137,6 +2138,7 @@ static void show_page(orb_settings_page_t page)
     if (!s_st.active || !s_st.parent) return;
 
     imu_cal_cancel_active();
+    orb_volume_commit();
 
     s_st.page           = page;
     s_st.sw_dragging    = false;
@@ -2443,6 +2445,7 @@ static void tick_imu_cal(uint32_t now_ms)
 static void settings_on_exit(void)
 {
     imu_cal_cancel_active();
+    orb_volume_commit();
     s_st.active         = false;
     s_st.parent         = NULL;
     s_st.list_cont         = NULL;

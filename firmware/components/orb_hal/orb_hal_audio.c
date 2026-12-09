@@ -262,9 +262,20 @@ static void audio_play_task(void *arg)
     uint32_t idle_frames = 0;
 
     while (true) {
-        /* Sleep with 0% CPU when PA is off and nothing is queued */
+        /*
+         * Sleep with 0% CPU ONLY when PA is off AND both playback ring and SFX
+         * buffers are empty. At 0% volume (muted), PA remains OFF while stream
+         * audio is still queued, so we MUST keep draining every 20 ms frame to
+         * advance s_played_samples and unblock MOSS playback.chunk.completed ACKs.
+         */
         if (!s_pa_enabled) {
-            xSemaphoreTake(s_play_wake_sem, portMAX_DELAY);
+            bool has_work = false;
+            xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+            has_work = (s_play_count > 0) || (s_sfx_pos < s_sfx_len);
+            xSemaphoreGive(s_play_mtx);
+            if (!has_work) {
+                xSemaphoreTake(s_play_wake_sem, portMAX_DELAY);
+            }
         }
 
         bool active = render_mixed_frame(frame);

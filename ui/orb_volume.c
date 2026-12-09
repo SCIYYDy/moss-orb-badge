@@ -2,8 +2,9 @@
 #include "orb_platform.h"
 #include "orb_platform_audio.h"
 
-static uint8_t s_vol    = ORB_VOLUME_DEFAULT;
-static bool    s_inited = false;
+static uint8_t s_vol           = ORB_VOLUME_DEFAULT;
+static int16_t s_persisted_vol = -1;
+static bool    s_inited        = false;
 
 static uint8_t clamp_vol(int v)
 {
@@ -17,9 +18,11 @@ void orb_volume_init(void)
     int32_t saved = (int32_t)ORB_VOLUME_DEFAULT;
     if (orb_platform_kv_get_i32_ex(ORB_VOLUME_KV_KEY, &saved) == ORB_KV_OK &&
         saved >= (int32_t)ORB_VOLUME_MIN && saved <= (int32_t)ORB_VOLUME_MAX) {
-        s_vol = (uint8_t)saved;
+        s_vol           = (uint8_t)saved;
+        s_persisted_vol = (int16_t)s_vol;
     } else {
-        s_vol = ORB_VOLUME_DEFAULT;
+        s_vol           = ORB_VOLUME_DEFAULT;
+        s_persisted_vol = -1;
     }
     s_inited = true;
     orb_audio_play_set_volume(s_vol);
@@ -33,12 +36,31 @@ uint8_t orb_volume_get(void)
     return s_vol;
 }
 
-uint8_t orb_volume_set(uint8_t percent)
+uint8_t orb_volume_set_live(uint8_t percent)
 {
     s_vol    = clamp_vol((int)percent);
     s_inited = true;
     orb_audio_play_set_volume(s_vol);
-    (void)orb_platform_kv_set_i32_ex(ORB_VOLUME_KV_KEY, (int32_t)s_vol);
+    return s_vol;
+}
+
+void orb_volume_commit(void)
+{
+    if (!s_inited) {
+        return;
+    }
+    if (s_persisted_vol == (int16_t)s_vol) {
+        return;
+    }
+    if (orb_platform_kv_set_i32_ex(ORB_VOLUME_KV_KEY, (int32_t)s_vol) == ORB_KV_OK) {
+        s_persisted_vol = (int16_t)s_vol;
+    }
+}
+
+uint8_t orb_volume_set(uint8_t percent)
+{
+    (void)orb_volume_set_live(percent);
+    orb_volume_commit();
     return s_vol;
 }
 
@@ -53,8 +75,9 @@ uint8_t orb_volume_step(int delta)
 
 bool orb_volume_reset(void)
 {
-    s_vol    = ORB_VOLUME_DEFAULT;
-    s_inited = true;
+    s_vol           = ORB_VOLUME_DEFAULT;
+    s_persisted_vol = -1;
+    s_inited        = true;
     orb_audio_play_set_volume(s_vol);
 
     orb_kv_err_t er = orb_platform_kv_erase_ex(ORB_VOLUME_KV_KEY);
