@@ -4,6 +4,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "fonts/orb_fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -285,6 +286,7 @@ static void on_net_status_changed(const orb_net_status_t *status, void *user_dat
 
 void app_main(void)
 {
+    int64_t t_boot_us = esp_timer_get_time();
     ESP_LOGI(TAG, "moss-orb-badge firmware booting (ESP32-S3-Touch-AMOLED-1.75C)");
 
     s_net_url_mux = xSemaphoreCreateMutex();
@@ -325,8 +327,6 @@ void app_main(void)
     orb_hal_power_apply_wifi_ps(false);
 
     mount_font_assets();
-    orb_ota_init();
-    orb_ota_set_progress_cb(on_ota_progress, NULL);
 
     bool ui_ok = false;
     if (orb_hal_display_lock(UINT32_MAX)) {
@@ -347,6 +347,13 @@ void app_main(void)
     } else {
         ESP_LOGE(TAG, "Failed to acquire LVGL display lock");
     }
+
+    int64_t t_ui_ms = (esp_timer_get_time() - t_boot_us) / 1000;
+    ESP_LOGI(TAG, "First UI screen ready in %lld ms from app_main", (long long)t_ui_ms);
+
+    /* Run OTA partition inspection after first UI screen is live so assets read does not delay boot */
+    orb_ota_init();
+    orb_ota_set_progress_cb(on_ota_progress, NULL);
 
     orb_net_set_status_cb(on_net_status_changed, NULL);
     orb_net_status_t net_st;

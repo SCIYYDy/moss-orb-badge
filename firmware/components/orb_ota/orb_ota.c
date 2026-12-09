@@ -1123,10 +1123,19 @@ void orb_ota_init(void)
 void orb_ota_get_version(char *out, size_t out_sz)
 {
     if (!out || out_sz == 0) return;
-    if (!s_inited) orb_ota_init();
     lock_ota();
-    snprintf(out, out_sz, "%s", s_status.running_version);
+    if (s_inited && s_status.running_version[0] != '\0') {
+        snprintf(out, out_sz, "%s", s_status.running_version);
+        unlock_ota();
+        return;
+    }
     unlock_ota();
+    const esp_app_desc_t *desc = esp_app_get_description();
+    if (desc && desc->version[0] != '\0') {
+        snprintf(out, out_sz, "%.31s", desc->version);
+    } else {
+        snprintf(out, out_sz, "dev");
+    }
 }
 
 void orb_ota_get_status(orb_ota_status_t *out)

@@ -21,6 +21,8 @@ idf_component_register(
         fatfs
         wear_levelling
         espressif__esp-sr
+    PRIV_REQUIRES
+        espressif__esp_lcd_co5300
     LDFRAGMENTS
         "linker.lf"
 )

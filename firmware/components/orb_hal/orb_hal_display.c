@@ -3,6 +3,8 @@
 #include "bsp/esp-bsp.h"
 #include "bsp/touch.h"
 #include "driver/gpio.h"
+#include "driver/spi_master.h"
+#include "esp_lcd_co5300.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_log.h"
@@ -12,6 +14,30 @@
 
 #define CO5300_DCS_SLPIN  0x10u
 #define CO5300_DCS_SLPOUT 0x11u
+#define CO5300_DCS_WRDISBV 0x51u
+
+/*
+ * Waveshare 1.75C CO5300 QSPI init sequence (identical registers to BSP 3.0.0,
+ * with RASET 0x2B delay fixed from 600 ms -> 0 ms and SLPOUT 0x11 set to MIPI
+ * DCS standard 120 ms instead of 600 ms, saving ~1.08 s on cold boot).
+ */
+static const co5300_lcd_init_cmd_t s_co5300_init_cmds[] = {
+    {0xFE, (uint8_t[]){0x20}, 1, 0},
+    {0x19, (uint8_t[]){0x10}, 1, 0},
+    {0x1C, (uint8_t[]){0xA0}, 1, 0},
+
+    {0xFE, (uint8_t[]){0x00}, 1, 0},
+    {0xC4, (uint8_t[]){0x80}, 1, 0},
+    {0x3A, (uint8_t[]){0x55}, 1, 0},
+    {0x35, (uint8_t[]){0x00}, 1, 0},
+    {0x53, (uint8_t[]){0x20}, 1, 0},
+    {0x51, (uint8_t[]){0xFF}, 1, 0},
+    {0x63, (uint8_t[]){0xFF}, 1, 0},
+    {0x2A, (uint8_t[]){0x00, 0x06, 0x01, 0xD7}, 4, 0},
+    {0x2B, (uint8_t[]){0x00, 0x00, 0x01, 0xD1}, 4, 0},
+    {0x11, NULL, 0, 120},
+    {0x29, NULL, 0, 0},
+};
 
 static const char *TAG = "orb_hal_disp";
 static bool                        s_disp_ready = false;
@@ -77,6 +103,66 @@ static esp_err_t co5300_send_dcs(uint8_t cmd)
     return esp_lcd_panel_io_tx_param(s_io_handle, (int)lcd_cmd, NULL, 0);
 }
 
+static esp_err_t co5300_set_brightness_raw(uint8_t percent)
+{
+    if (!s_io_handle) return ESP_ERR_INVALID_STATE;
+    if (percent > 100) percent = 100;
+    uint8_t param = (uint8_t)((uint32_t)percent * 255u / 100u);
+    uint32_t lcd_cmd = ((uint32_t)CO5300_DCS_WRDISBV << 8) | (0x02u << 24);
+    return esp_lcd_panel_io_tx_param(s_io_handle, (int)lcd_cmd, &param, 1);
+}
+
+static esp_err_t init_co5300_panel(size_t max_transfer_sz)
+{
+    const spi_bus_config_t buscfg = CO5300_PANEL_BUS_QSPI_CONFIG(
+        BSP_LCD_PCLK,
+        BSP_LCD_DATA0,
+        BSP_LCD_DATA1,
+        BSP_LCD_DATA2,
+        BSP_LCD_DATA3,
+        max_transfer_sz
+    );
+    esp_err_t err = spi_bus_initialize(BSP_LCD_SPI_NUM, &buscfg, SPI_DMA_CH_AUTO);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "spi_bus_initialize failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    esp_lcd_panel_io_spi_config_t io_config = CO5300_PANEL_IO_QSPI_CONFIG(BSP_LCD_CS, NULL, NULL);
+    io_config.trans_queue_depth = CONFIG_BSP_LCD_TRANS_QUEUE_DEPTH;
+    err = esp_lcd_new_panel_io_spi((esp_lcd_spi_bus_handle_t)BSP_LCD_SPI_NUM, &io_config, &s_io_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_lcd_new_panel_io_spi failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    co5300_vendor_config_t vendor_config = {
+        .init_cmds      = s_co5300_init_cmds,
+        .init_cmds_size = sizeof(s_co5300_init_cmds) / sizeof(s_co5300_init_cmds[0]),
+        .flags = {
+            .use_qspi_interface = 1,
+        },
+    };
+    const esp_lcd_panel_dev_config_t panel_config = {
+        .reset_gpio_num = BSP_LCD_RST,
+        .rgb_ele_order  = LCD_RGB_ELEMENT_ORDER_RGB,
+        .bits_per_pixel = BSP_LCD_BITS_PER_PIXEL,
+        .vendor_config  = &vendor_config,
+    };
+    err = esp_lcd_new_panel_co5300(s_io_handle, &panel_config, &s_panel_handle);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "esp_lcd_new_panel_co5300 failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    esp_lcd_panel_set_gap(s_panel_handle, 0x06, 0);
+    err = esp_lcd_panel_reset(s_panel_handle);
+    if (err != ESP_OK) return err;
+    err = esp_lcd_panel_init(s_panel_handle);
+    if (err != ESP_OK) return err;
+    return esp_lcd_panel_disp_on_off(s_panel_handle, true);
+}
+
 esp_err_t orb_hal_display_init(void)
 {
     if (s_disp_ready) {
@@ -105,12 +191,10 @@ esp_err_t orb_hal_display_init(void)
         return err;
     }
 
-    const bsp_display_config_t disp_cfg = {
-        .max_transfer_sz = BSP_LCD_H_RES * BSP_LCD_V_RES * BSP_LCD_BITS_PER_PIXEL / 8,
-    };
-    err = bsp_display_new(&disp_cfg, &s_panel_handle, &s_io_handle);
+    const size_t max_transfer_sz = BSP_LCD_H_RES * BSP_LCD_V_RES * BSP_LCD_BITS_PER_PIXEL / 8;
+    err = init_co5300_panel(max_transfer_sz);
     if (err != ESP_OK || !s_panel_handle || !s_io_handle) {
-        ESP_LOGE(TAG, "bsp_display_new failed: %s", esp_err_to_name(err));
+        ESP_LOGE(TAG, "init_co5300_panel failed: %s", esp_err_to_name(err));
         return err != ESP_OK ? err : ESP_FAIL;
     }
 
@@ -151,7 +235,7 @@ esp_err_t orb_hal_display_init(void)
         return ESP_FAIL;
     }
 
-    (void)bsp_display_brightness_init();
+    (void)co5300_set_brightness_raw(100);
     err = esp_lv_adapter_start();
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "esp_lv_adapter_start failed: %s", esp_err_to_name(err));
@@ -180,8 +264,7 @@ void orb_hal_display_unlock(void)
 esp_err_t orb_hal_display_set_brightness(uint8_t percent)
 {
     if (!s_disp_ready) return ESP_ERR_INVALID_STATE;
-    if (percent > 100) percent = 100;
-    return bsp_display_brightness_set((int)percent);
+    return co5300_set_brightness_raw(percent);
 }
 
 esp_err_t orb_hal_display_pause_lvgl(int32_t timeout_ms)
@@ -222,7 +305,7 @@ esp_err_t orb_hal_display_panel_sleep(bool sleep, bool deep_standby)
     if (sleep) {
         if (s_disp_sleeping && !deep_standby) return ESP_OK;
 
-        (void)bsp_display_brightness_set(0);
+        (void)co5300_set_brightness_raw(0);
         if (s_panel_handle) {
             (void)esp_lcd_panel_disp_on_off(s_panel_handle, false);
             if (deep_standby) {

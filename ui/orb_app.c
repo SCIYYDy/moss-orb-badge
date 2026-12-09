@@ -287,6 +287,9 @@ bool orb_ui_enter_app(uint32_t index, bool animated)
     const orb_app_desc_t *app = s_ui.apps[index];
     s_ui.active_idx = (int32_t)index;
     s_ui.back_gesture_disabled = false;
+    if (!animated) {
+        lv_obj_add_flag(s_ui.home_layer, LV_OBJ_FLAG_HIDDEN);
+    }
     orb_launcher_set_index(index, false);
 
     lv_obj_clean(s_ui.app_host);

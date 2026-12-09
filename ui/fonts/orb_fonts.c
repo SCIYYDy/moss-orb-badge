@@ -1,5 +1,9 @@
 #include "orb_fonts.h"
 
+#ifdef ESP_PLATFORM
+#include "esp_rom_crc.h"
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 
@@ -649,6 +653,9 @@ bool orb_fonts_load_buffer(orb_font_id_t id, const uint8_t *data, size_t size)
 
 static uint32_t crc32_ieee(const uint8_t *data, size_t len)
 {
+#ifdef ESP_PLATFORM
+    return esp_rom_crc32_le(0u, data, (uint32_t)len);
+#else
     uint32_t crc = 0xFFFFFFFFu;
     for (size_t i = 0; i < len; i++) {
         crc ^= (uint32_t)data[i];
@@ -658,6 +665,7 @@ static uint32_t crc32_ieee(const uint8_t *data, size_t len)
         }
     }
     return ~crc;
+#endif
 }
 
 bool orb_fonts_init_from_pack(const uint8_t *pack_data, size_t pack_size)
