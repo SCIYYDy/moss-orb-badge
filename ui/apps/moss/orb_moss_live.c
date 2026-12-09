@@ -232,6 +232,8 @@ typedef struct {
     uint16_t               diag_rx_peak;
     double                 diag_rx_sq_sum;
     uint64_t               diag_rx_samples;
+    uint32_t               diag_vad_spk_frames;
+    uint32_t               diag_vad_spk_hits;
     orb_audio_play_stats_t diag_play_stats;
     orb_ws_tx_stats_t      diag_ws_stats;
 } moss_live_scratch_t;
@@ -1338,6 +1340,12 @@ static void moss_mic_cb(const orb_audio_mic_frame_t *frame, void *user_ctx)
         s_ml.uplink_tail = (s_ml.uplink_tail + bytes) % MOSS_UPLINK_RING_BYTES;
         s_ml.uplink_count += bytes;
     }
+    if (s_ml.scratch && s_ml.spk_span_active) {
+        s_ml.scratch->diag_vad_spk_frames++;
+        if (frame->vad_speech) {
+            s_ml.scratch->diag_vad_spk_hits++;
+        }
+    }
     unlock_uplink();
 }
 
@@ -1720,19 +1728,6 @@ static bool moss_check_or_bind_rejected_locked(const char *turn_id, bool is_fina
             s_ml.rejected_anon_pending--;
         } else if (is_final) {
             s_ml.rejected_anon_pending--;
-        }
-        return true;
-    }
-    if (is_final && s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
-        if (turn_id && turn_id[0]) {
-            moss_mark_turn_rejected_locked(turn_id);
-            if (!s_ml.concurrent_speech_turn[0]) {
-                snprintf(s_ml.concurrent_speech_turn, sizeof(s_ml.concurrent_speech_turn),
-                         "%s", turn_id);
-            }
-        }
-        if (s_ml.in_user_speech) {
-            s_ml.speech_done_seen = true;
         }
         return true;
     }
@@ -2526,13 +2521,17 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
              * or enter THINKING (even if playback finished and state returned to READY). */
             suppress_ui = true;
         } else if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
-            /* Live concurrent partial during overlapping speech before barge-in/rejection is decided:
-             * remember turn_id + stash text without touching pending_user_text. */
+            /* Concurrent speech still awaiting server decision (response.audio.stop or
+             * input.completed): remember turn_id + stash text without touching
+             * pending_user_text or entering THINKING yet. */
             if (tid[0]) {
                 snprintf(s_ml.concurrent_speech_turn, sizeof(s_ml.concurrent_speech_turn),
                          "%s", tid);
             }
             snprintf(s_ml.concurrent_user_text, sizeof(s_ml.concurrent_user_text), "%s", text);
+            if (is_final) {
+                s_ml.speech_done_seen = true;
+            }
         } else {
             snprintf(s_ml.stats.last_user_text, sizeof(s_ml.stats.last_user_text), "%s", text);
             snprintf(s_ml.pending_user_text, sizeof(s_ml.pending_user_text), "%s", text);
@@ -2688,19 +2687,16 @@ static void on_live_input_speech(bool started, void *ud)
 {
     (void)ud;
     svc_live_state_t lst = get_live_state_safe();
-    bool rejected = false;
+    bool awaiting_decision = false;
     uint32_t cgen = get_conn_gen();
 
-    /* Voice barge-in is server-driven: NEVER stop local playback on input.speech.started.
-     * Wait for explicit response.audio.stop; if input.speech.stopped arrives while still
-     * SPEAKING, the server rejected the concurrent speech and MOSS keeps talking. */
+    /* Voice barge-in is server-driven: NEVER stop local playback on input.speech.started,
+     * and NEVER mark speech rejected on input.speech.stopped. Wait for explicit
+     * response.audio.stop / response.interrupted or input.completed(outcome=no_response),
+     * keeping the listening halo active while the server decides (~0.45-0.65 s). */
     lock_cmd();
     if (started) {
         s_ml.stats.input_speech_started++;
-        if (s_ml.in_user_speech && s_ml.user_speech_during_speaking &&
-            !s_ml.speech_barge_in_accepted && s_ml.concurrent_speech_turn[0] != '\0') {
-            moss_mark_turn_rejected_locked(s_ml.concurrent_speech_turn);
-        }
         s_ml.in_user_speech = true;
         s_ml.speech_barge_in_accepted = false;
         s_ml.speech_done_seen = false;
@@ -2714,33 +2710,106 @@ static void on_live_input_speech(bool started, void *ud)
         }
     } else {
         s_ml.stats.input_speech_stopped++;
-        if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
-            s_ml.stats.barge_in_rejections++;
-            rejected = true;
-            if (s_ml.concurrent_speech_turn[0] != '\0') {
-                moss_mark_turn_rejected_locked(s_ml.concurrent_speech_turn);
-            } else if (!s_ml.speech_done_seen) {
-                s_ml.rejected_anon_pending++;
-            }
-        }
-        s_ml.in_user_speech              = false;
-        s_ml.user_speech_during_speaking = false;
-        s_ml.speech_done_seen            = false;
-        s_ml.concurrent_speech_turn[0]   = '\0';
-        s_ml.concurrent_user_text[0]     = '\0';
+        s_ml.in_user_speech = false;
+        awaiting_decision = (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted);
     }
     unlock_cmd();
 
     if (started) {
         MOSS_LOGI("t=+%ums input.speech.started (live_state=%d)", session_rel_ms(), (int)lst);
-    } else if (rejected) {
-        MOSS_LOGI("t=+%ums input.speech.stopped -> server rejected (MOSS continues speaking)",
-                  session_rel_ms());
+        post_ui_user_speaking(s_ml.active_gen, cgen, true);
+    } else if (awaiting_decision) {
+        MOSS_LOGI("t=+%ums input.speech.stopped (live_state=%d, awaiting server decision)",
+                  session_rel_ms(), (int)lst);
+        /* Keep user_speaking ("listening") halo active until audio.stop/interrupted/input.completed */
     } else {
         MOSS_LOGI("t=+%ums input.speech.stopped (live_state=%d)", session_rel_ms(), (int)lst);
+        post_ui_user_speaking(s_ml.active_gen, cgen, false);
+    }
+}
+
+static void on_live_input_completed(const char *turn_id, const char *outcome,
+                                    const char *run_id, void *ud)
+{
+    (void)run_id;
+    (void)ud;
+    const char *tid = turn_id ? turn_id : "";
+    const char *out = outcome ? outcome : "";
+    svc_live_state_t lst = get_live_state_safe();
+    uint32_t cgen = get_conn_gen();
+
+    bool is_no_resp   = (strcmp(out, "no_response") == 0);
+    bool is_resp      = (strcmp(out, "response") == 0);
+    bool was_rejected = false;
+    bool clear_halo   = false;
+    bool push_listen  = false;
+    bool push_think   = false;
+
+    lock_cmd();
+    if (is_no_resp) {
+        if (tid[0]) {
+            moss_mark_turn_rejected_locked(tid);
+        } else if (s_ml.concurrent_speech_turn[0] != '\0') {
+            moss_mark_turn_rejected_locked(s_ml.concurrent_speech_turn);
+        } else if (!s_ml.speech_done_seen) {
+            s_ml.rejected_anon_pending++;
+        }
+
+        if (s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted) {
+            s_ml.stats.barge_in_rejections++;
+            was_rejected = true;
+            clear_halo   = true;
+        } else if (lst == SVC_LIVE_STATE_READY &&
+                   s_ml.stats.ui_state == ORB_MOSS_STATE_THINKING) {
+            /* Non-overlapping READY utterance got no_response: return from THINKING to LISTENING */
+            push_listen = true;
+        }
+        s_ml.user_speech_during_speaking = false;
+        s_ml.speech_done_seen            = false;
+        s_ml.concurrent_speech_turn[0]   = '\0';
+        s_ml.concurrent_user_text[0]     = '\0';
+    } else if (is_resp) {
+        bool had_concurrent = s_ml.user_speech_during_speaking && !s_ml.speech_barge_in_accepted;
+        if (s_ml.concurrent_user_text[0] != '\0') {
+            snprintf(s_ml.pending_user_text, sizeof(s_ml.pending_user_text), "%s",
+                     s_ml.concurrent_user_text);
+            snprintf(s_ml.stats.last_user_text, sizeof(s_ml.stats.last_user_text), "%s",
+                     s_ml.concurrent_user_text);
+        }
+        if (had_concurrent) {
+            clear_halo = true;
+            if (lst == SVC_LIVE_STATE_READY) {
+                push_think = true;
+            }
+        }
+        s_ml.speech_barge_in_accepted    = true;
+        s_ml.user_speech_during_speaking = false;
+        s_ml.speech_done_seen            = false;
+        s_ml.rejected_anon_pending       = 0;
+        s_ml.concurrent_speech_turn[0]   = '\0';
+        s_ml.concurrent_user_text[0]     = '\0';
+    }
+    unlock_cmd();
+
+    if (was_rejected) {
+        MOSS_LOGI("t=+%ums input.completed outcome=no_response turn=%s -> server rejected (MOSS continues speaking)",
+                  session_rel_ms(), tid);
+    } else if (is_no_resp) {
+        MOSS_LOGI("t=+%ums input.completed outcome=no_response turn=%s (ignored)",
+                  session_rel_ms(), tid);
+    } else if (is_resp) {
+        MOSS_LOGI("t=+%ums input.completed outcome=response turn=%s",
+                  session_rel_ms(), tid);
     }
 
-    post_ui_user_speaking(s_ml.active_gen, cgen, started);
+    if (clear_halo) {
+        post_ui_user_speaking(s_ml.active_gen, cgen, false);
+    }
+    if (push_think) {
+        post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_THINKING);
+    } else if (push_listen) {
+        post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_LISTENING);
+    }
 }
 
 static void on_live_transcript_revised(const char *text, const char *stable_text,
@@ -2893,12 +2962,18 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
     uint64_t ul_drop = s_ml.ul_ready_drop + s_ml.ul_spk_drop;
     uint32_t ul_gap  = s_ml.ul_spk_max_gap_ms > s_ml.ul_ready_max_gap_ms
                      ? s_ml.ul_spk_max_gap_ms : s_ml.ul_ready_max_gap_ms;
+    uint32_t vad_spk_hits   = sc->diag_vad_spk_hits;
+    uint32_t vad_spk_frames = sc->diag_vad_spk_frames;
+    if (reset_window) {
+        sc->diag_vad_spk_hits   = 0;
+        sc->diag_vad_spk_frames = 0;
+    }
     unlock_uplink();
 
     uint32_t sent_tot = ws->sent_audio + ws->sent_control;
     uint32_t avg_tx = sent_tot ? (ws->total_tx_ms / sent_tot) : 0u;
 
-    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | ul_drop=%lluB ul_gap=%ums ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u fail=%u)",
+    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | ul_drop=%lluB ul_gap=%ums vad_spk=%u/%u ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u fail=%u)",
               tag ? tag : "5s", rssi, wifi_ps,
               (unsigned)rx_chunks,
               (unsigned)hist[0], (unsigned)hist[1], (unsigned)hist[2],
@@ -2908,6 +2983,7 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
               (unsigned)ps->underrun_count, (unsigned)ps->underrun_ms,
               (unsigned)ps->pcm_peak, ps->pcm_rms_dbfs, (unsigned)ps->es8311_reg32, (unsigned)ps->vol_pct,
               (unsigned long long)ul_drop, (unsigned)ul_gap,
+              (unsigned)vad_spk_hits, (unsigned)vad_spk_frames,
               (unsigned)sent_tot, (unsigned)avg_tx, (unsigned)ws->max_tx_ms,
               (unsigned)ws->max_q_depth, (unsigned)ws->rejected_queue_full,
               (unsigned)(ws->failed_audio + ws->failed_control));
@@ -3095,6 +3171,8 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
         s_ml.scratch->diag_rx_peak      = 0;
         s_ml.scratch->diag_rx_sq_sum    = 0.0;
         s_ml.scratch->diag_rx_samples   = 0;
+        s_ml.scratch->diag_vad_spk_frames = 0;
+        s_ml.scratch->diag_vad_spk_hits   = 0;
     }
     orb_audio_play_set_stream_active(false);
     if (s_ml.scratch) {
@@ -3148,6 +3226,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     cfg.cbs.on_audio_stop        = on_live_audio_stop;
     cfg.cbs.on_interrupted       = on_live_interrupted;
     cfg.cbs.on_transcript_ex     = on_live_transcript_ex;
+    cfg.cbs.on_input_completed   = on_live_input_completed;
     cfg.cbs.on_response_ended    = on_live_response_ended;
     cfg.cbs.on_emotion           = on_live_emotion;
     cfg.cbs.on_watchdog_timeout  = on_live_watchdog_timeout;
@@ -3790,6 +3869,12 @@ void orb_moss_live_test_inject_state(svc_live_state_t st)
 void orb_moss_live_test_inject_input_speech(bool started)
 {
     on_live_input_speech(started, &s_ml);
+}
+
+void orb_moss_live_test_inject_input_completed(const char *turn_id, const char *outcome,
+                                               const char *run_id)
+{
+    on_live_input_completed(turn_id, outcome, run_id, &s_ml);
 }
 
 void orb_moss_live_test_inject_transcript_revised(const char *text, const char *turn_id)

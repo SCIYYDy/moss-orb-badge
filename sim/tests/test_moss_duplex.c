@@ -23,6 +23,8 @@ void orb_moss_live_test_inject_audio_chunk(const char *run_id, const char *turn_
                                            const char *chunk_id, const int16_t *pcm,
                                            size_t samples);
 void orb_moss_live_test_inject_input_speech(bool started);
+void orb_moss_live_test_inject_input_completed(const char *turn_id, const char *outcome,
+                                               const char *run_id);
 void orb_moss_live_test_inject_transcript(svc_live_role_t role, const char *text,
                                           bool is_final);
 void orb_moss_live_test_inject_transcript_ex(svc_live_role_t role, const char *text,
@@ -530,9 +532,20 @@ static void test_server_only_stop_and_rejection(void)
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
 
-    /* 3. Server rejects (input.speech.stopped without response.audio.stop):
-     *    halo fades out, rejection counted, MOSS keeps speaking */
+    /* 3. speech.stopped during SPEAKING MUST keep listening halo active and NOT reject yet;
+     *    only input.completed(outcome="no_response") confirms rejection and fades halo out. */
     orb_moss_live_test_inject_input_speech(false);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_user_speaking_off_count, 0);
+    ORB_TEST_CHECK(s_last_user_speaking); /* Stays "listening" while server decides */
+    ORB_TEST_EQ_INT(s_flush_count, 0);
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
+
+    orb_moss_live_stats_t st;
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.barge_in_rejections, 0);
+
+    orb_moss_live_test_inject_input_completed("2", "no_response", "");
     drain_async_all();
     ORB_TEST_EQ_INT(s_user_speaking_off_count, 1);
     ORB_TEST_CHECK(!s_last_user_speaking);
@@ -540,7 +553,6 @@ static void test_server_only_stop_and_rejection(void)
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
     ORB_TEST_CHECK(!orb_moss_live_test_barge_in_flushed());
 
-    orb_moss_live_stats_t st;
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_INT(st.input_speech_started, 1);
     ORB_TEST_EQ_INT(st.input_speech_stopped, 1);
@@ -548,12 +560,22 @@ static void test_server_only_stop_and_rejection(void)
     ORB_TEST_EQ_INT(st.barge_in_rejections, 1);
     ORB_TEST_EQ_INT(st.barge_in_stops, 0);
 
-    /* 4. Real server barge-in: input.speech.started -> response.audio.stop -> response.interrupted
-     *    ONLY response.audio.stop flushes playback and switches UI to LISTENING */
+    /* 4. Real server barge-in where speech.stopped + transcript.done arrive BEFORE response.audio.stop:
+     *    halo stays active after speech.stopped, transcript is NOT rejected, and response.audio.stop
+     *    flushes playback, promotes user text, and switches UI to LISTENING. */
     orb_moss_live_test_inject_input_speech(true);
     drain_async_all();
     ORB_TEST_EQ_INT(s_flush_count, 0);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
+    ORB_TEST_CHECK(s_last_user_speaking);
+
+    orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "赶紧救我！", "3", true, false);
+    drain_async_all();
+    ORB_TEST_CHECK(s_last_user_speaking); /* Still listening until audio.stop arrives */
+    ORB_TEST_EQ_STR(s_last_user_text, "赶紧救我！");
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.barge_in_rejections, 1); /* Unchanged — NOT falsely rejected */
 
     orb_moss_live_test_inject_audio_stop("run-1", "1");
     drain_async_all();
@@ -561,8 +583,10 @@ static void test_server_only_stop_and_rejection(void)
     ORB_TEST_CHECK(orb_moss_live_test_barge_in_flushed());
     ORB_TEST_CHECK(!s_last_user_speaking);
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
+    ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "赶紧救我！");
 
     orb_moss_live_test_inject_interrupted("run-1", "1", "好呀");
+    orb_moss_live_test_inject_input_completed("3", "response", "run-2");
     drain_async_all();
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_INT(st.barge_in_stops, 1);
@@ -715,8 +739,9 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     /* Concurrent revised must NOT overwrite pending_user_text */
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
 
-    /* Server rejects (speech.stopped while still SPEAKING) */
+    /* Server rejects via input.completed(outcome="no_response") while still SPEAKING */
     orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_input_completed("2", "no_response", "");
     drain_async_all();
     orb_moss_live_stats_t st;
     orb_moss_live_test_get_stats(&st);
@@ -739,11 +764,12 @@ static void test_rejected_tail_across_speaking_to_ready_boundary(void)
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_STR(st.last_user_text, "我好难过");
 
-    /* Anonymous rejection (no revised before speech.stopped) crossing SPEAKING -> READY */
+    /* Anonymous rejection (no revised before input.completed(no_response)) crossing SPEAKING -> READY */
     set_state_both(SVC_LIVE_STATE_SPEAKING);
     orb_moss_live_test_inject_audio_started("run-rj-2", "2", "speech");
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_input_completed("", "no_response", "");
     set_state_both(SVC_LIVE_STATE_READY);
     drain_async_all();
     pushes_before = s_user_text_pushes;
@@ -791,8 +817,9 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     drain_async_all();
     ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
 
-    /* Now input.speech.stopped arrives in READY -> MUST still be attributed as rejected */
+    /* Now input.speech.stopped + input.completed(no_response) arrive in READY -> attributed as rejected */
     orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_input_completed("2", "no_response", "");
     drain_async_all();
     orb_moss_live_stats_t st;
     orb_moss_live_test_get_stats(&st);
@@ -810,26 +837,40 @@ static void test_rejected_speech_stopped_after_playback_end_no_thinking(void)
     orb_moss_live_test_get_stats(&st);
     ORB_TEST_EQ_STR(st.last_user_text, "我好难过");
 
-    /* Reverse order after playback end: transcript.done arrives BEFORE speech.stopped in READY */
+    /* Accepted overlapping speech when playback finishes naturally before speech.stopped:
+     * transcript.done arrives -> input.completed(outcome="response") promotes it to THINKING! */
     set_state_both(SVC_LIVE_STATE_SPEAKING);
     orb_moss_live_test_inject_audio_started("run-pb-2", "2", "speech");
     orb_moss_live_test_inject_input_speech(true);
     set_state_both(SVC_LIVE_STATE_READY);
     drain_async_all();
     pushes_before = s_user_text_pushes;
-    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "自言自语", "3", true, false);
     orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "今天天气怎么样啊？", "3", true, false);
+    orb_moss_live_test_inject_input_completed("3", "response", "run-pb-3");
     drain_async_all();
-    ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before);
-    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
-    ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "我好难过");
+    ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before + 1);
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
+    ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "今天天气怎么样啊？");
     orb_moss_live_test_get_stats(&st);
-    ORB_TEST_EQ_INT(st.barge_in_rejections, 2);
+    ORB_TEST_EQ_INT(st.barge_in_rejections, 1);
 
-    /* Subsequent genuine utterance in READY MUST enter THINKING normally */
+    /* Non-overlapping READY utterance that receives input.completed(no_response) exits THINKING */
+    set_state_both(SVC_LIVE_STATE_READY);
     orb_moss_live_test_inject_input_speech(true);
     orb_moss_live_test_inject_input_speech(false);
-    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "明天天气怎么样", "4", true, false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "咳", "4", true, false);
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_THINKING);
+    orb_moss_live_test_inject_input_completed("4", "no_response", "");
+    drain_async_all();
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
+
+    /* Subsequent genuine utterance in READY MUST enter THINKING normally */
+    pushes_before = s_user_text_pushes;
+    orb_moss_live_test_inject_input_speech(true);
+    orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_transcript_ex(SVC_LIVE_ROLE_USER, "明天天气怎么样", "5", true, false);
     drain_async_all();
     ORB_TEST_EQ_INT(s_user_text_pushes, pushes_before + 1);
     ORB_TEST_EQ_STR(orb_moss_live_test_pending_user_text(), "明天天气怎么样");

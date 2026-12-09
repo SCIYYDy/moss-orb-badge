@@ -544,40 +544,70 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         void *ud = NULL;
         live_lock(live);
         if (started) {
-            if (live->in_user_speech && live->speech_during_speaking &&
-                !live->speech_barge_in_accepted && live->cur_speech_turn[0]) {
-                mark_turn_rejected_locked(live, live->cur_speech_turn);
-            }
             live->in_user_speech = true;
             live->speech_barge_in_accepted = false;
             live->speech_done_seen = false;
             live->speech_during_speaking = (live->state == SVC_LIVE_STATE_SPEAKING);
             snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             if (!live->speech_during_speaking) {
-                /* Fresh speech in READY supersedes any silent server-dropped rejection */
+                /* Fresh speech in READY supersedes any prior anonymous no_response */
                 live->rejected_anon_pending = 0;
             }
         } else {
+            /*
+             * input.speech.stopped ONLY marks end of user speech; the server
+             * takes ~0.45-0.65 s more to emit response.audio.stop (barge-in) or
+             * input.completed (outcome="response" | "no_response"). Never
+             * preemptively mark the turn rejected here.
+             */
             if (trn[0] && !live->cur_speech_turn[0]) {
                 snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             }
-            if (live->speech_during_speaking && !live->speech_barge_in_accepted) {
-                if (live->cur_speech_turn[0]) {
-                    mark_turn_rejected_locked(live, live->cur_speech_turn);
-                } else if (!live->speech_done_seen) {
-                    live->rejected_anon_pending++;
-                }
-            }
             live->in_user_speech = false;
-            live->speech_during_speaking = false;
-            live->speech_done_seen = false;
-            live->cur_speech_turn[0] = '\0';
         }
         cb = live->cbs.on_input_speech;
         ud = live->user_data;
         live_unlock(live);
         if (cb) {
             cb(started, ud);
+        }
+    } else if (strcmp(action, "input.completed") == 0) {
+        const char *trn = extract_turn_id(data);
+        const cJSON *jout = data ? cJSON_GetObjectItemCaseSensitive(data, "outcome") : NULL;
+        const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
+        const char *outcome = (cJSON_IsString(jout) && jout->valuestring) ? jout->valuestring : "";
+        const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
+        void (*cb)(const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        if (strcmp(outcome, "no_response") == 0) {
+            if (trn[0]) {
+                mark_turn_rejected_locked(live, trn);
+            } else if (live->cur_speech_turn[0]) {
+                mark_turn_rejected_locked(live, live->cur_speech_turn);
+            } else if (!live->speech_done_seen) {
+                live->rejected_anon_pending++;
+            }
+            live->speech_during_speaking = false;
+            live->speech_done_seen = false;
+            live->cur_speech_turn[0] = '\0';
+            live->watchdog_armed = false;
+        } else if (strcmp(outcome, "response") == 0) {
+            live->speech_barge_in_accepted = true;
+            live->speech_during_speaking = false;
+            live->speech_done_seen = false;
+            live->rejected_anon_pending = 0;
+            live->cur_speech_turn[0] = '\0';
+            if (live->state == SVC_LIVE_STATE_READY) {
+                live->watchdog_armed = true;
+                live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
+            }
+        }
+        cb = live->cbs.on_input_completed;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(trn, outcome, rid, ud);
         }
     } else if (strcmp(action, "response.audio.started") == 0) {
         const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
@@ -671,6 +701,12 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         live->speech_barge_in_accepted = true;
         live->speech_during_speaking = false;
         live->rejected_anon_pending = 0;
+        live->cur_speech_turn[0] = '\0';
+        if (live->speech_done_seen) {
+            live->speech_done_seen = false;
+            live->watchdog_armed = true;
+            live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
+        }
         cb = live->cbs.on_audio_stop;
         ud = live->user_data;
         live_unlock(live);
@@ -788,28 +824,22 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             } else if (is_final) {
                 live->rejected_anon_pending--;
             }
-        } else if (is_final &&
-                   ((live->speech_during_speaking && !live->speech_barge_in_accepted) ||
-                    (!live->in_user_speech && live->state == SVC_LIVE_STATE_SPEAKING &&
-                     !live->speech_barge_in_accepted))) {
-            /* Overlapping speech without response.audio.stop (even if playback finished
-             * before speech.stopped / transcript.done), or unsolicited final during SPEAKING */
-            rejected = true;
+        } else if (live->speech_during_speaking && !live->speech_barge_in_accepted) {
+            /*
+             * Overlapping speech still awaiting server decision (response.audio.stop
+             * or input.completed): preserve turn_id without prematurely rejecting.
+             */
             if (trn[0]) {
-                mark_turn_rejected_locked(live, trn);
-                if (live->speech_during_speaking && !live->cur_speech_turn[0]) {
-                    snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
-                }
+                snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             }
-            if (live->in_user_speech) {
+            if (is_final) {
                 live->speech_done_seen = true;
             }
-        } else if (live->in_user_speech && live->speech_during_speaking && trn[0]) {
-            snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
         }
 
-        if (is_final && !rejected && live->state == SVC_LIVE_STATE_READY) {
-            /* Arm 10s reply watchdog ONLY for accepted user turns in READY */
+        if (is_final && !rejected && live->state == SVC_LIVE_STATE_READY &&
+            !live->speech_during_speaking) {
+            /* Arm 10s reply watchdog ONLY for non-pending user turns in READY */
             live->watchdog_armed = true;
             live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
         }
