@@ -1,6 +1,7 @@
 #include "orb_hal.h"
 #include "orb_platform.h"
 #include "orb_platform_audio.h"
+#include "orb_volume.h"
 
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -264,7 +265,7 @@ static bool render_mixed_frame(int16_t *out_320)
         int32_t s_sfx    = 0;
 
         if (has_stream) {
-            s_stream = s_play_ring[s_play_head];
+            s_stream = orb_volume_boost_voice_sample(s_play_ring[s_play_head]);
             s_play_head = (s_play_head + 1U) % ORB_PLAY_RING_SAMPLES;
             s_play_count--;
             s_played_samples++;
@@ -290,7 +291,7 @@ static bool render_mixed_frame(int16_t *out_320)
         } else if (has_sfx) {
             mixed = s_sfx;
         }
-        out_320[i] = clamp_i16(mixed);
+        out_320[i] = orb_volume_soft_limit_i16(mixed);
     }
 
     if (s_stream_active && s_stream_had_audio) {
@@ -640,19 +641,23 @@ static esp_err_t init_codecs(void)
 
     if (s_spk_dev) {
         /*
-         * Install a smooth, clip-free ES8311 DAC volume curve:
+         * Two-stage high-loudness clip-free ES8311 DAC volume curve:
+         * Pre-DAC voice stream receives +8.0 dB makeup gain and a smooth C1 soft
+         * limiter strictly capped below -6.02 dBFS (16384), so ES8311 DAC digital
+         * gain can safely reach +6.0 dB (REG32 = 0xCB) at vol=100% with zero
+         * digital DAC clipping (+14.0 dB total voice boost over MOSS -25 dBFS PCM).
          * With pa_voltage=5.0V / dac_voltage=3.3V (hw_gain = -3.61 dB),
          * es8311_set_vol subtracts hw_gain (+3.61 dB), so mapping:
          *   vol=0   -> -96.0 dB (hardware mute + PA off)
-         *   vol=10  -> -34.0 dB (DAC -30.4 dB: quiet but clearly audible)
-         *   vol=70  -> -13.7 dB (DAC -10.1 dB: comfortable desktop default)
-         *   vol=100 ->  -3.6 dB (DAC   0.0 dB / reg 0xBF: full clean unclipped output)
-         * gives an even ~3.38 dB per 10% step across 10..100 without digital clipping.
+         *   vol=10  -> -26.4 dB (DAC -22.8 dB / reg 0x91: gentle quiet level)
+         *   vol=70  ->  -7.2 dB (DAC  -3.6 dB / reg 0xB8: crisp desktop default)
+         *   vol=100 ->  +2.4 dB (DAC  +6.0 dB / reg 0xCB: max clean speaker ceiling)
+         * gives an even 3.20 dB per 10% step across 10..100 without clipping.
          */
         static const esp_codec_dev_vol_map_t k_es8311_vol_map[3] = {
             { .vol = 0,   .db_value = -96.0f },
-            { .vol = 10,  .db_value = -34.0f },
-            { .vol = 100, .db_value =  -3.6f },
+            { .vol = 10,  .db_value = -26.4f },
+            { .vol = 100, .db_value =   2.4f },
         };
         esp_codec_dev_vol_curve_t curve = {
             .vol_map = (esp_codec_dev_vol_map_t *)k_es8311_vol_map,

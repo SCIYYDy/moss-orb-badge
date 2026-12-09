@@ -150,11 +150,44 @@ static void test_deferred_commit_during_drag(void)
     CHECK(s_kv_writes == 1, "redundant commit must not rewrite KV");
 }
 
+static void test_voice_makeup_and_soft_limiter(void)
+{
+    CHECK(orb_volume_soft_limit_i16(0) == 0, "limiter preserves zero DC");
+    CHECK(orb_volume_soft_limit_i16(5000) == 5000, "linear below knee (+)");
+    CHECK(orb_volume_soft_limit_i16(-5000) == -5000, "linear below knee (-)");
+    CHECK(orb_volume_soft_limit_i16(ORB_VOLUME_LIMITER_KNEE) == ORB_VOLUME_LIMITER_KNEE,
+          "continuous right at knee");
+
+    /* MOSS typical peak (-6 dBFS = 16447) after +8 dB makeup compresses cleanly < ceiling */
+    int32_t boosted_moss_pk = orb_volume_boost_voice_sample(16447);
+    int16_t lim_moss_pk = orb_volume_soft_limit_i16(boosted_moss_pk);
+    CHECK(lim_moss_pk > ORB_VOLUME_LIMITER_KNEE && lim_moss_pk < ORB_VOLUME_LIMITER_CEILING,
+          "boosted MOSS peak must smoothly compress below -6.02 dBFS ceiling");
+
+    /* Full-scale +-32767 after +8 dB makeup must NEVER reach or exceed ceiling (16384) */
+    int16_t lim_pos_max = orb_volume_soft_limit_i16(orb_volume_boost_voice_sample(32767));
+    int16_t lim_neg_max = orb_volume_soft_limit_i16(orb_volume_boost_voice_sample(-32768));
+    CHECK(lim_pos_max > 15000 && lim_pos_max < ORB_VOLUME_LIMITER_CEILING,
+          "+FS boosted must stay strictly below -6.02 dBFS ceiling");
+    CHECK(lim_neg_max < -15000 && lim_neg_max > -ORB_VOLUME_LIMITER_CEILING,
+          "-FS boosted must stay strictly above -(-6.02 dBFS) ceiling");
+
+    /* Strictly monotonic and odd-symmetric across full boosted dynamic range */
+    int16_t prev = -32768;
+    for (int32_t x = -80000; x <= 80000; x += 250) {
+        int16_t y = orb_volume_soft_limit_i16(x);
+        CHECK(y >= prev, "soft limiter must be monotonically non-decreasing");
+        CHECK(orb_volume_soft_limit_i16(-x) == -y, "soft limiter must be odd-symmetric");
+        prev = y;
+    }
+}
+
 int main(void)
 {
     test_default_boot_and_persistence();
     test_step_clamping_mute_and_reset();
     test_deferred_commit_during_drag();
+    test_voice_makeup_and_soft_limiter();
 
     if (s_fail == 0) {
         printf("ALL test_volume tests PASSED.\n");

@@ -87,3 +87,28 @@ bool orb_volume_reset(void)
     int32_t dummy = 0;
     return orb_platform_kv_get_i32_ex(ORB_VOLUME_KV_KEY, &dummy) == ORB_KV_NOT_FOUND;
 }
+
+int32_t orb_volume_boost_voice_sample(int16_t sample)
+{
+    return ((int32_t)sample * (int32_t)ORB_VOLUME_VOICE_MAKEUP_MILLE) / 1000;
+}
+
+int16_t orb_volume_soft_limit_i16(int32_t sample)
+{
+    const int32_t knee     = ORB_VOLUME_LIMITER_KNEE;
+    const int32_t headroom = ORB_VOLUME_LIMITER_CEILING - ORB_VOLUME_LIMITER_KNEE; /* 6022 */
+    int32_t sign = (sample < 0) ? -1 : 1;
+    int64_t mag  = (sample < 0) ? -(int64_t)sample : (int64_t)sample;
+
+    if (mag <= knee) {
+        return (int16_t)sample;
+    }
+
+    int64_t excess = mag - knee;
+    /* C1-continuous rational soft knee: slope=1 at knee, strictly < CEILING for all inputs */
+    int64_t compressed = (int64_t)knee + ((int64_t)headroom * excess) / ((int64_t)headroom + excess);
+    if (compressed >= ORB_VOLUME_LIMITER_CEILING) {
+        compressed = ORB_VOLUME_LIMITER_CEILING - 1;
+    }
+    return (int16_t)(sign * (int32_t)compressed);
+}

@@ -52,6 +52,28 @@ uint8_t orb_volume_step(int delta);
 /** Reset volume to ORB_VOLUME_DEFAULT (70) and erase KV `"aud_vol"`. Returns true if erased cleanly. */
 bool orb_volume_reset(void);
 
+/*
+ * Two-stage clip-free speaker loudness constants (calibrated to Waveshare 1.75C
+ * ES8311 + NS4150B + 8-ohm small-cavity speaker and MOSS -25 dBFS downlink speech):
+ *   1. Voice stream makeup gain: +8.0 dB (2.512x linear)
+ *   2. Smooth C1 soft limiter: transparent below knee -10.0 dBFS (10362),
+ *      asymptotically bounded strictly below -6.02 dBFS (16384)
+ *   3. ES8311 DAC digital gain at vol=100%: +6.0 dB (REG32 = 0xCB)
+ *   -> Total +14.0 dB voice loudness while keeping ES8311 internal DAC <= 0.0 dBFS.
+ */
+#define ORB_VOLUME_VOICE_MAKEUP_MILLE  2512  /* +8.0 dB (10^(8/20) * 1000) */
+#define ORB_VOLUME_LIMITER_KNEE        10362 /* -10.0 dBFS linear passband */
+#define ORB_VOLUME_LIMITER_CEILING     16384 /* -6.02 dBFS strict asymptotic ceiling */
+
+/** Apply +8.0 dB voice makeup gain prior to mixing and soft limiting. */
+int32_t orb_volume_boost_voice_sample(int16_t sample);
+
+/**
+ * Smooth C1 soft limiter: linear up to +-ORB_VOLUME_LIMITER_KNEE, then
+ * hyperbolic compression strictly bounded within (-ORB_VOLUME_LIMITER_CEILING, +CEILING).
+ */
+int16_t orb_volume_soft_limit_i16(int32_t sample);
+
 #ifdef __cplusplus
 }
 #endif
