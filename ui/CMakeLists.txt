@@ -3,6 +3,7 @@ set(ORB_UI_SRCS
     "orb_feedback.c"
     "orb_orb_art.c"
     "orb_launcher.c"
+    "orb_imu_filter.c"
     "orb_app.c"
     "apps/orb_apps.c"
     "apps/orb_app_moss.c"

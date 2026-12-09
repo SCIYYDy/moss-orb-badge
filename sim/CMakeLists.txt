@@ -473,3 +473,22 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Calibrated IMU filter unit tests (6 poses, hysteresis/duration face-down, dual-path shake)
+add_executable(test_imu_filter
+    tests/test_imu_filter.c
+    ../ui/orb_imu_filter.c
+)
+target_include_directories(test_imu_filter PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_imu_filter PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_imu_filter PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME imu_filter COMMAND test_imu_filter WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    imu_filter
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

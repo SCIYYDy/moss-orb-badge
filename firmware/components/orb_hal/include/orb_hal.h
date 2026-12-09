@@ -52,6 +52,8 @@ void      orb_hal_display_touch_notify(void);
 /* ---- IMU (QMI8658 over shared BSP I2C) ---- */
 esp_err_t orb_hal_imu_init(void);
 bool      orb_hal_imu_read(orb_imu_data_t *out);
+void      orb_hal_imu_set_diag(bool enable);
+bool      orb_hal_imu_is_diag(void);
 esp_err_t orb_hal_imu_set_low_power_wom(bool enable);
 bool      orb_hal_imu_clear_wom_status(void);
 esp_err_t orb_hal_imu_power_down(void);

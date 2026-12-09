@@ -87,7 +87,12 @@
 - **熄屏硬件动作**：
   - 显示：暂停 LVGL → 代次复核 → CO5300 亮度归 0 + `DISPOFF (0x28)` + `SLPIN (0x10)`（省去 `DSTBON`，唤醒仅 ~120 ms，无需 1.2 s 完整复位）。
   - 音频：`orb_hal_audio_force_pa_off()` 清空播放缓冲并立刻拉低 `GPIO46`。
-  - IMU：`orb_hal_imu_set_low_power_wom(true)` 关闭陀螺仪、加速度计降为 `21 Hz` 低功耗模式，写入 `CAL1_L = 120 mg`、`CAL1_H = 0x02`、发 `CTRL9 = 0x08` 锁存 WoM 并开启 `CTRL1 INT1_EN`（`GPIO21` 唤醒）。
+  - IMU：`orb_hal_imu_set_low_power_wom(true)` 关闭陀螺仪、加速度计降为 `21 Hz` 低功耗模式，写入 `CAL1_L = 120 mg`、`CAL1_H = 0x02`、发 `CTRL9 = 0x08` 锁存 WoM 并开启 `CTRL1 INT1_EN`（`GPIO21` 唤醒）；退出 WoM 及上电初始化时均向 `RESET (0x60)` 写 `0xB0` 软复位并重载 `CTRL1 = 0x60` 与 `125 Hz` 6 轴模式，避免 AXP2101 持续供电下 WoM/CTRL9 锁死输出寄存器。
+  - IMU 标定与手势阈值（Waveshare 1.75C 实板 7 姿态标定，`ui/orb_imu_filter.c` + `orb_hal_imu.c`）：
+    - **量程与单位**：直接突读 `AX_L..GZ_H` 12 字节原始寄存器按 `±8 g / 4096 LSB/g` 与 `±1024 dps / 32 LSB/dps` 换算为 `g` 与 `deg/s`（绕开 `waveshare__qmi8658` 在 `accel_unit_mps2=false` 时返回 `mg` 导致 1000× 放大的缺陷）。
+    - **轴向映射（屏幕正立系：`+X` 右倾、`+Y` 下/后倾、`+Z` 朝外）**：实测 PCB 上 QMI8658 的 X/Y 互换，`body.ax = +sens.ay`、`body.ay = +sens.ax`、`body.az = +sens.az`（陀螺仪同构置换）；串口命令 `imu_diag on/off` 可按 10 Hz 输出原始寄存器与换算值（开启期间持有 `ORB_POWER_HOLD_DIAG` 防休眠）。
+    - **扣过来迟滞与持续时间**：`az < -0.70 g` 持续 `≥ 350 ms` 才进入 `face_down`（贪吃蛇大幅倾斜不误熄屏）；退出需 `az > -0.25 g` 持续 `≥ 200 ms`（`0.45 g` 迟滞带，冷却 `500 ms`），轻睡中 WoM 唤醒门限同步对齐为 `az < -0.25 g`。
+    - **双路径摇一摇判定**：满足线性高 g 冲击（`|a| > 1.85 g` 或 `< 0.25 g` 在 `350 ms` 窗口内累计 `≥ 100 ms`）**或**手腕往复晃动（同轴角速度在 `650 ms` 内出现 `≥ 2` 次 `±260 dps` 正负换向），冷却 `1000 ms`；单帧敲桌、轻拿、单向 180° 翻转均不误触。
   - Wi-Fi：亮屏 `WIFI_PS_MIN_MODEM`，熄屏 `WIFI_PS_MAX_MODEM`。
   - 唤醒源：`GPIO11`（CST9217 Touch INT 低电平，复用 adapter ISR）、`GPIO21`（QMI8658 WoM 高电平）、`GPIO3`（PWR 高电平）。
 

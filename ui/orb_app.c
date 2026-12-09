@@ -1,6 +1,7 @@
 #include "orb_ui.h"
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_imu_filter.h"
 #include "orb_launcher.h"
 #include "orb_theme.h"
 #include "orb_orb_art.h"
@@ -44,12 +45,9 @@ typedef struct {
     uint32_t back_last_ms;
     float    back_vel_x;
 
-    /* IMU gesture tracker */
-    orb_imu_state_t imu;
-    bool            imu_has_prev;
-    float           prev_ax, prev_ay, prev_az;
-    uint32_t        last_shake_ms;
-    uint32_t        last_flip_ms;
+    /* IMU gesture tracker (calibrated hysteresis/duration filter) */
+    orb_imu_state_t  imu;
+    orb_imu_filter_t imu_filter;
 
     /* Applied burn-in micro-shift on app_host */
     int32_t         app_shift_x;
@@ -112,54 +110,12 @@ bool orb_app_is_back_gesture_enabled(void)
 
 static void update_imu(uint32_t now_ms)
 {
-    s_ui.imu.shaken = false;
-    s_ui.imu.flipped = false;
-
     orb_imu_data_t sample;
     if (!orb_platform_imu_read(&sample) || !sample.valid) {
-        s_ui.imu.raw.valid = false;
+        orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
         return;
     }
-
-    s_ui.imu.raw = sample;
-
-    /* Exponential low-pass filter for smooth tilt [-1, 1] */
-    float tx = sample.ax;
-    float ty = sample.ay;
-    if (tx < -1.0f) tx = -1.0f;
-    if (tx >  1.0f) tx =  1.0f;
-    if (ty < -1.0f) ty = -1.0f;
-    if (ty >  1.0f) ty =  1.0f;
-    s_ui.imu.tilt_x = s_ui.imu.tilt_x * 0.65f + tx * 0.35f;
-    s_ui.imu.tilt_y = s_ui.imu.tilt_y * 0.65f + ty * 0.35f;
-
-    if (s_ui.imu_has_prev) {
-        float mag = sqrtf(sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az);
-        float dmag = sqrtf((sample.ax - s_ui.prev_ax) * (sample.ax - s_ui.prev_ax) +
-                           (sample.ay - s_ui.prev_ay) * (sample.ay - s_ui.prev_ay) +
-                           (sample.az - s_ui.prev_az) * (sample.az - s_ui.prev_az));
-        if ((mag > 1.95f || dmag > 1.05f) && (now_ms - s_ui.last_shake_ms > 550)) {
-            s_ui.imu.shaken = true;
-            s_ui.last_shake_ms = now_ms;
-        }
-
-        bool now_face_down = s_ui.imu.face_down;
-        if (sample.az < -0.55f) now_face_down = true;
-        else if (sample.az > 0.55f) now_face_down = false;
-
-        if (now_face_down != s_ui.imu.face_down && (now_ms - s_ui.last_flip_ms > 550)) {
-            s_ui.imu.face_down = now_face_down;
-            s_ui.imu.flipped = true;
-            s_ui.last_flip_ms = now_ms;
-        }
-    } else {
-        s_ui.imu.face_down = (sample.az < -0.55f);
-        s_ui.imu_has_prev = true;
-    }
-
-    s_ui.prev_ax = sample.ax;
-    s_ui.prev_ay = sample.ay;
-    s_ui.prev_az = sample.az;
+    orb_imu_filter_step(&s_ui.imu_filter, &sample, now_ms, &s_ui.imu);
 }
 
 /* ---- Transition Helpers ---- */

@@ -13,6 +13,7 @@
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
 #include "orb_platform_ota.h"
+#include "orb_power.h"
 #include "orb_ui.h"
 #include "orb_web.h"
 #include "sys/orb_sys_setup.h"
@@ -63,12 +64,27 @@ static void tls_probe_task_fn(void *arg)
     vTaskDelete(NULL);
 }
 
+static void imu_diag_power_hold_async_cb(void *arg)
+{
+    bool enable = ((uintptr_t)arg != 0u);
+    orb_power_hold(ORB_POWER_HOLD_DIAG, enable);
+    if (enable) {
+        orb_power_notify_activity(ORB_POWER_ACT_APP);
+    }
+}
+
 static void on_serial_cli_cmd(const char *line)
 {
     if (!line) return;
     if (strcmp(line, "mem") == 0) {
         log_mem_snapshot("cli_mem");
         heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    } else if (strcmp(line, "imu_diag") == 0 || strcmp(line, "imu_diag on") == 0 || strcmp(line, "imu_diag 1") == 0) {
+        orb_hal_imu_set_diag(true);
+        (void)orb_live_async_call(imu_diag_power_hold_async_cb, (void *)(uintptr_t)1u);
+    } else if (strcmp(line, "imu_diag off") == 0 || strcmp(line, "imu_diag 0") == 0) {
+        orb_hal_imu_set_diag(false);
+        (void)orb_live_async_call(imu_diag_power_hold_async_cb, (void *)(uintptr_t)0u);
     } else if (strcmp(line, "tls_probe") == 0) {
         bool expected = false;
         if (atomic_compare_exchange_strong(&s_tls_probe_running, &expected, true)) {

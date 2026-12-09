@@ -40,6 +40,7 @@ typedef enum {
     ORB_POWER_HOLD_MEETING   = (1u << 2),
     ORB_POWER_HOLD_HOURGLASS = (1u << 3),
     ORB_POWER_HOLD_SNAKE     = (1u << 4),
+    ORB_POWER_HOLD_DIAG      = (1u << 5),
 } orb_power_hold_reason_t;
 
 typedef enum {

@@ -197,3 +197,5 @@ CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Keep USB Serial/JTAG alive when connected to a USB host (SOF-gated; releases NO_LIGHT_SLEEP on battery/wall charger)
 CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+# Primary console on native USB-Serial/JTAG so serial CLI commands (audio_selftest, imu_diag, mem) work over USB-C
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

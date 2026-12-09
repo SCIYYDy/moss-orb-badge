@@ -22,7 +22,7 @@ typedef struct {
     orb_imu_data_t raw;
     float          tilt_x;    /**< Clamped [-1.0, +1.0], +1 = tilted right */
     float          tilt_y;    /**< Clamped [-1.0, +1.0], +1 = tilted down */
-    bool           face_down; /**< True when az < -0.55g */
+    bool           face_down; /**< Hysteresis: enter az < -0.70g (>=350ms), exit az > -0.25g (>=200ms) */
     bool           shaken;    /**< One-frame pulse on shake detection */
     bool           flipped;   /**< One-frame pulse on face-up <-> face-down flip */
 } orb_imu_state_t;

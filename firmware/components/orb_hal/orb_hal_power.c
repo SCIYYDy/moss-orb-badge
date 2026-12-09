@@ -421,9 +421,9 @@ static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, ui
         if ((bits & WAKE_BIT_IMU) != 0u) {
             (void)orb_hal_imu_clear_wom_status();
             if (facedown) {
-                /* When face-down, ignore desk bumps; only wake once flipped away from face-down */
+                /* When face-down, ignore desk bumps; only wake once flipped past hysteresis exit (-0.25g) */
                 orb_imu_data_t sample;
-                if (orb_hal_imu_read(&sample) && sample.valid && sample.az < -0.55f) {
+                if (orb_hal_imu_read(&sample) && sample.valid && sample.az < -0.25f) {
                     continue;
                 }
                 wake_src = ORB_POWER_ACT_FLIP_UP;
