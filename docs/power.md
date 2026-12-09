@@ -241,3 +241,15 @@ ctest --test-dir sim/build -R orb_power --output-on-failure
    - USB 接入模式下验证 `ext1 GPIO3` Deep Sleep 兜底路径的电流与唤醒恢复。
 6. **测量点 6 — AXP2101 电量计与充电状态**：
    - 核对 `REG 0xA4`（电量百分比）、`REG 0x00 bit 5`（VBUS）和 `REG 0x01 bits [6:5]`（充电状态）是否与真实电池电压及充电灯一致，确认 `< 15%` 低电胶囊和充电胶囊准确切换。
+
+---
+
+## 7. 实板已确认遗留问题（Known Issues，暂不修复）
+
+以下两项问题于 2026-12-09 实板验收（固件 `ecde088`，串口日志 `live-accept-verify-20261209-142754.log`）中复现，按当前排期记录待后续专项修复：
+
+1. **扣放熄屏后翻回正面无法自动唤醒**（验收项 4）：
+   - **现象与日志证据**：将设备面朝下扣放约 `1 s` 后正常熄屏（`t=2113811 ms` / `t=2121088 ms`：`AMOLED sleep entered` + `QMI8658 entered 21 Hz low-power WoM`），但翻回正面后屏幕不亮，需触屏或按 PWR 键才恢复（`t=2118814 ms` / `t=2127079 ms`）。
+2. **`E gpio: gpio_install_isr_service(534): GPIO isr service already installed` 每次 WoM 唤醒打印一次，且扣放休眠期间在约 6 s 内连续刷屏 4,766 次**：
+   - **日志证据**：`live-accept-verify-20261209-142754.log` 共记录 `4,795` 次该错误；其中每次 60 s 空闲进 WoM 后 `1 ms` 内即触发一次唤醒（如 `t=62063 -> 62064 ms`、`t=225607 ms` 等），而在扣放休眠阶段（`t=2121106..2127079 ms`，约第 35 分钟）该报错密集刷屏 `4,766` 次。
+- **合并根因假设**：`orb_hal_power.c:execute_screen_off_sleep_cycle()` 的 `for (;;)` 休眠等待循环每轮都无条件调用 `arm_wake_gpios(true) -> gpio_install_isr_service(0)`（而 ISR 服务已在启动时安装，故每轮打印错误 534）；同时 QMI8658 在 21 Hz 低功耗 WoM 模式下 `INT1 (GPIO21)` 立即/持续触发高电平，且其输出寄存器 `AX_L..GZ_H` 在退出 WoM 软复位前保持冻结在扣放时的旧值（`az ≈ -0.97 g < -0.25 g`）。因此 `facedown == true` 分支每次被 WoM 唤醒读到冻结的旧 `az` 后都走 `continue` 留在循环中空转（`~800 Hz` 刷屏报错），翻回正面也无法退出休眠，直到外部触摸或 PWR 中断跳出循环。
