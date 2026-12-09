@@ -206,8 +206,11 @@ esp_err_t orb_hal_display_init(void)
             .rotation              = cfg.rotation,
             .hor_res               = BSP_LCD_H_RES,
             .ver_res               = BSP_LCD_V_RES,
-            .buffer_height         = 50,
-            .use_psram             = true,
+            /* 12-line double buffer in internal DMA SRAM (466*12*2*2 = 21.8 KB):
+             * avoids spi_master's 46.6 KB bounce-buffer spike (use_psram=true without
+             * direct DMA) and avoids PSRAM EDMA TX underflow at 40 MHz QSPI. */
+            .buffer_height         = 12,
+            .use_psram             = false,
             .enable_ppa_accel      = false,
             .require_double_buffer = true,
         },

@@ -126,6 +126,7 @@ static bool                     s_afe_vad_active = false;
 static const esp_afe_sr_iface_t *s_afe_handle    = NULL;
 static esp_afe_sr_data_t        *s_afe_data      = NULL;
 static TaskHandle_t             s_cli_task       = NULL;
+static orb_hal_cli_cb_t         s_cli_cb         = NULL;
 static StaticTask_t             s_afe_feed_tcb;
 static StackType_t             *s_afe_feed_stack = NULL;
 
@@ -518,6 +519,11 @@ static esp_err_t init_codecs(void)
 
 /* ---- Serial Command Trigger Task for On-Board Selftest ---- */
 
+void orb_hal_audio_set_cli_cb(orb_hal_cli_cb_t cb)
+{
+    s_cli_cb = cb;
+}
+
 static void audio_serial_cli_task(void *arg)
 {
     (void)arg;
@@ -535,6 +541,8 @@ static void audio_serial_cli_task(void *arg)
             if (strcmp(line, "audio_selftest") == 0 || strcmp(line, "selftest") == 0) {
                 ESP_LOGI(TAG, "Serial command '%s' received -> running orb_audio_selftest()", line);
                 orb_audio_selftest();
+            } else if (pos > 0 && s_cli_cb) {
+                s_cli_cb(line);
             }
             pos = 0;
         } else if (pos + 1 < sizeof(line)) {

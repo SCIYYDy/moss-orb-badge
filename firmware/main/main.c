@@ -45,6 +45,41 @@ static void log_mem_snapshot(const char *stage)
              (unsigned)(ps_min / 1024));
 }
 
+static atomic_bool s_tls_probe_running = false;
+
+static void tls_probe_task_fn(void *arg)
+{
+    (void)arg;
+    log_mem_snapshot("before_tls_probe");
+    orb_http_response_t resp;
+    int rc = orb_http_get_to_mem("https://api.mosi.cn/v1/models", NULL, 0,
+                                 10000, 10000, 4096, &resp);
+    ESP_LOGI(TAG, "tls_probe https://api.mosi.cn/v1/models rc=%d status=%d body_len=%u",
+             rc, resp.status_code, (unsigned)resp.body_len);
+    orb_http_response_free(&resp);
+    log_mem_snapshot("after_tls_probe");
+    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    atomic_store(&s_tls_probe_running, false);
+    vTaskDelete(NULL);
+}
+
+static void on_serial_cli_cmd(const char *line)
+{
+    if (!line) return;
+    if (strcmp(line, "mem") == 0) {
+        log_mem_snapshot("cli_mem");
+        heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    } else if (strcmp(line, "tls_probe") == 0) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&s_tls_probe_running, &expected, true)) {
+            if (xTaskCreatePinnedToCore(tls_probe_task_fn, "orb_tls_probe", 6144, NULL, 3, NULL, 0) != pdPASS) {
+                atomic_store(&s_tls_probe_running, false);
+                ESP_LOGE(TAG, "tls_probe: failed to create task");
+            }
+        }
+    }
+}
+
 /*
  * Firmware task topology (ESP32-S3 dual-core, PSRAM stacks where SPI-flash safe):
  *   - wifi / tiT (LwIP)  : Core 0 / Any, Prio 23 / 18, Internal SRAM (ESP-IDF defaults)
@@ -317,6 +352,7 @@ void app_main(void)
     } else {
         ESP_LOGW(TAG, "orb_platform_fs_init failed; /media unavailable");
     }
+    log_mem_snapshot("after_fs");
 
     orb_live_set_lvgl_lock(orb_hal_display_lock, orb_hal_display_unlock);
 
@@ -325,8 +361,10 @@ void app_main(void)
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
     orb_hal_power_apply_wifi_ps(false);
+    log_mem_snapshot("after_net_init");
 
     mount_font_assets();
+    log_mem_snapshot("after_fonts");
 
     bool ui_ok = false;
     if (orb_hal_display_lock(UINT32_MAX)) {
@@ -334,6 +372,7 @@ void app_main(void)
             ESP_LOGE(TAG, "orb_ui_init failed");
         } else {
             ui_ok = true;
+            log_mem_snapshot("after_ui_init");
 #ifdef ORB_USE_FAKE_BACKENDS
             ESP_LOGW(TAG, "ORB_USE_FAKE_BACKENDS enabled: using fake app backends");
             orb_live_use_fake_all();
@@ -342,6 +381,7 @@ void app_main(void)
             ESP_LOGI(TAG, "Real cloud backends registered (MOSS / Meeting / Frame)");
 #endif
             orb_sys_boot_evaluate();
+            log_mem_snapshot("after_boot_eval");
         }
         orb_hal_display_unlock();
     } else {
@@ -393,6 +433,8 @@ void app_main(void)
     }
 
     log_mem_snapshot("boot_after_ui");
+    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    orb_hal_audio_set_cli_cb(on_serial_cli_cmd);
 
     /* UI timers and display refresh run inside esp_lv_adapter task; main services sleep/wake */
     while (true) {

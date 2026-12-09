@@ -2,6 +2,7 @@
 #include "orb_platform.h"
 #include "orb_power.h"
 #include "sys/orb_ota_ext.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
@@ -12,6 +13,17 @@
 static const char *TAG = "orb_hal";
 static const char *ORB_NVS_NS = "orb";
 static bool s_nvs_erased_on_boot = false;
+
+static void hal_log_mem(const char *stage)
+{
+    size_t f = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t m = heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t l = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    size_t d = heap_caps_get_free_size(MALLOC_CAP_DMA);
+    ESP_LOGI("orb_mem", "[%s] INT free=%u B (%u KB) min=%u B (%u KB) maxblk=%u B | DMA=%u KB",
+             stage, (unsigned)f, (unsigned)(f / 1024),
+             (unsigned)m, (unsigned)(m / 1024), (unsigned)l, (unsigned)(d / 1024));
+}
 
 bool orb_platform_nvs_was_erased_on_boot(void)
 {
@@ -48,6 +60,7 @@ esp_err_t orb_hal_init(void)
      * loses any prior ota_txn record. Latch s_nvs_erased_on_boot so OTA boot
      * recovery enters its conservative path (allow_format=false, no destructive
      * assets flash, fail PENDING_VERIFY self-test). */
+    hal_log_mem("hal_entry");
     s_nvs_erased_on_boot = false;
     esp_err_t ret = nvs_flash_init();
     if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND) {
@@ -65,12 +78,14 @@ esp_err_t orb_hal_init(void)
         ESP_LOGE(TAG, "nvs_flash_init failed: %s", esp_err_to_name(ret));
         return ret;
     }
+    hal_log_mem("after_nvs");
 
     /* 2. Display + Touch (also brings up shared BSP I2C1 bus) */
     ret = orb_hal_display_init();
     if (ret != ESP_OK) {
         return ret;
     }
+    hal_log_mem("after_disp");
 
     /* 3. Secondary peripherals (non-fatal if absent/unpowered during bring-up) */
     if (orb_hal_power_init() != ESP_OK) {
@@ -82,12 +97,15 @@ esp_err_t orb_hal_init(void)
     if (orb_hal_buttons_init() != ESP_OK) {
         ESP_LOGW(TAG, "Continuing without GPIO buttons");
     }
+    hal_log_mem("after_pwr_imu_btn");
     if (orb_hal_audio_init() != ESP_OK) {
         ESP_LOGW(TAG, "Continuing without audio codecs");
     }
+    hal_log_mem("after_audio");
 
     (void)orb_hal_power_configure_pm();
     orb_power_set_platform_ops(&s_hal_power_ops);
+    hal_log_mem("after_pm");
 
     return ESP_OK;
 }
