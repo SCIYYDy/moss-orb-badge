@@ -224,14 +224,23 @@ static void test_rejection_and_preservation(void)
     CHECK(orb_imu_cal_finish_and_save(&col, NULL) == ORB_IMU_CAL_ERR_NOT_FACE_UP,
           "tilted surface must return ERR_NOT_FACE_UP");
 
-    /* F. Out-of-range accel offset (0.18g > 0.15g bound) */
+    /* F. Out-of-range accel X/Y offset (0.09g > 0.06g tightened bound, still within 0.12g tilt check) */
     orb_imu_cal_collect_begin(&col);
     for (int i = 0; i < 100; i++) {
-        orb_imu_data_t s = make_sample(0.18f, 0.0f, 0.98f, 0.0f, 0.0f, 0.0f);
+        orb_imu_data_t s = make_sample(0.09f, 0.0f, 0.99f, 0.0f, 0.0f, 0.0f);
         orb_imu_cal_collect_add(&col, &s);
     }
     CHECK(orb_imu_cal_finish_and_save(&col, NULL) == ORB_IMU_CAL_ERR_OUT_OF_RANGE,
-          "excessive accel offset must return ERR_OUT_OF_RANGE");
+          "excessive accel X/Y offset (>0.06g) must return ERR_OUT_OF_RANGE");
+
+    /* F2. Out-of-range accel Z offset (+0.11g > 0.08g bound) */
+    orb_imu_cal_collect_begin(&col);
+    for (int i = 0; i < 100; i++) {
+        orb_imu_data_t s = make_sample(0.0f, 0.0f, 1.11f, 0.0f, 0.0f, 0.0f);
+        orb_imu_cal_collect_add(&col, &s);
+    }
+    CHECK(orb_imu_cal_finish_and_save(&col, NULL) == ORB_IMU_CAL_ERR_OUT_OF_RANGE,
+          "excessive accel Z offset (>0.08g) must return ERR_OUT_OF_RANGE");
 
     /* G. Out-of-range gyro bias (14 dps > 10 dps bound while still) */
     orb_imu_cal_collect_begin(&col);

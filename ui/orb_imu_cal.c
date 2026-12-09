@@ -38,9 +38,9 @@ static bool offsets_within_bounds(float ax, float ay, float az, float gx, float 
         !isfinite(gx) || !isfinite(gy) || !isfinite(gz)) {
         return false;
     }
-    if (fabsf(ax) > ORB_IMU_CAL_MAX_ACCEL_OFF_G ||
-        fabsf(ay) > ORB_IMU_CAL_MAX_ACCEL_OFF_G ||
-        fabsf(az) > ORB_IMU_CAL_MAX_ACCEL_OFF_G) {
+    if (fabsf(ax) > ORB_IMU_CAL_MAX_ACCEL_XY_OFF_G ||
+        fabsf(ay) > ORB_IMU_CAL_MAX_ACCEL_XY_OFF_G ||
+        fabsf(az) > ORB_IMU_CAL_MAX_ACCEL_Z_OFF_G) {
         return false;
     }
     if (fabsf(gx) > ORB_IMU_CAL_MAX_GYRO_OFF_DPS ||

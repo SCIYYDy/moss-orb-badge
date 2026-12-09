@@ -104,6 +104,7 @@ typedef struct {
 } net_evt_msg_t;
 
 static SemaphoreHandle_t   s_mu = NULL;
+static SemaphoreHandle_t   s_prov_mu = NULL;
 static QueueHandle_t       s_evt_q = NULL;
 static TaskHandle_t        s_evt_task = NULL;
 static bool                s_inited = false;
@@ -148,6 +149,16 @@ static void release_ble_memory_once(const char *reason)
 #else
     (void)reason;
 #endif
+}
+
+static void lock_prov(void)
+{
+    if (s_prov_mu) xSemaphoreTake(s_prov_mu, portMAX_DELAY);
+}
+
+static void unlock_prov(void)
+{
+    if (s_prov_mu) xSemaphoreGive(s_prov_mu);
 }
 
 static void lock_state(void)
@@ -263,12 +274,14 @@ bool orb_net_clear_api_key(void)
 
 bool orb_net_clear_wifi(void)
 {
+    lock_prov();
     if (s_prov_mgr_inited) {
         wifi_prov_mgr_stop_provisioning();
         wifi_prov_mgr_reset_provisioning();
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
     }
+    unlock_prov();
     (void)esp_wifi_disconnect();
     esp_err_t err = esp_wifi_restore();
     lock_state();
@@ -443,11 +456,13 @@ static __attribute__((noinline)) void handle_net_evt_msg(const net_evt_msg_t *ms
             lock_state();
             s_prov.active = false;
             unlock_state();
+            lock_prov();
             if (s_prov_mgr_inited) {
                 wifi_prov_mgr_deinit();
                 s_prov_mgr_inited = false;
             }
             release_ble_memory_once("prov_end");
+            unlock_prov();
             emit_status();
             break;
 
@@ -542,6 +557,9 @@ int orb_net_init(void)
     if (!s_mu) {
         s_mu = xSemaphoreCreateMutex();
     }
+    if (!s_prov_mu) {
+        s_prov_mu = xSemaphoreCreateMutex();
+    }
     if (!s_evt_q) {
         s_evt_q = xQueueCreate(ORB_NET_EVT_QUEUE_LEN, sizeof(net_evt_msg_t));
         if (!s_evt_q) return ORB_NET_ERR_NOMEM;
@@ -583,7 +601,9 @@ int orb_net_init(void)
         /* Reflect connecting state immediately so boot onboarding does not start BLE prov */
         s_status.state = ORB_WIFI_CONNECTING;
         /* Already provisioned: reclaim BLE controller/NimBLE DRAM for Wi-Fi/TLS/AFE */
+        lock_prov();
         release_ble_memory_once("already_provisioned");
+        unlock_prov();
         ESP_ERROR_CHECK(esp_wifi_start());
     }
 
@@ -632,7 +652,10 @@ int orb_net_start_provisioning(bool force_reset)
         if (rc != ORB_NET_OK) return rc;
     }
 
+    lock_prov();
+
     if (s_bt_mem_released) {
+        unlock_prov();
         if (!force_reset) {
             return ORB_NET_OK;
         }
@@ -655,6 +678,7 @@ int orb_net_start_provisioning(bool force_reset)
     };
     esp_err_t err = wifi_prov_mgr_init(cfg);
     if (err != ESP_OK) {
+        unlock_prov();
         ESP_LOGE(TAG, "wifi_prov_mgr_init failed: %s", esp_err_to_name(err));
         return ORB_NET_ERR_IO;
     }
@@ -670,6 +694,7 @@ int orb_net_start_provisioning(bool force_reset)
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
         release_ble_memory_once("already_provisioned");
+        unlock_prov();
         esp_wifi_start();
         return ORB_NET_OK;
     }
@@ -691,12 +716,14 @@ int orb_net_start_provisioning(bool force_reset)
         ESP_LOGE(TAG, "wifi_prov_mgr_start_provisioning failed: %s", esp_err_to_name(err));
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
+        unlock_prov();
         return ORB_NET_ERR_IO;
     }
 
 #ifndef ORB_NET_DISABLE_LEGACY_BLE_KEY_EP
     wifi_prov_mgr_endpoint_register(ORB_CUSTOM_EP, prov_custom_api_key_handler, NULL);
 #endif
+    unlock_prov();
 
     lock_state();
     s_prov.active = true;
@@ -709,12 +736,14 @@ int orb_net_start_provisioning(bool force_reset)
 
 void orb_net_stop_provisioning(void)
 {
+    lock_prov();
     if (s_prov_mgr_inited) {
         wifi_prov_mgr_stop_provisioning();
         wifi_prov_mgr_deinit();
         s_prov_mgr_inited = false;
         release_ble_memory_once("prov_stop");
     }
+    unlock_prov();
     lock_state();
     s_prov.active = false;
     unlock_state();

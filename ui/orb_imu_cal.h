@@ -27,12 +27,14 @@ extern "C" {
 #define ORB_IMU_CAL_MAX_ACCEL_SPAN_G  0.12f
 #define ORB_IMU_CAL_MAX_GYRO_STD_DPS  2.5f
 #define ORB_IMU_CAL_MAX_GYRO_SPAN_DPS 10.0f
-#define ORB_IMU_CAL_MIN_FACEUP_Z_G    0.85f
-#define ORB_IMU_CAL_MAX_TILT_XY_G     0.20f
-#define ORB_IMU_CAL_MIN_NORM_G        0.85f
-#define ORB_IMU_CAL_MAX_NORM_G        1.15f
-#define ORB_IMU_CAL_MAX_ACCEL_OFF_G   0.15f
-#define ORB_IMU_CAL_MAX_GYRO_OFF_DPS  10.0f
+#define ORB_IMU_CAL_MIN_FACEUP_Z_G     0.85f
+#define ORB_IMU_CAL_MAX_TILT_XY_G      0.12f /* >~6.9 deg tilt -> NOT_FACE_UP */
+#define ORB_IMU_CAL_MIN_NORM_G         0.85f
+#define ORB_IMU_CAL_MAX_NORM_G         1.15f
+#define ORB_IMU_CAL_MAX_ACCEL_XY_OFF_G 0.06f /* Tightened from 0.15g -> +/-60 mg (~3.4 deg) */
+#define ORB_IMU_CAL_MAX_ACCEL_Z_OFF_G  0.08f /* +/-80 mg on Z (covers real board +38 mg with >2x margin) */
+#define ORB_IMU_CAL_MAX_ACCEL_OFF_G    ORB_IMU_CAL_MAX_ACCEL_XY_OFF_G
+#define ORB_IMU_CAL_MAX_GYRO_OFF_DPS   10.0f
 
 typedef enum {
     ORB_IMU_CAL_OK = 0,

@@ -1760,9 +1760,34 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
 
 /* ---- Public API ---- */
 
+static portMUX_TYPE      s_web_life_spin = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_web_life_buf;
+static SemaphoreHandle_t s_web_life_mu = NULL;
+
+static void lock_web_lifecycle(void)
+{
+    portENTER_CRITICAL(&s_web_life_spin);
+    if (!s_web_life_mu) {
+        s_web_life_mu = xSemaphoreCreateMutexStatic(&s_web_life_buf);
+    }
+    portEXIT_CRITICAL(&s_web_life_spin);
+    if (s_web_life_mu) {
+        xSemaphoreTake(s_web_life_mu, portMAX_DELAY);
+    }
+}
+
+static void unlock_web_lifecycle(void)
+{
+    if (s_web_life_mu) {
+        xSemaphoreGive(s_web_life_mu);
+    }
+}
+
 esp_err_t orb_web_start(const orb_web_config_t *cfg)
 {
+    lock_web_lifecycle();
     if (s_web.server != NULL) {
+        unlock_web_lifecycle();
         return ESP_OK;
     }
 
@@ -1791,6 +1816,7 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     if (!s_web.token_mux)  s_web.token_mux  = xSemaphoreCreateMutex();
     if (!s_web.upload_mux) s_web.upload_mux = xSemaphoreCreateMutex();
     if (!s_web.token_mux || !s_web.upload_mux) {
+        unlock_web_lifecycle();
         return ESP_ERR_NO_MEM;
     }
 
@@ -1811,6 +1837,7 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     esp_err_t err = httpd_start(&s_web.server, &hcfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        unlock_web_lifecycle();
         return err;
     }
 
@@ -1835,14 +1862,20 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
 
     ESP_LOGI(TAG, "orb_web started on port %u (lan_only=%d, one_time_token=%d)",
              (unsigned)s_web.cfg.port, (int)s_web.cfg.lan_only, (int)s_web.cfg.one_time_token);
+    unlock_web_lifecycle();
     return ESP_OK;
 }
 
 esp_err_t orb_web_stop(void)
 {
-    if (!s_web.server) return ESP_OK;
+    lock_web_lifecycle();
+    if (!s_web.server) {
+        unlock_web_lifecycle();
+        return ESP_OK;
+    }
     esp_err_t err = httpd_stop(s_web.server);
     s_web.server = NULL;
+    unlock_web_lifecycle();
     return err;
 }
 
