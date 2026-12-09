@@ -36,6 +36,9 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "moss_worker_task_fn",
     "esp_websocket_client_task",
     "ws_tx_task_fn",
+    "esp_event_loop_run_task",
+    "net_event_handler",
+    "net_evt_worker_task",
 )
 
 # Static helper functions genuinely inlined by Xtensa GCC (-O2) under our build
@@ -97,6 +100,15 @@ FUNCTION_LIMITS: dict[str, int] = {
     "orb_ws_send_binary": 128,
     "orb_ws_close": 128,
     "orb_ws_destroy": 128,
+    # Default event loop (`sys_evt`) & offloaded `orb_net_evt` worker
+    "net_event_handler": 160,
+    "net_evt_worker_task": 256,
+    "handle_net_evt_msg": 256,
+    "emit_status": 160,
+    "on_net_status_changed": 256,
+    "orb_web_start": 320,
+    "push_web_state_to_ui": 192,
+    "orb_net_has_api_key": 128,
 }
 
 
@@ -259,6 +271,32 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
         ),
         notes="Dedicated TX task; reserve covers mbedTLS ssl_write + LwIP send + error dispatch.",
     ),
+    CallChainSpec(
+        name="sys_evt default event loop -> net_event_handler (enqueue only)",
+        task_name="sys_evt",
+        max_static_bytes=400,
+        leaf_reserve_bytes=1280,
+        chain=(
+            "esp_event_loop_run_task",
+            "esp_event_loop_run",
+            "net_event_handler",
+        ),
+        notes="Thin sys_evt callback only enqueues to orb_net_evt; prevents IP_EVENT_STA_GOT_IP stack overflow.",
+    ),
+    CallChainSpec(
+        name="orb_net_evt Wi-Fi GOT_IP -> on_net_status_changed -> orb_web_start",
+        task_name="orb_net_evt",
+        max_static_bytes=1024,
+        leaf_reserve_bytes=2560,
+        chain=(
+            "net_evt_worker_task",
+            "handle_net_evt_msg",
+            "emit_status",
+            "on_net_status_changed",
+            "orb_web_start",
+        ),
+        notes="Dedicated internal-SRAM worker for NVS/SNTP/BLE-release/httpd_start (offloaded from sys_evt).",
+    ),
 )
 
 
@@ -368,6 +406,7 @@ def load_task_stack_budgets(
     """Resolve task stack sizes from authoritative C definitions & sdkconfig."""
     moss_src = repo_root / "ui/apps/moss/orb_moss_live.c"
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
+    wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
     esp_ws_src = (
         repo_root
         / "firmware/managed_components/espressif__esp_websocket_client/esp_websocket_client.c"
@@ -375,10 +414,13 @@ def load_task_stack_budgets(
 
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
     ws_tx_stack = _extract_c_macro(ws_src, "ORB_WS_TX_TASK_STACK")
+    net_evt_stack = _extract_c_macro(wifi_src, "ORB_NET_EVT_TASK_STACK_BYTES")
     ws_rx_stack, ws_rx_src_desc = _extract_ws_client_task_stack(repo_root, ws_src, esp_ws_src)
 
-    # Verify PSRAM stack capability in sdkconfig if available (default firmware/sdkconfig).
+    # Verify PSRAM stack capability and resolve sys_evt stack size from sdkconfig/defaults.
     moss_region = "PSRAM"
+    sys_evt_stack = 2304
+    sys_evt_src_desc = "ESP-IDF default (2304 B)"
     if sdkconfig_path and sdkconfig_path.is_file():
         cfg = parse_sdkconfig(sdkconfig_path)
         ext_mem = cfg.get("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM")
@@ -387,6 +429,9 @@ def load_task_stack_budgets(
                 f"{sdkconfig_path}: CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM={ext_mem!r} "
                 f"(required 'y' for orb_moss_live PSRAM stack)"
             )
+        if "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE" in cfg:
+            sys_evt_stack = int(cfg["CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE"])
+            sys_evt_src_desc = f"{sdkconfig_path.name} (CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE)"
     else:
         defaults_path = repo_root / "firmware/sdkconfig.defaults"
         if defaults_path.is_file():
@@ -395,6 +440,9 @@ def load_task_stack_budgets(
                 raise ValueError(
                     f"{defaults_path}: CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM must be 'y'"
                 )
+            if "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE" in cfg:
+                sys_evt_stack = int(cfg["CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE"])
+                sys_evt_src_desc = "firmware/sdkconfig.defaults (CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE)"
 
     return {
         "orb_moss_live": TaskBudget(
@@ -414,6 +462,18 @@ def load_task_stack_budgets(
             stack_bytes=ws_tx_stack,
             stack_region="Internal SRAM",
             source_desc="firmware/components/orb_net/orb_net_ws.c (ORB_WS_TX_TASK_STACK)",
+        ),
+        "sys_evt": TaskBudget(
+            task_name="sys_evt",
+            stack_bytes=sys_evt_stack,
+            stack_region="Internal SRAM",
+            source_desc=sys_evt_src_desc,
+        ),
+        "orb_net_evt": TaskBudget(
+            task_name="orb_net_evt",
+            stack_bytes=net_evt_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_net/orb_net_wifi.c (ORB_NET_EVT_TASK_STACK_BYTES)",
         ),
     }
 

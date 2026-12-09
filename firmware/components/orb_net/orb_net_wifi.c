@@ -11,6 +11,7 @@
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/queue.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "nvs.h"
@@ -76,7 +77,35 @@ void orb_net_sleep_ms(uint32_t ms)
 
 /* ---- State & Mutex ---- */
 
+/* Dedicated internal-SRAM worker task for Wi-Fi/IP/Prov/SNTP events.
+ * Keeps ESP-IDF's default event loop task (`sys_evt`) thin (enqueue-only) so
+ * NVS reads, SNTP init, BLE release, and orb_web/httpd startup never run on
+ * `sys_evt`'s small stack. Stack MUST reside in Internal SRAM (touches NVS/Flash). */
+#define ORB_NET_EVT_TASK_STACK_BYTES 5120U
+#define ORB_NET_EVT_QUEUE_LEN        16U
+
+typedef enum {
+    NET_EVT_NONE = 0,
+    NET_EVT_STA_START,
+    NET_EVT_STA_DISCONNECTED,
+    NET_EVT_STA_GOT_IP,
+    NET_EVT_PROV_START,
+    NET_EVT_PROV_CRED_RECV,
+    NET_EVT_PROV_CRED_FAIL,
+    NET_EVT_PROV_CRED_SUCCESS,
+    NET_EVT_PROV_END,
+    NET_EVT_SNTP_SYNCED,
+} net_evt_kind_t;
+
+typedef struct {
+    net_evt_kind_t kind;
+    uint32_t       ip_addr;
+    char           ssid[33];
+} net_evt_msg_t;
+
 static SemaphoreHandle_t   s_mu = NULL;
+static QueueHandle_t       s_evt_q = NULL;
+static TaskHandle_t        s_evt_task = NULL;
 static bool                s_inited = false;
 static bool                s_sntp_started = false;
 static bool                s_prov_mgr_inited = false;
@@ -144,11 +173,10 @@ static void emit_status(void)
 static void sntp_sync_cb(struct timeval *tv)
 {
     (void)tv;
-    lock_state();
-    s_status.sntp_synced = true;
-    unlock_state();
-    ESP_LOGI(TAG, "SNTP time synchronized");
-    emit_status();
+    if (s_evt_q) {
+        net_evt_msg_t msg = { .kind = NET_EVT_SNTP_SYNCED };
+        (void)xQueueSend(s_evt_q, &msg, 0);
+    }
 }
 
 static void ensure_sntp_started(void)
@@ -204,9 +232,10 @@ bool orb_net_set_api_key(const char *api_key)
 
 bool orb_net_has_api_key(void)
 {
-    char tmp[256];
-    bool ok = orb_net_get_api_key(tmp, sizeof(tmp));
-    secure_zero(tmp, sizeof(tmp));
+    char probe[8];
+    orb_kv_err_t er = orb_platform_kv_get_str_ex(ORB_API_KEY_KV, probe, sizeof(probe));
+    bool ok = (er == ORB_KV_ERR_SPACE) || (er == ORB_KV_OK && probe[0] != '\0');
+    secure_zero(probe, sizeof(probe));
     return ok;
 }
 
@@ -317,12 +346,12 @@ static esp_err_t prov_custom_api_key_handler(uint32_t session_id,
 
 /* ---- Wi-Fi & Provisioning Event Handlers ---- */
 
-static void net_event_handler(void *arg, esp_event_base_t base,
-                              int32_t event_id, void *event_data)
+/* Runs on `orb_net_evt` (5120 B Internal SRAM stack) — safe for NVS, SNTP, BLE release, and orb_web/httpd. */
+static __attribute__((noinline)) void handle_net_evt_msg(const net_evt_msg_t *msg)
 {
-    (void)arg;
-    if (base == WIFI_EVENT) {
-        if (event_id == WIFI_EVENT_STA_START) {
+    if (!msg) return;
+    switch (msg->kind) {
+        case NET_EVT_STA_START:
             lock_state();
             if (!s_prov.active) {
                 s_status.state = ORB_WIFI_CONNECTING;
@@ -330,7 +359,9 @@ static void net_event_handler(void *arg, esp_event_base_t base,
             unlock_state();
             esp_wifi_connect();
             emit_status();
-        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            break;
+
+        case NET_EVT_STA_DISCONNECTED: {
             lock_state();
             s_status.ip[0] = '\0';
             s_status.rssi = 0;
@@ -343,67 +374,151 @@ static void net_event_handler(void *arg, esp_event_base_t base,
                 esp_wifi_connect();
             }
             emit_status();
+            break;
+        }
+
+        case NET_EVT_STA_GOT_IP: {
+            /* Keep wifi_ap_record_t (~300 B) off the task stack */
+            wifi_ap_record_t *ap = (wifi_ap_record_t *)orb_net_calloc(1, sizeof(*ap));
+            if (ap) {
+                (void)esp_wifi_sta_get_ap_info(ap);
+            }
+            esp_ip4_addr_t ip = { .addr = msg->ip_addr };
+            bool has_key = orb_net_has_api_key();
+
+            lock_state();
+            s_status.state = ORB_WIFI_CONNECTED;
+            if (ap && ap->ssid[0] != '\0') {
+                snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)ap->ssid);
+            }
+            snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ip));
+            s_status.rssi = ap ? ap->rssi : 0;
+            s_status.has_api_key = has_key;
+            char ssid_log[33];
+            char ip_log[16];
+            int8_t rssi_log = s_status.rssi;
+            snprintf(ssid_log, sizeof(ssid_log), "%s", s_status.ssid);
+            snprintf(ip_log, sizeof(ip_log), "%s", s_status.ip);
+            unlock_state();
+
+            orb_net_free(ap);
+
+            ESP_LOGI(TAG, "Wi-Fi connected: SSID=%s IP=%s RSSI=%d", ssid_log, ip_log, (int)rssi_log);
+            ensure_sntp_started();
+            emit_status();
+            break;
+        }
+
+        case NET_EVT_PROV_START:
+            lock_state();
+            s_prov.active = true;
+            s_status.state = ORB_WIFI_PROVISIONING;
+            unlock_state();
+            emit_status();
+            break;
+
+        case NET_EVT_PROV_CRED_RECV:
+            lock_state();
+            snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", msg->ssid);
+            s_status.state = ORB_WIFI_CONNECTING;
+            unlock_state();
+            ESP_LOGI(TAG, "Provisioning received Wi-Fi credentials for SSID=%s", msg->ssid);
+            emit_status();
+            break;
+
+        case NET_EVT_PROV_CRED_FAIL:
+            lock_state();
+            s_status.state = ORB_WIFI_FAILED;
+            unlock_state();
+            ESP_LOGW(TAG, "Provisioning STA connect failed; waiting for retry");
+            wifi_prov_mgr_reset_sm_state_on_failure();
+            emit_status();
+            break;
+
+        case NET_EVT_PROV_CRED_SUCCESS:
+            ESP_LOGI(TAG, "Provisioning succeeded");
+            break;
+
+        case NET_EVT_PROV_END:
+            lock_state();
+            s_prov.active = false;
+            unlock_state();
+            if (s_prov_mgr_inited) {
+                wifi_prov_mgr_deinit();
+                s_prov_mgr_inited = false;
+            }
+            release_ble_memory_once("prov_end");
+            emit_status();
+            break;
+
+        case NET_EVT_SNTP_SYNCED:
+            lock_state();
+            s_status.sntp_synced = true;
+            unlock_state();
+            ESP_LOGI(TAG, "SNTP time synchronized");
+            emit_status();
+            break;
+
+        default:
+            break;
+    }
+}
+
+static void net_evt_worker_task(void *arg)
+{
+    (void)arg;
+    net_evt_msg_t msg;
+    while (true) {
+        if (xQueueReceive(s_evt_q, &msg, portMAX_DELAY) == pdTRUE) {
+            handle_net_evt_msg(&msg);
+        }
+    }
+}
+
+/* Thin callback on ESP-IDF default event loop (`sys_evt`): ONLY enqueues a small
+ * notification to `orb_net_evt` so `sys_evt` never runs NVS/SNTP/orb_web/UI work. */
+static void net_event_handler(void *arg, esp_event_base_t base,
+                              int32_t event_id, void *event_data)
+{
+    (void)arg;
+    if (!s_evt_q) return;
+
+    net_evt_msg_t msg;
+    memset(&msg, 0, sizeof(msg));
+
+    if (base == WIFI_EVENT) {
+        if (event_id == WIFI_EVENT_STA_START) {
+            msg.kind = NET_EVT_STA_START;
+        } else if (event_id == WIFI_EVENT_STA_DISCONNECTED) {
+            msg.kind = NET_EVT_STA_DISCONNECTED;
         }
     } else if (base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ev = (const ip_event_got_ip_t *)event_data;
-        wifi_ap_record_t ap = {0};
-        esp_wifi_sta_get_ap_info(&ap);
-
-        lock_state();
-        s_status.state = ORB_WIFI_CONNECTED;
-        snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)ap.ssid);
-        snprintf(s_status.ip, sizeof(s_status.ip), IPSTR, IP2STR(&ev->ip_info.ip));
-        s_status.rssi = ap.rssi;
-        s_status.has_api_key = orb_net_has_api_key();
-        unlock_state();
-
-        ESP_LOGI(TAG, "Wi-Fi connected: SSID=%s IP=%s RSSI=%d", s_status.ssid, s_status.ip, s_status.rssi);
-        ensure_sntp_started();
-        emit_status();
+        msg.kind = NET_EVT_STA_GOT_IP;
+        if (ev) {
+            msg.ip_addr = ev->ip_info.ip.addr;
+        }
     } else if (base == WIFI_PROV_EVENT) {
         switch (event_id) {
-            case WIFI_PROV_START:
-                lock_state();
-                s_prov.active = true;
-                s_status.state = ORB_WIFI_PROVISIONING;
-                unlock_state();
-                emit_status();
-                break;
-            case WIFI_PROV_CRED_RECV: {
-                const wifi_sta_config_t *sta = (const wifi_sta_config_t *)event_data;
-                lock_state();
-                snprintf(s_status.ssid, sizeof(s_status.ssid), "%.32s", (const char *)sta->ssid);
-                s_status.state = ORB_WIFI_CONNECTING;
-                unlock_state();
-                ESP_LOGI(TAG, "Provisioning received Wi-Fi credentials for SSID=%s", s_status.ssid);
-                emit_status();
-                break;
-            }
-            case WIFI_PROV_CRED_FAIL:
-                lock_state();
-                s_status.state = ORB_WIFI_FAILED;
-                unlock_state();
-                ESP_LOGW(TAG, "Provisioning STA connect failed; waiting for retry");
-                wifi_prov_mgr_reset_sm_state_on_failure();
-                emit_status();
-                break;
-            case WIFI_PROV_CRED_SUCCESS:
-                ESP_LOGI(TAG, "Provisioning succeeded");
-                break;
-            case WIFI_PROV_END:
-                lock_state();
-                s_prov.active = false;
-                unlock_state();
-                if (s_prov_mgr_inited) {
-                    wifi_prov_mgr_deinit();
-                    s_prov_mgr_inited = false;
+            case WIFI_PROV_START:        msg.kind = NET_EVT_PROV_START;        break;
+            case WIFI_PROV_CRED_FAIL:    msg.kind = NET_EVT_PROV_CRED_FAIL;    break;
+            case WIFI_PROV_CRED_SUCCESS: msg.kind = NET_EVT_PROV_CRED_SUCCESS; break;
+            case WIFI_PROV_END:          msg.kind = NET_EVT_PROV_END;          break;
+            case WIFI_PROV_CRED_RECV:
+                msg.kind = NET_EVT_PROV_CRED_RECV;
+                if (event_data) {
+                    const wifi_sta_config_t *sta = (const wifi_sta_config_t *)event_data;
+                    memcpy(msg.ssid, sta->ssid, 32);
+                    msg.ssid[32] = '\0';
                 }
-                release_ble_memory_once("prov_end");
-                emit_status();
                 break;
             default:
                 break;
         }
+    }
+
+    if (msg.kind != NET_EVT_NONE) {
+        (void)xQueueSend(s_evt_q, &msg, 0);
     }
 }
 
@@ -426,6 +541,17 @@ int orb_net_init(void)
 
     if (!s_mu) {
         s_mu = xSemaphoreCreateMutex();
+    }
+    if (!s_evt_q) {
+        s_evt_q = xQueueCreate(ORB_NET_EVT_QUEUE_LEN, sizeof(net_evt_msg_t));
+        if (!s_evt_q) return ORB_NET_ERR_NOMEM;
+    }
+    if (!s_evt_task) {
+        /* Internal SRAM stack required because worker touches NVS/Flash and starts orb_web/httpd */
+        if (xTaskCreatePinnedToCore(net_evt_worker_task, "orb_net_evt",
+                                    ORB_NET_EVT_TASK_STACK_BYTES, NULL, 5, &s_evt_task, 0) != pdPASS) {
+            return ORB_NET_ERR_NOMEM;
+        }
     }
     memset(&s_status, 0, sizeof(s_status));
     memset(&s_prov, 0, sizeof(s_prov));

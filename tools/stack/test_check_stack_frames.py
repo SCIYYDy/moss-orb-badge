@@ -274,6 +274,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         (fake_repo / "firmware/managed_components/espressif__esp_websocket_client").mkdir(parents=True)
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
         ws_c = fake_repo / "firmware/components/orb_net/orb_net_ws.c"
         ws_txt = (REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c").read_text(encoding="utf-8")
         # Shrink ORB_WS_TX_TASK_STACK below WS TX worst-case static+reserve (640+2560=3200 B).
@@ -453,6 +454,20 @@ class StackAuditHardeningTests(unittest.TestCase):
         res = self._run_cli(objdump_path=mock, sdkconfig=bad_sdk)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM", res.stderr)
+
+    def test_rejects_bloated_sys_evt_net_event_handler(self) -> None:
+        """Regression guard: putting large structs (e.g. wifi_ap_record_t) back onto
+        sys_evt's net_event_handler must fail the stack audit."""
+        mock = self.tmp_dir / "sys_evt_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"net_event_handler": 400}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("net_event_handler", res.stderr)
 
 
 if __name__ == "__main__":
