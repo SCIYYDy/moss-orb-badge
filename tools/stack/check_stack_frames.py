@@ -798,11 +798,32 @@ def _scan_function_dyn_sp(
     return [f"{fn_sym}: {h.raw_line}" for h in cur_insns if _is_dyn_sp_insn(h.text)]
 
 
+_SYMTAB_FN_RE = re.compile(
+    r"^([0-9a-fA-F]+)\s+\S+\s+F\s+\S+\s+([0-9a-fA-F]+)\s+(?:\.\S+\s+)?(\S+)\s*$"
+)
+
+
+def parse_symtab_fn_sizes(symtab_text: str) -> dict[tuple[int, str], int]:
+    """Parse `objdump -t` output into `{(start_addr, exact_sym): st_size}` for ELF functions."""
+    sizes: dict[tuple[int, str], int] = {}
+    for line in symtab_text.splitlines():
+        m = _SYMTAB_FN_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        size = int(m.group(2), 16)
+        sym = m.group(3)
+        if size > 0:
+            sizes[(addr, sym)] = size
+    return sizes
+
+
 def parse_disassembly_text(
     disasm_text: str,
     audited_symbols: set[str],
     *,
     resync_fn: Callable[[int, int], str] | None = None,
+    sym_sizes: dict[tuple[int, str], int] | None = None,
 ) -> ElfAuditData:
     """Parse Xtensa objdump `-d` output into function symbols, `entry` frames, and dynamic SP hits."""
     if not disasm_text or not disasm_text.strip():
@@ -825,6 +846,7 @@ def parse_disassembly_text(
     cur_sym: str | None = None
     cur_canon: str | None = None
     cur_fn_start: int = 0
+    cur_fn_end: int | None = None
     seen_entry = False
     cur_audited_insns: list[_InsnLine] = []
 
@@ -847,6 +869,8 @@ def parse_disassembly_text(
             cur_fn_start = int(m.group(1), 16)
             cur_sym = m.group(2)
             cur_canon = canonical_name(cur_sym)
+            cur_sz = sym_sizes.get((cur_fn_start, cur_sym), 0) if sym_sizes else 0
+            cur_fn_end = (cur_fn_start + cur_sz) if cur_sz > 0 else None
             disassembled_fns.setdefault(cur_canon, []).append(cur_sym)
             seen_entry = False
             cur_audited_insns = []
@@ -868,9 +892,14 @@ def parse_disassembly_text(
         if cur_canon in audited_symbols:
             im = _INSN_RE.match(line)
             if im and len(im.group(2)) % 2 == 0:
+                insn_addr = int(im.group(1), 16)
+                # Stop at ELF st_size boundary so trailing Xtensa .literal pools between
+                # functions are never mistaken for executable instructions of the prior fn.
+                if cur_fn_end is not None and insn_addr >= cur_fn_end:
+                    continue
                 cur_audited_insns.append(
                     _InsnLine(
-                        addr=int(im.group(1), 16),
+                        addr=insn_addr,
                         byte_len=len(im.group(2)) // 2,
                         text=im.group(3).strip(),
                         raw_line=line.strip(),
@@ -928,7 +957,19 @@ def parse_elf_frames(
             return ""
         return rproc.stdout
 
-    return parse_disassembly_text(proc.stdout, audited_symbols, resync_fn=_resync_range)
+    sym_sizes: dict[tuple[int, str], int] = {}
+    tproc = subprocess.run(
+        [objdump, "-t", elf_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if tproc.returncode == 0 and tproc.stdout:
+        sym_sizes = parse_symtab_fn_sizes(tproc.stdout)
+
+    return parse_disassembly_text(
+        proc.stdout, audited_symbols, resync_fn=_resync_range, sym_sizes=sym_sizes
+    )
 
 
 def resolve_audited_symbol(

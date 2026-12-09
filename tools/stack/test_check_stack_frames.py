@@ -504,6 +504,46 @@ class StackAuditHardeningTests(unittest.TestCase):
         self.assertIn("orb_afe_feed", res.stderr)
         self.assertIn("task stack 4096 B", res.stderr)
 
+    def test_ignores_trailing_literal_pool_bytes_beyond_elf_st_size(self) -> None:
+        """Trailing Xtensa .literal pool data after `sym_start + st_size` (e.g. a DRAM pointer
+        0x3fcb112a whose low 16 bits decode as `add.n a1, a1, a2`) must not trigger a false
+        positive, while a real dynamic SP instruction inside `[sym_start, sym_start + st_size)`
+        must still fail."""
+        symtab = "420c0dbc l     F .flash.text\t00000020 on_live_emotion\n"
+        sizes = csf.parse_symtab_fn_sizes(symtab)
+        self.assertEqual(sizes, {(0x420C0DBC, "on_live_emotion"): 0x20})
+
+        disasm_trailing_pool = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420c0dbc <on_live_emotion>:",
+                "420c0dbc:\t00a136        \tentry\ta1, 80",
+                "420c0dd8:\tf01d      \tretw.n",
+                "420c15f0:\t112a      \tadd.n\ta1, a1, a2",
+            ]
+        )
+        ok_data = csf.parse_disassembly_text(
+            disasm_trailing_pool, {"on_live_emotion"}, sym_sizes=sizes
+        )
+        self.assertEqual(ok_data.dyn_adjust, [])
+
+        disasm_in_body = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420c0dbc <on_live_emotion>:",
+                "420c0dbc:\t00a136        \tentry\ta1, 80",
+                "420c0dc4:\t112a      \tadd.n\ta1, a1, a2",
+                "420c0dd8:\tf01d      \tretw.n",
+            ]
+        )
+        bad_data = csf.parse_disassembly_text(
+            disasm_in_body, {"on_live_emotion"}, sym_sizes=sizes
+        )
+        self.assertEqual(len(bad_data.dyn_adjust), 1)
+        self.assertIn("420c0dc4", bad_data.dyn_adjust[0])
+
 
 if __name__ == "__main__":
     unittest.main()
