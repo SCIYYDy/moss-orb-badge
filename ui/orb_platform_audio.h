@@ -194,6 +194,19 @@ typedef struct {
 /** Mark whether an active cloud speech response is currently streaming (for exact underrun stats). */
 void orb_audio_play_set_stream_active(bool active);
 
+/**
+ * @brief Smoothly duck or restore playback stream gain (e.g. -14 dB during local barge-in
+ *        VAD detection while awaiting server response.audio.stop / input.completed).
+ *
+ * Applies a click-free fade to the voice stream BEFORE the DAC (preserving hardware MIC3
+ * AEC reference matching and real-time played_samples / subtitle alignment). UI SFX cues
+ * remain unducked. Auto-cleared on orb_audio_play_flush() or stream end.
+ */
+void orb_audio_play_set_duck(bool duck);
+
+/** Returns true when playback stream ducking is currently requested. */
+bool orb_audio_play_is_ducked(void);
+
 /** Snapshot playback buffer/underrun/loudness telemetry (optionally resetting window counters). */
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset);
 

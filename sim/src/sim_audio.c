@@ -1333,6 +1333,18 @@ void orb_audio_play_set_stream_active(bool active)
     (void)active;
 }
 
+static bool s_sim_ducked = false;
+
+void orb_audio_play_set_duck(bool duck)
+{
+    s_sim_ducked = duck;
+}
+
+bool orb_audio_play_is_ducked(void)
+{
+    return s_sim_ducked;
+}
+
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
 {
     (void)reset;

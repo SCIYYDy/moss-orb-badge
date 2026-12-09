@@ -38,6 +38,10 @@ typedef struct {
     uint32_t         input_speech_stopped;
     uint32_t         transcript_revised;
     uint32_t         barge_in_rejections;
+    uint32_t         local_duck_triggers;
+    uint32_t         local_duck_restores_reject;
+    uint32_t         local_duck_restores_timeout;
+    uint32_t         local_duck_stops;
     uint32_t         speaking_spans;
     uint64_t         uplink_ready_bytes_sent;
     uint64_t         uplink_ready_bytes_dropped;

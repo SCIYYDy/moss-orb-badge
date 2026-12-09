@@ -134,6 +134,8 @@ static int16_t          *s_sfx_buf         = NULL; /* PSRAM: 8 KB */
 static size_t            s_sfx_pos         = 0;
 static size_t            s_sfx_len         = 0;
 static orb_voice_dsp_t   s_voice_dsp;
+static bool              s_duck_target     = false;
+static float             s_duck_gain       = 1.0f;
 static TaskHandle_t      s_play_task       = NULL;
 
 /* Microphone / AFE capture state */
@@ -258,6 +260,11 @@ static bool render_mixed_frame(int16_t *out_320)
         s_stat_min_buf_ms = pre_ms;
     }
 
+    /* Smooth click-free ducking gain ramp (-14.0 dB = 0.20x): 40 ms fade-down, 180 ms fade-up */
+    static const float k_duck_min      = 0.20f;
+    static const float k_duck_down_step = (1.0f - 0.20f) / 640.0f;  /* 40 ms @ 16 kHz */
+    static const float k_duck_up_step   = (1.0f - 0.20f) / 2880.0f; /* 180 ms @ 16 kHz */
+
     bool allow_stream = !s_jbuf_buffering;
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
         bool has_stream = allow_stream && (s_play_count > 0);
@@ -265,8 +272,22 @@ static bool render_mixed_frame(int16_t *out_320)
         int32_t s_stream = 0;
         int32_t s_sfx    = 0;
 
+        if (s_duck_target) {
+            if (s_duck_gain > k_duck_min) {
+                s_duck_gain -= k_duck_down_step;
+                if (s_duck_gain < k_duck_min) s_duck_gain = k_duck_min;
+            }
+        } else if (s_duck_gain < 1.0f) {
+            s_duck_gain += k_duck_up_step;
+            if (s_duck_gain > 1.0f) s_duck_gain = 1.0f;
+        }
+
         if (has_stream) {
-            s_stream = orb_voice_dsp_process(&s_voice_dsp, s_play_ring[s_play_head]);
+            int16_t voice_lim = orb_volume_soft_limit_i16(
+                orb_voice_dsp_process(&s_voice_dsp, s_play_ring[s_play_head]));
+            s_stream = (s_duck_gain < 0.9999f)
+                     ? (int32_t)((float)voice_lim * s_duck_gain)
+                     : (int32_t)voice_lim;
             s_play_head = (s_play_head + 1U) % ORB_PLAY_RING_SAMPLES;
             s_play_count--;
             s_played_samples++;
@@ -1259,6 +1280,8 @@ uint64_t orb_audio_play_flush(void)
     s_stream_had_audio = false;
     s_jbuf_buffering   = false;
     s_in_underrun      = false;
+    s_duck_target      = false;
+    s_duck_gain        = 1.0f;
     orb_voice_dsp_reset(&s_voice_dsp);
     uint64_t snapshot  = s_played_samples;
     xSemaphoreGive(s_play_mtx);
@@ -1346,17 +1369,37 @@ void orb_audio_play_set_stream_active(bool active)
         s_jbuf_buffering      = true;
         s_jbuf_target_samples = ORB_JBUF_PREBUF_SAMPLES;
         s_jbuf_enter_ms       = orb_platform_uptime_ms();
+        s_duck_target         = false;
+        s_duck_gain           = 1.0f;
         orb_voice_dsp_reset(&s_voice_dsp);
     } else {
         s_jbuf_buffering   = false;
         s_stream_had_audio = false;
         s_in_underrun      = false;
+        s_duck_target      = false;
         wake = (s_play_count > 0);
     }
     xSemaphoreGive(s_play_mtx);
     if (wake && s_play_wake_sem) {
         xSemaphoreGive(s_play_wake_sem);
     }
+}
+
+void orb_audio_play_set_duck(bool duck)
+{
+    if (!s_play_mtx) return;
+    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+    s_duck_target = duck;
+    xSemaphoreGive(s_play_mtx);
+}
+
+bool orb_audio_play_is_ducked(void)
+{
+    if (!s_play_mtx) return false;
+    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
+    bool d = s_duck_target;
+    xSemaphoreGive(s_play_mtx);
+    return d;
 }
 
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)

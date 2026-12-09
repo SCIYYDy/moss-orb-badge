@@ -50,6 +50,9 @@ void orb_moss_live_test_drain_playback_and_acks(void);
 void orb_moss_live_test_inject_interrupted(const char *run_id, const char *turn_id,
                                            const char *partial_text);
 void orb_moss_live_test_inject_mic_frame(const int16_t *pcm, size_t samples, bool vad_speech);
+void orb_moss_live_test_inject_mic_frame_ex(const int16_t *pcm, size_t samples,
+                                            bool vad_speech, float rms, bool aec_active);
+void orb_moss_live_test_tick_duck(uint64_t now_ms);
 void orb_moss_live_test_get_stats(orb_moss_live_stats_t *out);
 bool orb_moss_live_test_barge_in_flushed(void);
 size_t orb_moss_live_test_stage_bytes(void);
@@ -113,6 +116,9 @@ static int               s_async_rejected_total = 0;
 
 static uint64_t          s_now_ms = 1000;
 static int               s_flush_count = 0;
+static bool              s_ducked = false;
+static int               s_duck_on_count = 0;
+static int               s_duck_off_count = 0;
 static uint64_t          s_played_samples = 1600;
 static svc_live_state_t  s_spy_live_state = SVC_LIVE_STATE_SPEAKING;
 static orb_moss_state_t  s_last_ui_state = ORB_MOSS_STATE_IDLE;
@@ -217,6 +223,9 @@ static void reset_spies(void)
 
     s_now_ms = 1000;
     s_flush_count = 0;
+    s_ducked = false;
+    s_duck_on_count = 0;
+    s_duck_off_count = 0;
     s_played_samples = 1600;
     s_spy_live_state = SVC_LIVE_STATE_SPEAKING;
     s_last_ui_state = ORB_MOSS_STATE_IDLE;
@@ -403,12 +412,23 @@ size_t orb_audio_play_write(const int16_t *pcm, size_t samples, uint32_t timeout
 uint64_t orb_audio_play_flush(void)
 {
     s_flush_count++;
+    s_ducked = false;
     return s_played_samples;
 }
 uint64_t orb_audio_play_get_played_samples(void) { return s_played_samples; }
 size_t orb_audio_play_get_buffered_samples(void) { return 0; }
 float orb_audio_play_get_rms(void) { return 0.2f; }
-void orb_audio_play_set_stream_active(bool active) { (void)active; }
+void orb_audio_play_set_stream_active(bool active)
+{
+    if (!active) s_ducked = false;
+}
+void orb_audio_play_set_duck(bool duck)
+{
+    s_ducked = duck;
+    if (duck) s_duck_on_count++;
+    else s_duck_off_count++;
+}
+bool orb_audio_play_is_ducked(void) { return s_ducked; }
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
 {
     (void)reset;
@@ -1907,6 +1927,146 @@ static void test_r3_shutdown_rebuild_preserves_sub_versions_and_applies_new_turn
                     (int)orb_moss_live_test_sub_pub_ver());
 }
 
+static void test_local_duck_trigger_restore_stop_and_timeout(void)
+{
+    reset_spies();
+    orb_moss_live_test_reset();
+    orb_moss_live_test_set_live((svc_live_t *)(uintptr_t)0x1);
+
+    int16_t pcm[320]; /* 20 ms @ 16 kHz */
+    memset(pcm, 0x12, sizeof(pcm));
+
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-dk-1", "1", "speech");
+    drain_async_all();
+    s_now_ms = 2000;
+
+    /* 1. Anti-false-trigger: low-RMS residual echo, short (<7 frames) bursts, and non-AEC frames
+     *    MUST NOT trigger local ducking. */
+    for (int i = 0; i < 15; i++) {
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.012f, true); /* below 0.025 gate */
+    }
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 0);
+
+    for (int i = 0; i < 6; i++) { /* 6 frames < 7 frame debounce */
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.12f, true);
+    }
+    s_now_ms += 20;
+    orb_moss_live_test_inject_mic_frame_ex(pcm, 320, false, 0.002f, true); /* gap resets counter */
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 0);
+
+    for (int i = 0; i < 10; i++) { /* aec_active=false must never duck */
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.20f, false);
+    }
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 0);
+
+    /* 2. Trigger + Restore on server rejection (input.completed outcome="no_response"):
+     *    7 consecutive near-end frames (140 ms) duck playback WITHOUT flushing or stopping MOSS;
+     *    server no_response restores full gain immediately. */
+    int flushes_before = s_flush_count;
+    for (int i = 0; i < 7; i++) {
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.10f, true);
+    }
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 1);
+    ORB_TEST_EQ_INT(s_flush_count, flushes_before); /* NEVER flushes on local VAD */
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_SPEAKING);
+
+    orb_moss_live_test_inject_input_speech(true);
+    orb_moss_live_test_inject_input_speech(false);
+    s_now_ms += 300;
+    orb_moss_live_test_inject_input_completed("2", "no_response", "");
+    drain_async_all();
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_off_count, 1);
+    ORB_TEST_EQ_INT(s_flush_count, flushes_before);
+    orb_moss_live_stats_t st;
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.local_duck_triggers, 1);
+    ORB_TEST_EQ_INT(st.local_duck_restores_reject, 1);
+    ORB_TEST_EQ_INT(st.local_duck_restores_timeout, 0);
+    ORB_TEST_EQ_INT(st.local_duck_stops, 0);
+
+    /* Cooldown (400 ms) blocks immediate re-trigger on trailing utterance tail */
+    for (int i = 0; i < 10; i++) {
+        s_now_ms += 20; /* +200 ms < 400 ms cooldown */
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.10f, true);
+    }
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 1);
+
+    /* 3. Trigger + Restore on 2.5 s safety timeout (no audio.stop / no_response) */
+    s_now_ms += 300; /* past 400 ms cooldown */
+    for (int i = 0; i < 7; i++) {
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.10f, true);
+    }
+    uint64_t duck2_t0 = s_now_ms;
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 2);
+
+    /* Still ducked at 2400 ms */
+    s_now_ms = duck2_t0 + 2400;
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(s_ducked);
+
+    /* Restored at 2500 ms timeout */
+    s_now_ms = duck2_t0 + 2500;
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_duck_off_count, 2);
+    ORB_TEST_EQ_INT(s_flush_count, flushes_before);
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.local_duck_triggers, 2);
+    ORB_TEST_EQ_INT(st.local_duck_restores_timeout, 1);
+
+    /* 4. Trigger + Stop on server response.audio.stop (existing barge-in flush stops playback) */
+    s_now_ms += 500; /* past cooldown */
+    for (int i = 0; i < 7; i++) {
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.12f, true);
+    }
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(s_ducked);
+    ORB_TEST_EQ_INT(s_duck_on_count, 3);
+
+    s_now_ms += 450;
+    orb_moss_live_test_inject_audio_stop("run-dk-1", "1");
+    drain_async_all();
+    ORB_TEST_CHECK(!s_ducked);
+    ORB_TEST_EQ_INT(s_flush_count, flushes_before + 1);
+    ORB_TEST_EQ_INT(s_last_ui_state, ORB_MOSS_STATE_LISTENING);
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.local_duck_triggers, 3);
+    ORB_TEST_EQ_INT(st.local_duck_stops, 1);
+
+    /* 5. Trigger + Stop on server response.interrupted (when audio.stop did not precede it) */
+    set_state_both(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-dk-2", "2", "speech");
+    s_now_ms += 200;
+    for (int i = 0; i < 7; i++) {
+        s_now_ms += 20;
+        orb_moss_live_test_inject_mic_frame_ex(pcm, 320, true, 0.12f, true);
+    }
+    orb_moss_live_test_tick_duck(s_now_ms);
+    ORB_TEST_CHECK(s_ducked);
+    orb_moss_live_test_inject_interrupted("run-dk-2", "2", "停");
+    drain_async_all();
+    ORB_TEST_CHECK(!s_ducked);
+    orb_moss_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.local_duck_triggers, 4);
+    ORB_TEST_EQ_INT(st.local_duck_stops, 2);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_server_only_stop_and_rejection);
@@ -1927,5 +2087,6 @@ int main(void)
     ORB_TEST_RUN(test_staged_nonfinal_and_orphan_snapshot_expires_after_ttl);
     ORB_TEST_RUN(test_r2_4_disconnect_window_race_explicit_stop_and_reconnect_first_reply);
     ORB_TEST_RUN(test_r3_shutdown_rebuild_preserves_sub_versions_and_applies_new_turn);
+    ORB_TEST_RUN(test_local_duck_trigger_restore_stop_and_timeout);
     ORB_TEST_SUMMARY("test_moss_duplex");
 }

@@ -166,6 +166,8 @@ uint64_t orb_audio_play_get_played_samples(void) { return 0; }
 size_t orb_audio_play_get_buffered_samples(void) { return 0; }
 float orb_audio_play_get_rms(void) { return 0.0f; }
 void orb_audio_play_set_stream_active(bool active) { (void)active; }
+void orb_audio_play_set_duck(bool duck) { (void)duck; }
+bool orb_audio_play_is_ducked(void) { return false; }
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
 {
     (void)reset;
