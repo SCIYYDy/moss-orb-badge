@@ -4,6 +4,7 @@ set(ORB_UI_SRCS
     "orb_volume.c"
     "orb_orb_art.c"
     "orb_launcher.c"
+    "orb_imu_cal.c"
     "orb_imu_filter.c"
     "orb_app.c"
     "apps/orb_apps.c"

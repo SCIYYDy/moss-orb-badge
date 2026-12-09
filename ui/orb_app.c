@@ -1,6 +1,7 @@
 #include "orb_ui.h"
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_imu_cal.h"
 #include "orb_imu_filter.h"
 #include "orb_launcher.h"
 #include "orb_theme.h"
@@ -116,6 +117,7 @@ static void update_imu(uint32_t now_ms)
         orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
         return;
     }
+    orb_imu_cal_apply(&sample);
     orb_imu_filter_step(&s_ui.imu_filter, &sample, now_ms, &s_ui.imu);
 }
 
@@ -544,6 +546,7 @@ bool orb_ui_init(void)
 
     orb_feedback_init();
     orb_volume_init();
+    orb_imu_cal_init();
     orb_apps_register_all();
 
     s_ui.root_scr = lv_screen_active();

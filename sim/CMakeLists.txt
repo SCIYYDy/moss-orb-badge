@@ -510,3 +510,23 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: One-step flat IMU calibration & KV persistence unit tests
+add_executable(test_imu_cal
+    tests/test_imu_cal.c
+    ../ui/orb_imu_cal.c
+    ../ui/orb_imu_filter.c
+)
+target_include_directories(test_imu_cal PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_imu_cal PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_imu_cal PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME imu_cal COMMAND test_imu_cal WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    imu_cal
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

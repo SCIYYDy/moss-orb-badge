@@ -24,6 +24,7 @@ static bool parse_settings_page(const char *name, orb_settings_page_t *out)
     if (strcmp(name, "brightness") == 0) { *out = ORB_SETTINGS_PAGE_BRIGHTNESS; return true; }
     if (strcmp(name, "volume") == 0)     { *out = ORB_SETTINGS_PAGE_VOLUME; return true; }
     if (strcmp(name, "sound") == 0)      { *out = ORB_SETTINGS_PAGE_SOUND; return true; }
+    if (strcmp(name, "imu_cal") == 0)    { *out = ORB_SETTINGS_PAGE_IMU_CAL; return true; }
     if (strcmp(name, "ota") == 0)        { *out = ORB_SETTINGS_PAGE_OTA; return true; }
     if (strcmp(name, "ota_online") == 0) { *out = ORB_SETTINGS_PAGE_OTA_ONLINE; return true; }
     if (strcmp(name, "ota_qr") == 0)     { *out = ORB_SETTINGS_PAGE_OTA_UPLOAD_QR; return true; }

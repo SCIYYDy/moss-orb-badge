@@ -1,5 +1,6 @@
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_imu_cal.h"
 #include "orb_platform.h"
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
@@ -47,10 +48,20 @@
 #define SET_CARD_BD_HEX     0x232734
 #define SET_CARD_SEL_BG_HEX 0x162230
 
-#define ROW_COUNT           8
-#define HOLD_ERASE_KEY_MS   1500u
-#define HOLD_FACTORY_MS     2000u
-#define KEY_OK_RETURN_MS    1500u
+#define ROW_COUNT             9
+#define HOLD_ERASE_KEY_MS     1500u
+#define HOLD_FACTORY_MS       2000u
+#define KEY_OK_RETURN_MS      1500u
+#define IMU_CAL_COUNTDOWN_MS  3000u
+#define IMU_CAL_SAMPLE_MS     2000u
+
+typedef enum {
+    IMU_CAL_UI_IDLE = 0,
+    IMU_CAL_UI_COUNTDOWN,
+    IMU_CAL_UI_SAMPLING,
+    IMU_CAL_UI_DONE,
+    IMU_CAL_UI_ERROR,
+} imu_cal_ui_state_t;
 
 typedef struct {
     lv_obj_t *parent;
@@ -111,6 +122,19 @@ typedef struct {
 
     lv_obj_t *sound_rows[2];
     lv_obj_t *sound_dots[2];
+
+    lv_obj_t               *imu_cal_arc;
+    lv_obj_t               *imu_cal_center_lbl;
+    lv_obj_t               *imu_cal_guide_lbl;
+    lv_obj_t               *imu_cal_status_lbl;
+    lv_obj_t               *imu_cal_start_btn;
+    lv_obj_t               *imu_cal_start_lbl;
+    lv_obj_t               *imu_cal_reset_btn;
+    lv_obj_t               *imu_cal_hint_lbl;
+    imu_cal_ui_state_t      imu_cal_state;
+    uint32_t                imu_cal_phase_start_ms;
+    orb_imu_cal_err_t       imu_cal_last_err;
+    orb_imu_cal_collector_t imu_cal_col;
 
     lv_obj_t *ota_ver_lbl;
     lv_obj_t *ota_slot_lbl;
@@ -270,6 +294,7 @@ bool orb_settings_execute_factory_reset(orb_factory_reset_result_t *out_result)
 
     bool kv_ok = true;
     kv_ok &= orb_volume_reset();
+    kv_ok &= orb_imu_cal_reset();
     kv_ok &= kv_erase_i32_checked(ORB_POWER_KV_SCREEN_OFF_S);
     kv_ok &= kv_erase_i32_checked(ORB_POWER_KV_BRIGHTNESS);
     kv_ok &= kv_erase_i32_checked("fb_mute");
@@ -402,6 +427,7 @@ static void draw_row_icon(lv_obj_t *row, int idx)
         0x1E242E, /* Brightness */
         0x0D2430, /* Volume */
         0x0F2622, /* Sound */
+        0x132234, /* IMU Calibration */
         0x0E222E, /* OTA */
         0x2A1218, /* Factory reset */
     };
@@ -450,7 +476,11 @@ static void draw_row_icon(lv_obj_t *row, int idx)
             add_icon_arc(b, 18, 10, 10, 210, 330, 2, SET_SUCCESS_HEX);
             add_icon_dot(b, 16, 22, 6, SET_SUCCESS_HEX);
             break;
-        case 6: /* Firmware OTA: upward chevron + bar */
+        case 6: /* IMU Calibration: concentric gyro ring + centered level dot */
+            add_icon_arc(b, 22, 8, 8, 0, 360, 2, SET_CYAN_HEX);
+            add_icon_dot(b, 16, 16, 6, SET_SUCCESS_HEX);
+            break;
+        case 7: /* Firmware OTA: upward chevron + bar */
             {
                 static const lv_point_precise_t arr[3] = {{13, 19}, {19, 12}, {25, 19}};
                 lv_obj_t *l1 = lv_line_create(b);
@@ -469,7 +499,7 @@ static void draw_row_icon(lv_obj_t *row, int idx)
                 lv_obj_remove_flag(l2, LV_OBJ_FLAG_CLICKABLE);
             }
             break;
-        case 7: /* Factory reset: circular reset arc + dot */
+        case 8: /* Factory reset: circular reset arc + dot */
             add_icon_arc(b, 20, 9, 9, 45, 315, 2, SET_WARN_HEX);
             add_icon_dot(b, 24, 11, 5, SET_WARN_HEX);
             break;
@@ -704,6 +734,7 @@ static void row_click_cb(lv_event_t *e)
         ORB_SETTINGS_PAGE_BRIGHTNESS,
         ORB_SETTINGS_PAGE_VOLUME,
         ORB_SETTINGS_PAGE_SOUND,
+        ORB_SETTINGS_PAGE_IMU_CAL,
         ORB_SETTINGS_PAGE_OTA,
         ORB_SETTINGS_PAGE_FACTORY_RESET,
     };
@@ -853,6 +884,45 @@ static void volume_arc_event_cb(lv_event_t *e)
     }
 }
 
+static void imu_cal_cancel_active(void)
+{
+    if (s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN ||
+        s_st.imu_cal_state == IMU_CAL_UI_SAMPLING) {
+        orb_power_hold(ORB_POWER_HOLD_IMU_CAL, false);
+        s_st.imu_cal_state = IMU_CAL_UI_IDLE;
+    }
+}
+
+static void imu_cal_start_cb(lv_event_t *e)
+{
+    if (s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN ||
+        s_st.imu_cal_state == IMU_CAL_UI_SAMPLING) {
+        return;
+    }
+    orb_feedback(ORB_FB_TICK, (lv_obj_t *)lv_event_get_target(e));
+    orb_power_hold(ORB_POWER_HOLD_IMU_CAL, true);
+    orb_power_notify_activity(ORB_POWER_ACT_APP);
+    s_st.imu_cal_state          = IMU_CAL_UI_COUNTDOWN;
+    s_st.imu_cal_phase_start_ms = orb_platform_uptime_ms();
+    s_st.imu_cal_last_err       = ORB_IMU_CAL_OK;
+    orb_imu_cal_collect_begin(&s_st.imu_cal_col);
+    refresh_subpage_dynamic();
+}
+
+static void imu_cal_reset_cb(lv_event_t *e)
+{
+    if (s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN ||
+        s_st.imu_cal_state == IMU_CAL_UI_SAMPLING) {
+        return;
+    }
+    if (!orb_imu_cal_is_calibrated()) return;
+    orb_feedback(ORB_FB_TICK, (lv_obj_t *)lv_event_get_target(e));
+    (void)orb_imu_cal_reset();
+    s_st.imu_cal_state = IMU_CAL_UI_IDLE;
+    refresh_subpage_dynamic();
+    refresh_list_values();
+}
+
 static void sound_select_cb(lv_event_t *e)
 {
     bool muted = ((intptr_t)lv_event_get_user_data(e) != 0);
@@ -924,6 +994,7 @@ static void build_list_view(lv_obj_t *parent)
         "亮度",
         "音量",
         "提示音",
+        "陀螺仪校准",
         "固件升级",
         "恢复出厂",
     };
@@ -1057,18 +1128,26 @@ static void refresh_list_values(void)
                                     orb_color_hex(muted ? SET_SLATE_HEX : SET_SUCCESS_HEX), 0);
     }
 
-    /* 6: Firmware OTA */
+    /* 6: IMU Calibration */
     if (s_st.row_val_lbl[6]) {
-        char ver[32] = "";
-        orb_ota_get_version(ver, sizeof(ver));
-        lv_label_set_text(s_st.row_val_lbl[6], ver[0] ? ver : "dev");
-        lv_obj_set_style_text_color(s_st.row_val_lbl[6], orb_color_hex(SET_SILVER_HEX), 0);
+        bool cal = orb_imu_cal_is_calibrated();
+        lv_label_set_text(s_st.row_val_lbl[6], cal ? "已校准" : "默认");
+        lv_obj_set_style_text_color(s_st.row_val_lbl[6],
+                                    orb_color_hex(cal ? SET_SUCCESS_HEX : SET_SLATE_HEX), 0);
     }
 
-    /* 7: Factory Reset */
+    /* 7: Firmware OTA */
     if (s_st.row_val_lbl[7]) {
-        lv_label_set_text(s_st.row_val_lbl[7], "清除 Key、Wi-Fi 与数据");
-        lv_obj_set_style_text_color(s_st.row_val_lbl[7], orb_color_hex(0x9F5868), 0);
+        char ver[32] = "";
+        orb_ota_get_version(ver, sizeof(ver));
+        lv_label_set_text(s_st.row_val_lbl[7], ver[0] ? ver : "dev");
+        lv_obj_set_style_text_color(s_st.row_val_lbl[7], orb_color_hex(SET_SILVER_HEX), 0);
+    }
+
+    /* 8: Factory Reset */
+    if (s_st.row_val_lbl[8]) {
+        lv_label_set_text(s_st.row_val_lbl[8], "清除 Key、Wi-Fi 与数据");
+        lv_obj_set_style_text_color(s_st.row_val_lbl[8], orb_color_hex(0x9F5868), 0);
     }
 }
 
@@ -1105,6 +1184,15 @@ static void clear_subpage_pointers(void)
     s_st.vol_sub_lbl        = NULL;
     s_st.vol_minus_btn      = NULL;
     s_st.vol_plus_btn       = NULL;
+    s_st.imu_cal_arc        = NULL;
+    s_st.imu_cal_center_lbl = NULL;
+    s_st.imu_cal_guide_lbl  = NULL;
+    s_st.imu_cal_status_lbl = NULL;
+    s_st.imu_cal_start_btn  = NULL;
+    s_st.imu_cal_start_lbl  = NULL;
+    s_st.imu_cal_reset_btn  = NULL;
+    s_st.imu_cal_hint_lbl   = NULL;
+    s_st.imu_cal_state      = IMU_CAL_UI_IDLE;
     s_st.ota_ver_lbl        = NULL;
     s_st.ota_slot_lbl       = NULL;
     s_st.ota_chk_status_lbl = NULL;
@@ -1553,6 +1641,95 @@ static void build_sub_sound(lv_obj_t *root)
     create_bottom_hint(root, "右滑返回");
 }
 
+static lv_obj_t *create_inline_pill_btn(lv_obj_t *parent, int32_t x, int32_t y, int32_t w, int32_t h,
+                                        const char *txt, uint32_t bg_hex, uint32_t bd_hex, uint32_t txt_hex,
+                                        lv_event_cb_t cb, lv_obj_t **out_lbl)
+{
+    lv_obj_t *btn = lv_obj_create(parent);
+    orb_theme_style_clean(btn);
+    lv_obj_set_size(btn, w, h);
+    lv_obj_set_pos(btn, x, y);
+    lv_obj_set_style_radius(btn, ORB_RADIUS_PILL, 0);
+    lv_obj_set_style_bg_color(btn, orb_color_hex(bg_hex), 0);
+    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn, 1, 0);
+    lv_obj_set_style_border_color(btn, orb_color_hex(bd_hex), 0);
+    lv_obj_set_style_border_opa(btn, LV_OPA_70, 0);
+    lv_obj_add_flag(btn, LV_OBJ_FLAG_CLICKABLE);
+    if (cb) {
+        lv_obj_add_event_cb(btn, cb, LV_EVENT_SHORT_CLICKED, NULL);
+    }
+
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, txt);
+    lv_obj_set_style_text_font(lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(lbl, orb_color_hex(txt_hex), 0);
+    lv_obj_center(lbl);
+    if (out_lbl) *out_lbl = lbl;
+    return btn;
+}
+
+static void build_sub_imu_cal(lv_obj_t *root)
+{
+    create_top_pill(root, "陀螺仪校准", SET_CYAN_HEX, 166);
+
+    s_st.imu_cal_arc = lv_arc_create(root);
+    orb_theme_style_clean(s_st.imu_cal_arc);
+    lv_obj_set_size(s_st.imu_cal_arc, 178, 178);
+    lv_obj_set_pos(s_st.imu_cal_arc, (ORB_SCREEN_W - 178) / 2, 82);
+    lv_arc_set_rotation(s_st.imu_cal_arc, 270);
+    lv_arc_set_bg_angles(s_st.imu_cal_arc, 0, 360);
+    lv_arc_set_range(s_st.imu_cal_arc, 0, 100);
+    lv_arc_set_value(s_st.imu_cal_arc, 0);
+    lv_obj_remove_style(s_st.imu_cal_arc, NULL, LV_PART_KNOB);
+    lv_obj_remove_flag(s_st.imu_cal_arc, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_style_arc_width(s_st.imu_cal_arc, 10, LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(0x1B2230), LV_PART_MAIN);
+    lv_obj_set_style_arc_width(s_st.imu_cal_arc, 10, LV_PART_INDICATOR);
+    lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(SET_CYAN_HEX), LV_PART_INDICATOR);
+    lv_obj_set_style_arc_rounded(s_st.imu_cal_arc, true, LV_PART_INDICATOR);
+
+    s_st.imu_cal_center_lbl = lv_label_create(s_st.imu_cal_arc);
+    lv_label_set_text(s_st.imu_cal_center_lbl, "平放");
+    lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_TITLE, 0);
+    lv_obj_set_style_text_color(s_st.imu_cal_center_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_obj_center(s_st.imu_cal_center_lbl);
+
+    s_st.imu_cal_guide_lbl = lv_label_create(root);
+    lv_label_set_text(s_st.imu_cal_guide_lbl, "面朝上平放在桌面，保持不动");
+    lv_obj_set_style_text_font(s_st.imu_cal_guide_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_obj_set_width(s_st.imu_cal_guide_lbl, 336);
+    lv_obj_set_style_text_align(s_st.imu_cal_guide_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_st.imu_cal_guide_lbl, (ORB_SCREEN_W - 336) / 2, 272);
+
+    s_st.imu_cal_status_lbl = lv_label_create(root);
+    lv_label_set_text(s_st.imu_cal_status_lbl, "当前: 默认");
+    lv_obj_set_style_text_font(s_st.imu_cal_status_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SLATE_HEX), 0);
+    lv_obj_set_width(s_st.imu_cal_status_lbl, 310);
+    lv_obj_set_style_text_align(s_st.imu_cal_status_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_st.imu_cal_status_lbl, (ORB_SCREEN_W - 310) / 2, 302);
+
+    s_st.imu_cal_start_btn = create_inline_pill_btn(
+        root, 81, 338, 146, 48, "开始校准",
+        0x0E2436, SET_CYAN_HEX, SET_CYAN_HEX,
+        imu_cal_start_cb, &s_st.imu_cal_start_lbl);
+
+    s_st.imu_cal_reset_btn = create_inline_pill_btn(
+        root, 239, 338, 146, 48, "恢复默认",
+        SET_CARD_BG_HEX, SET_CARD_BD_HEX, SET_SILVER_HEX,
+        imu_cal_reset_cb, NULL);
+
+    s_st.imu_cal_hint_lbl = lv_label_create(root);
+    lv_label_set_text(s_st.imu_cal_hint_lbl, "右滑返回");
+    lv_obj_set_style_text_font(s_st.imu_cal_hint_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_st.imu_cal_hint_lbl, orb_color_hex(SET_SLATE_HEX), 0);
+    lv_obj_set_width(s_st.imu_cal_hint_lbl, 240);
+    lv_obj_set_style_text_align(s_st.imu_cal_hint_lbl, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_pos(s_st.imu_cal_hint_lbl, (ORB_SCREEN_W - 240) / 2, 404);
+}
+
 static void build_sub_ota(lv_obj_t *root)
 {
     create_top_pill(root, "固件升级", SET_CYAN_HEX, 146);
@@ -1781,6 +1958,104 @@ static void refresh_subpage_dynamic(void)
                                               orb_color_hex(sel ? SET_SUCCESS_HEX : SET_SLATE_HEX), 0);
             }
         }
+    } else if (s_st.page == ORB_SETTINGS_PAGE_IMU_CAL) {
+        orb_imu_cal_data_t cal;
+        orb_imu_cal_get(&cal);
+        bool running = (s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN ||
+                        s_st.imu_cal_state == IMU_CAL_UI_SAMPLING);
+
+        if (s_st.imu_cal_start_btn) {
+            if (running) lv_obj_add_flag(s_st.imu_cal_start_btn, LV_OBJ_FLAG_HIDDEN);
+            else         lv_obj_remove_flag(s_st.imu_cal_start_btn, LV_OBJ_FLAG_HIDDEN);
+        }
+        if (s_st.imu_cal_reset_btn) {
+            if (running) {
+                lv_obj_add_flag(s_st.imu_cal_reset_btn, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_remove_flag(s_st.imu_cal_reset_btn, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_set_style_opa(s_st.imu_cal_reset_btn, cal.calibrated ? LV_OPA_COVER : LV_OPA_30, 0);
+                if (cal.calibrated) lv_obj_add_flag(s_st.imu_cal_reset_btn, LV_OBJ_FLAG_CLICKABLE);
+                else                lv_obj_remove_flag(s_st.imu_cal_reset_btn, LV_OBJ_FLAG_CLICKABLE);
+            }
+        }
+        if (s_st.imu_cal_start_lbl) {
+            lv_label_set_text(s_st.imu_cal_start_lbl,
+                              (s_st.imu_cal_state == IMU_CAL_UI_DONE || s_st.imu_cal_state == IMU_CAL_UI_ERROR || cal.calibrated)
+                              ? "重新校准" : "开始校准");
+        }
+        if (s_st.imu_cal_hint_lbl) {
+            lv_label_set_text(s_st.imu_cal_hint_lbl, running ? "校准中，请勿移动" : "右滑返回");
+        }
+
+        if (s_st.imu_cal_state == IMU_CAL_UI_IDLE) {
+            if (s_st.imu_cal_arc) {
+                lv_arc_set_value(s_st.imu_cal_arc, cal.calibrated ? 100 : 0);
+                lv_obj_set_style_arc_color(s_st.imu_cal_arc,
+                                           orb_color_hex(cal.calibrated ? SET_SUCCESS_HEX : SET_CYAN_HEX),
+                                           LV_PART_INDICATOR);
+            }
+            if (s_st.imu_cal_center_lbl) {
+                lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_TITLE, 0);
+                lv_label_set_text(s_st.imu_cal_center_lbl, cal.calibrated ? "已校准" : "平放");
+                lv_obj_set_style_text_color(s_st.imu_cal_center_lbl,
+                                            orb_color_hex(cal.calibrated ? SET_SUCCESS_HEX : 0xFFFFFF), 0);
+            }
+            if (s_st.imu_cal_guide_lbl) {
+                lv_label_set_text(s_st.imu_cal_guide_lbl, "面朝上平放在桌面，保持不动");
+                lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(0xFFFFFF), 0);
+            }
+            if (s_st.imu_cal_status_lbl) {
+                if (cal.calibrated) {
+                    char sbuf[64];
+                    snprintf(sbuf, sizeof(sbuf), "零偏 Z %+.3fg · G %+.1f/%+.1f",
+                             cal.az_off, cal.gx_off, cal.gy_off);
+                    lv_label_set_text(s_st.imu_cal_status_lbl, sbuf);
+                    lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SUCCESS_HEX), 0);
+                } else {
+                    lv_label_set_text(s_st.imu_cal_status_lbl, "当前: 默认");
+                    lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SLATE_HEX), 0);
+                }
+            }
+        } else if (s_st.imu_cal_state == IMU_CAL_UI_DONE) {
+            if (s_st.imu_cal_arc) {
+                lv_arc_set_value(s_st.imu_cal_arc, 100);
+                lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(SET_SUCCESS_HEX), LV_PART_INDICATOR);
+            }
+            if (s_st.imu_cal_center_lbl) {
+                lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_TITLE, 0);
+                lv_label_set_text(s_st.imu_cal_center_lbl, "完成");
+                lv_obj_set_style_text_color(s_st.imu_cal_center_lbl, orb_color_hex(SET_SUCCESS_HEX), 0);
+            }
+            if (s_st.imu_cal_guide_lbl) {
+                lv_label_set_text(s_st.imu_cal_guide_lbl, "校准成功，已保存偏移");
+                lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(SET_SUCCESS_HEX), 0);
+            }
+            if (s_st.imu_cal_status_lbl) {
+                char sbuf[64];
+                snprintf(sbuf, sizeof(sbuf), "零偏 Z %+.3fg · G %+.1f/%+.1f",
+                         cal.az_off, cal.gx_off, cal.gy_off);
+                lv_label_set_text(s_st.imu_cal_status_lbl, sbuf);
+                lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SILVER_HEX), 0);
+            }
+        } else if (s_st.imu_cal_state == IMU_CAL_UI_ERROR) {
+            if (s_st.imu_cal_arc) {
+                lv_arc_set_value(s_st.imu_cal_arc, 100);
+                lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(SET_WARN_HEX), LV_PART_INDICATOR);
+            }
+            if (s_st.imu_cal_center_lbl) {
+                lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_TITLE, 0);
+                lv_label_set_text(s_st.imu_cal_center_lbl, "重试");
+                lv_obj_set_style_text_color(s_st.imu_cal_center_lbl, orb_color_hex(SET_WARN_HEX), 0);
+            }
+            if (s_st.imu_cal_guide_lbl) {
+                lv_label_set_text(s_st.imu_cal_guide_lbl, orb_imu_cal_err_text(s_st.imu_cal_last_err));
+                lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(SET_WARN_HEX), 0);
+            }
+            if (s_st.imu_cal_status_lbl) {
+                lv_label_set_text(s_st.imu_cal_status_lbl, "面朝上平放在桌面，保持不动");
+                lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SLATE_HEX), 0);
+            }
+        }
     } else if (s_st.page == ORB_SETTINGS_PAGE_OTA) {
         orb_ota_status_t ost;
         orb_ota_get_status(&ost);
@@ -1816,6 +2091,8 @@ static orb_settings_page_t parent_page_of(orb_settings_page_t p)
 static void show_page(orb_settings_page_t page)
 {
     if (!s_st.active || !s_st.parent) return;
+
+    imu_cal_cancel_active();
 
     s_st.page           = page;
     s_st.sw_dragging    = false;
@@ -1853,6 +2130,7 @@ static void show_page(orb_settings_page_t page)
         case ORB_SETTINGS_PAGE_BRIGHTNESS:    build_sub_brightness(s_st.sub_root); break;
         case ORB_SETTINGS_PAGE_VOLUME:        build_sub_volume(s_st.sub_root); break;
         case ORB_SETTINGS_PAGE_SOUND:         build_sub_sound(s_st.sub_root); break;
+        case ORB_SETTINGS_PAGE_IMU_CAL:       build_sub_imu_cal(s_st.sub_root); break;
         case ORB_SETTINGS_PAGE_OTA:           build_sub_ota(s_st.sub_root); break;
         case ORB_SETTINGS_PAGE_OTA_ONLINE:    build_sub_ota_online(s_st.sub_root); break;
         case ORB_SETTINGS_PAGE_OTA_UPLOAD_QR: build_sub_qr_page(s_st.sub_root, true); break;
@@ -1890,7 +2168,9 @@ static void tick_subpage_swipe_back(void)
         /* During first-use onboarding, stay on the required setup step */
         return;
     }
-    if (s_st.hold_active || s_st.arc_dragging) {
+    if (s_st.hold_active || s_st.arc_dragging ||
+        s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN ||
+        s_st.imu_cal_state == IMU_CAL_UI_SAMPLING) {
         s_st.sw_dragging = false;
         return;
     }
@@ -2030,8 +2310,95 @@ static void settings_on_enter(lv_obj_t *parent)
     }
 }
 
+static void tick_imu_cal(uint32_t now_ms)
+{
+    if (s_st.page != ORB_SETTINGS_PAGE_IMU_CAL) return;
+
+    if (s_st.imu_cal_state == IMU_CAL_UI_COUNTDOWN) {
+        uint32_t elapsed = now_ms - s_st.imu_cal_phase_start_ms;
+        if (elapsed >= IMU_CAL_COUNTDOWN_MS) {
+            s_st.imu_cal_state          = IMU_CAL_UI_SAMPLING;
+            s_st.imu_cal_phase_start_ms = now_ms;
+            orb_imu_cal_collect_begin(&s_st.imu_cal_col);
+            if (s_st.imu_cal_arc) {
+                lv_arc_set_value(s_st.imu_cal_arc, 0);
+                lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(SET_SUCCESS_HEX), LV_PART_INDICATOR);
+            }
+            if (s_st.imu_cal_guide_lbl) {
+                lv_label_set_text(s_st.imu_cal_guide_lbl, "正在采集，请保持静止");
+                lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(SET_CYAN_HEX), 0);
+            }
+            if (s_st.imu_cal_status_lbl) {
+                lv_label_set_text(s_st.imu_cal_status_lbl, "请勿触碰或移动设备");
+                lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_SLATE_HEX), 0);
+            }
+            return;
+        }
+        uint32_t pct = (elapsed * 100u) / IMU_CAL_COUNTDOWN_MS;
+        uint32_t remain_s = ((IMU_CAL_COUNTDOWN_MS - elapsed) + 999u) / 1000u;
+        if (remain_s < 1u) remain_s = 1u;
+        if (s_st.imu_cal_arc) {
+            lv_arc_set_value(s_st.imu_cal_arc, (int32_t)pct);
+            lv_obj_set_style_arc_color(s_st.imu_cal_arc, orb_color_hex(SET_AMBER_HEX), LV_PART_INDICATOR);
+        }
+        if (s_st.imu_cal_center_lbl) {
+            char buf[8];
+            snprintf(buf, sizeof(buf), "%u", (unsigned)remain_s);
+            lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_DISPLAY, 0);
+            lv_label_set_text(s_st.imu_cal_center_lbl, buf);
+            lv_obj_set_style_text_color(s_st.imu_cal_center_lbl, orb_color_hex(SET_AMBER_HEX), 0);
+        }
+        if (s_st.imu_cal_guide_lbl) {
+            lv_label_set_text(s_st.imu_cal_guide_lbl, "面朝上平放在桌面，保持不动");
+            lv_obj_set_style_text_color(s_st.imu_cal_guide_lbl, orb_color_hex(0xFFFFFF), 0);
+        }
+        if (s_st.imu_cal_status_lbl) {
+            lv_label_set_text(s_st.imu_cal_status_lbl, "准备中 · 即将开始采集");
+            lv_obj_set_style_text_color(s_st.imu_cal_status_lbl, orb_color_hex(SET_AMBER_HEX), 0);
+        }
+    } else if (s_st.imu_cal_state == IMU_CAL_UI_SAMPLING) {
+        /* Read uncalibrated body-frame sample directly from HAL/platform */
+        orb_imu_data_t raw;
+        if (orb_platform_imu_read(&raw) && raw.valid) {
+            orb_imu_cal_collect_add(&s_st.imu_cal_col, &raw);
+        }
+
+        uint32_t elapsed = now_ms - s_st.imu_cal_phase_start_ms;
+        uint32_t pct = (elapsed * 100u) / IMU_CAL_SAMPLE_MS;
+        if (pct > 100u) pct = 100u;
+
+        if (s_st.imu_cal_arc) {
+            lv_arc_set_value(s_st.imu_cal_arc, (int32_t)pct);
+        }
+        if (s_st.imu_cal_center_lbl) {
+            char buf[16];
+            snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
+            lv_obj_set_style_text_font(s_st.imu_cal_center_lbl, ORB_FONT_TITLE, 0);
+            lv_label_set_text(s_st.imu_cal_center_lbl, buf);
+            lv_obj_set_style_text_color(s_st.imu_cal_center_lbl, orb_color_hex(SET_SUCCESS_HEX), 0);
+        }
+
+        if (elapsed >= IMU_CAL_SAMPLE_MS) {
+            orb_power_hold(ORB_POWER_HOLD_IMU_CAL, false);
+            orb_imu_cal_data_t saved;
+            orb_imu_cal_err_t err = orb_imu_cal_finish_and_save(&s_st.imu_cal_col, &saved);
+            s_st.imu_cal_last_err = err;
+            if (err == ORB_IMU_CAL_OK) {
+                s_st.imu_cal_state = IMU_CAL_UI_DONE;
+                orb_feedback(ORB_FB_SUCCESS, s_st.imu_cal_arc);
+            } else {
+                s_st.imu_cal_state = IMU_CAL_UI_ERROR;
+                orb_feedback(ORB_FB_WARN, s_st.imu_cal_arc);
+            }
+            refresh_subpage_dynamic();
+            refresh_list_values();
+        }
+    }
+}
+
 static void settings_on_exit(void)
 {
+    imu_cal_cancel_active();
     s_st.active         = false;
     s_st.parent         = NULL;
     s_st.list_cont         = NULL;
@@ -2050,8 +2417,9 @@ static void settings_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
 
     uint32_t now_ms = orb_platform_uptime_ms();
 
-    /* Hold-to-confirm progress ring */
+    /* Hold-to-confirm progress ring & IMU calibration countdown/sampling */
     tick_hold_confirm(now_ms);
+    tick_imu_cal(now_ms);
 
     /* Subpage right-swipe back */
     if (!orb_sys_is_overlay_active()) {

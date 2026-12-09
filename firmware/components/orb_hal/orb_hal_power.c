@@ -1,4 +1,5 @@
 #include "orb_hal.h"
+#include "orb_imu_cal.h"
 #include "orb_power.h"
 #include "bsp/esp-bsp.h"
 #include "driver/gpio.h"
@@ -423,8 +424,11 @@ static void execute_screen_off_sleep_cycle(bool facedown, uint32_t req_epoch, ui
             if (facedown) {
                 /* When face-down, ignore desk bumps; only wake once flipped past hysteresis exit (-0.25g) */
                 orb_imu_data_t sample;
-                if (orb_hal_imu_read(&sample) && sample.valid && sample.az < -0.25f) {
-                    continue;
+                if (orb_hal_imu_read(&sample) && sample.valid) {
+                    orb_imu_cal_apply(&sample);
+                    if (sample.az < -0.25f) {
+                        continue;
+                    }
                 }
                 wake_src = ORB_POWER_ACT_FLIP_UP;
             } else {

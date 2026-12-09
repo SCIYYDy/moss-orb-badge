@@ -38,6 +38,7 @@
 | 会议纪要 | `ui/apps/orb_app_meeting.c` | `ORB_POWER_HOLD_MEETING` | `RECORDING` / `RECONNECTING` / `GENERATING` | `IDLE` / `SUMMARY` / `ERROR` / `meeting_on_exit` |
 | 电子沙漏 | `ui/apps/orb_app_hourglass.c` | `ORB_POWER_HOLD_HOURGLASS` | `HG_STATE_RUNNING`（计时中保持亮屏） | `PAUSED` / `DONE`（到期释放并刷新一次活动，30 s 后可降亮度）/ `IDLE` / `hourglass_on_exit` |
 | 贪吃蛇 | `ui/apps/orb_app_snake.c` | `ORB_POWER_HOLD_SNAKE` | `SNAKE_STATE_PLAYING` | `READY` / `PAUSED` / `OVER` / `snake_on_exit` |
+| 陀螺仪校准 | `ui/apps/orb_app_settings.c` | `ORB_POWER_HOLD_IMU_CAL` | 3 s 倒计时与 2 s 静止采样期间 | 采样完成 / 失败 / 返回 / `settings_on_exit` |
 
 ---
 
@@ -93,6 +94,10 @@
     - **轴向映射（屏幕正立系：`+X` 右倾、`+Y` 下/后倾、`+Z` 朝外）**：实测 PCB 上 QMI8658 的 X/Y 互换，`body.ax = +sens.ay`、`body.ay = +sens.ax`、`body.az = +sens.az`（陀螺仪同构置换）；串口命令 `imu_diag on/off` 可按 10 Hz 输出原始寄存器与换算值（开启期间持有 `ORB_POWER_HOLD_DIAG` 防休眠）。
     - **扣过来迟滞与持续时间**：`az < -0.70 g` 持续 `≥ 350 ms` 才进入 `face_down`（贪吃蛇大幅倾斜不误熄屏）；退出需 `az > -0.25 g` 持续 `≥ 200 ms`（`0.45 g` 迟滞带，冷却 `500 ms`），轻睡中 WoM 唤醒门限同步对齐为 `az < -0.25 g`。
     - **双路径摇一摇判定**：满足线性高 g 冲击（`|a| > 1.85 g` 或 `< 0.25 g` 在 `350 ms` 窗口内累计 `≥ 100 ms`）**或**手腕往复晃动（同轴角速度在 `650 ms` 内出现 `≥ 2` 次 `±260 dps` 正负换向），冷却 `1000 ms`；单帧敲桌、轻拿、单向 180° 翻转均不误触。
+    - **用户一键平面校准（设置 → 陀螺仪校准，`ui/orb_imu_cal.h/.c`）**：
+      - 入口位于设置列表「陀螺仪校准」，按“面朝上平放在桌面，保持不动”引导；点击「开始校准」后持有 `ORB_POWER_HOLD_IMU_CAL` 防倒计时期间熄屏，先进行 `3 s` 放稳倒计时，再以 60 Hz 采集约 `2 s`（至少 `40` 帧）原始体系（PCB X/Y 映射后）样本。
+      - **静止与朝向校验（不通过则保留既有校准与 KV 不变）**：加速度标准差 `≤ 0.035 g` 且极差 `≤ 0.12 g`；角速度标准差 `≤ 2.5 dps` 且极差 `≤ 10.0 dps`；面朝上判定 `mean_az ≥ 0.85 g`、`|mean_ax|, |mean_ay| ≤ 0.20 g`、`|a| ∈ [0.85, 1.15] g`；零偏安全上限 `|a_off| ≤ 0.15 g`、`|g_off| ≤ 10.0 dps`。
+      - **持久化与恢复**：通过后立即生效并按版本化 CRC32 结构（`magic=0x4F494331 ("OIC1")`、`version=1`、6 个 float 零偏与 IEEE CRC32）写入 KV `"imu_cal"`；开机 `orb_ui_init()` 加载，并在 `ui/orb_app.c:update_imu()` 及轻睡 WoM 扣放复核（`orb_hal_power.c`）中统一扣除零偏（绝不影响扣放、摇一摇、贪吃蛇与 WoM 唤醒）；设置子页「恢复默认」与「恢复出厂设置」均清除 `"imu_cal"` 回到零偏置。
   - Wi-Fi：亮屏 `WIFI_PS_MIN_MODEM`，熄屏 `WIFI_PS_MAX_MODEM`。
   - 唤醒源：`GPIO11`（CST9217 Touch INT 低电平，复用 adapter ISR）、`GPIO21`（QMI8658 WoM 高电平）、`GPIO3`（PWR 高电平）。
 
