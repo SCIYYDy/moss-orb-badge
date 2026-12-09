@@ -112,24 +112,32 @@ static void pm_set_no_light_sleep(bool hold)
 #endif
 }
 
-static void ensure_gpio_isr_service_once(void)
+static esp_err_t add_wake_gpio_isr_handler(gpio_num_t pin, gpio_isr_t handler, void *arg)
 {
-    if (s_isr_service_installed) {
-        return;
-    }
-    esp_err_t isr_err = gpio_install_isr_service(0);
-    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+    esp_err_t err = gpio_isr_handler_add(pin, handler, arg);
+    if (err == ESP_OK) {
         s_isr_service_installed = true;
-    } else {
-        ESP_LOGW(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
+        return ESP_OK;
     }
+    if (err == ESP_ERR_INVALID_STATE && !s_isr_service_installed) {
+        esp_err_t isr_err = gpio_install_isr_service(0);
+        if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+            s_isr_service_installed = true;
+            err = gpio_isr_handler_add(pin, handler, arg);
+        } else {
+            ESP_LOGW(TAG, "gpio_install_isr_service failed: %s", esp_err_to_name(isr_err));
+            return isr_err;
+        }
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "gpio_isr_handler_add(GPIO%d) failed: %s", (int)pin, esp_err_to_name(err));
+    }
+    return err;
 }
 
 static void arm_wake_gpios(bool enable)
 {
     if (enable) {
-        ensure_gpio_isr_service_once();
-
         s_wake_bits = 0;
 
         /*
@@ -153,7 +161,7 @@ static void arm_wake_gpios(bool enable)
         }
         if (imu_lvl == 0) {
             gpio_set_intr_type(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
-            gpio_isr_handler_add(ORB_GPIO_IMU_INT1, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_IMU);
+            (void)add_wake_gpio_isr_handler(ORB_GPIO_IMU_INT1, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_IMU);
             gpio_wakeup_enable(ORB_GPIO_IMU_INT1, GPIO_INTR_HIGH_LEVEL);
             gpio_intr_enable(ORB_GPIO_IMU_INT1);
             s_imu_wake_armed = true;
@@ -165,7 +173,7 @@ static void arm_wake_gpios(bool enable)
 
         /* PWR button (GPIO3, active-high) */
         gpio_set_intr_type(ORB_GPIO_BTN_PWR, GPIO_INTR_HIGH_LEVEL);
-        gpio_isr_handler_add(ORB_GPIO_BTN_PWR, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_PWR);
+        (void)add_wake_gpio_isr_handler(ORB_GPIO_BTN_PWR, wake_gpio_isr, (void *)(uintptr_t)WAKE_BIT_PWR);
         gpio_wakeup_enable(ORB_GPIO_BTN_PWR, GPIO_INTR_HIGH_LEVEL);
         gpio_intr_enable(ORB_GPIO_BTN_PWR);
 
