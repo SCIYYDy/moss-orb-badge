@@ -129,10 +129,24 @@ static TaskHandle_t             s_cli_task       = NULL;
 static orb_hal_cli_cb_t         s_cli_cb         = NULL;
 static StaticTask_t             s_afe_feed_tcb;
 static StackType_t             *s_afe_feed_stack = NULL;
+static TaskHandle_t             s_afe_feed_task  = NULL;
+static TaskHandle_t             s_afe_fetch_task = NULL;
+static TaskHandle_t             s_raw_mic_task   = NULL;
 
+/*
+ * Stack budgets (audited by tools/stack/check_stack_frames.py):
+ * - orb_afe_feed runs ESP-SR AEC synchronously inside afe_feed():
+ *   dios_ssp_aec_res_process (2672 B) + esp_voip_process_api VLA (~1536 B) +
+ *   window/ISR frames (~5-6 KB total). It never touches SPI flash/NVS/FATFS,
+ *   so its 8 KB stack safely resides in PSRAM (0 B internal SRAM cost).
+ * - orb_afe_fetch invokes upper-layer mic callbacks (MOSS/Meeting/Frame) and
+ *   runs WebRTC VAD 16 kHz (~912 B static), so it stays on internal SRAM.
+ */
 #define ORB_AUDIO_PLAY_STACK_BYTES   4096U
 #define ORB_AUDIO_CLI_STACK_BYTES    3072U
-#define ORB_AFE_FEED_STACK_BYTES     4096U
+#define ORB_AFE_FEED_STACK_BYTES     8192U
+#define ORB_AFE_FETCH_STACK_BYTES    5120U
+#define ORB_MIC_RAW_STACK_BYTES      4096U
 
 /* ---- Helpers ---- */
 
@@ -682,6 +696,32 @@ static void deliver_mic_frame_20ms(const int16_t *pcm_320, bool vad_speech, bool
     }
 }
 
+static void log_audio_stack_hwm(const char *reason)
+{
+    unsigned feed_hwm = 0;
+    unsigned fetch_hwm = 0;
+    unsigned play_hwm = 0;
+    unsigned raw_hwm = 0;
+
+    TaskHandle_t h_feed  = s_afe_feed_task;
+    TaskHandle_t h_fetch = s_afe_fetch_task;
+    TaskHandle_t h_play  = s_play_task;
+    TaskHandle_t h_raw   = s_raw_mic_task;
+
+    if (h_feed)  feed_hwm  = (unsigned)(uxTaskGetStackHighWaterMark(h_feed) * sizeof(StackType_t));
+    if (h_fetch) fetch_hwm = (unsigned)(uxTaskGetStackHighWaterMark(h_fetch) * sizeof(StackType_t));
+    if (h_play)  play_hwm  = (unsigned)(uxTaskGetStackHighWaterMark(h_play) * sizeof(StackType_t));
+    if (h_raw)   raw_hwm   = (unsigned)(uxTaskGetStackHighWaterMark(h_raw) * sizeof(StackType_t));
+
+    ESP_LOGI(TAG,
+             "Audio stack HWM [%s] (min free B): orb_afe_feed=%u/%u (PSRAM) orb_afe_fetch=%u/%u (INT) orb_audio_play=%u/%u (PSRAM) orb_mic_raw=%u/%u",
+             reason ? reason : "periodic",
+             feed_hwm, (unsigned)ORB_AFE_FEED_STACK_BYTES,
+             fetch_hwm, (unsigned)ORB_AFE_FETCH_STACK_BYTES,
+             play_hwm, (unsigned)ORB_AUDIO_PLAY_STACK_BYTES,
+             raw_hwm, (unsigned)ORB_MIC_RAW_STACK_BYTES);
+}
+
 static void afe_feed_task(void *arg)
 {
     (void)arg;
@@ -699,14 +739,16 @@ static void afe_feed_task(void *arg)
         ESP_LOGE(TAG, "afe_feed_task: PSRAM alloc failed");
         free(tdm_buf);
         free(afe_in);
+        s_afe_feed_task = NULL;
         xEventGroupSetBits(s_mic_events, EVT_FEED_DONE_BIT);
         vTaskDelete(NULL);
         return;
     }
 
-    ESP_LOGI(TAG, "AFE feed task running (chunk=%d samples, TDM 4-slot -> %s %dch)",
-             chunksize, ORB_AFE_INPUT_FORMAT, afe_ch);
+    ESP_LOGI(TAG, "AFE feed task running (chunk=%d samples, TDM 4-slot -> %s %dch, stack=%u B PSRAM)",
+             chunksize, ORB_AFE_INPUT_FORMAT, afe_ch, (unsigned)ORB_AFE_FEED_STACK_BYTES);
 
+    uint32_t feed_chunks = 0;
     while (s_mic_running) {
         if (!s_mic_dev) {
             vTaskDelay(pdMS_TO_TICKS(ORB_AUDIO_FRAME_MS));
@@ -734,11 +776,18 @@ static void afe_feed_task(void *arg)
 
         if (s_mic_running && s_afe_handle && s_afe_data) {
             s_afe_handle->feed(s_afe_data, afe_in);
+            feed_chunks++;
+            /* Log stack high-water marks after ~2 s (125 chunks @ 16 ms) and every ~15 s (938 chunks) */
+            if (feed_chunks == 125U || (feed_chunks % 938U) == 0U) {
+                log_audio_stack_hwm(feed_chunks == 125U ? "2s" : "15s");
+            }
         }
     }
 
+    log_audio_stack_hwm("stop");
     free(tdm_buf);
     free(afe_in);
+    s_afe_feed_task = NULL;
     xEventGroupSetBits(s_mic_events, EVT_FEED_DONE_BIT);
     vTaskDelete(NULL);
 }
@@ -749,6 +798,7 @@ static void afe_fetch_task(void *arg)
     int16_t *fifo = (int16_t *)psram_calloc(ORB_REFRAME_FIFO_SAMPLES, sizeof(int16_t));
     if (!fifo) {
         ESP_LOGE(TAG, "afe_fetch_task: PSRAM FIFO alloc failed");
+        s_afe_fetch_task = NULL;
         xEventGroupSetBits(s_mic_events, EVT_FETCH_DONE_BIT);
         vTaskDelete(NULL);
         return;
@@ -785,6 +835,7 @@ static void afe_fetch_task(void *arg)
     }
 
     free(fifo);
+    s_afe_fetch_task = NULL;
     xEventGroupSetBits(s_mic_events, EVT_FETCH_DONE_BIT);
     vTaskDelete(NULL);
 }
@@ -799,6 +850,7 @@ static void raw_mic_task(void *arg)
     if (!tdm_buf || !mono_buf) {
         free(tdm_buf);
         free(mono_buf);
+        s_raw_mic_task = NULL;
         xEventGroupSetBits(s_mic_events, EVT_RAW_DONE_BIT);
         vTaskDelete(NULL);
         return;
@@ -822,6 +874,7 @@ static void raw_mic_task(void *arg)
 
     free(tdm_buf);
     free(mono_buf);
+    s_raw_mic_task = NULL;
     xEventGroupSetBits(s_mic_events, EVT_RAW_DONE_BIT);
     vTaskDelete(NULL);
 }
@@ -923,15 +976,16 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
             s_afe_feed_stack = (StackType_t *)heap_caps_malloc(
                 ORB_AFE_FEED_STACK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (s_afe_feed_stack) {
-                xTaskCreateStaticPinnedToCore(
+                s_afe_feed_task = xTaskCreateStaticPinnedToCore(
                     afe_feed_task, "orb_afe_feed",
                     ORB_AFE_FEED_STACK_BYTES / sizeof(StackType_t),
                     NULL, 6, s_afe_feed_stack, &s_afe_feed_tcb, 1);
             } else {
                 xTaskCreatePinnedToCore(afe_feed_task, "orb_afe_feed",
-                                        ORB_AFE_FEED_STACK_BYTES, NULL, 6, NULL, 1);
+                                        ORB_AFE_FEED_STACK_BYTES, NULL, 6, &s_afe_feed_task, 1);
             }
-            xTaskCreatePinnedToCore(afe_fetch_task, "orb_afe_fetch", 4096, NULL, 5, NULL, 1);
+            xTaskCreatePinnedToCore(afe_fetch_task, "orb_afe_fetch",
+                                    ORB_AFE_FETCH_STACK_BYTES, NULL, 5, &s_afe_fetch_task, 1);
             return true;
         }
 
@@ -940,7 +994,8 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
         s_afe_data   = NULL;
     }
 
-    xTaskCreatePinnedToCore(raw_mic_task, "orb_mic_raw", 3584, NULL, 5, NULL, 1);
+    xTaskCreatePinnedToCore(raw_mic_task, "orb_mic_raw",
+                            ORB_MIC_RAW_STACK_BYTES, NULL, 5, &s_raw_mic_task, 1);
     return true;
 }
 

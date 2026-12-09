@@ -39,7 +39,17 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "esp_event_loop_run_task",
     "net_event_handler",
     "net_evt_worker_task",
+    "afe_feed_task",
+    "afe_fetch_task",
+    "audio_play_task",
 )
+
+# Prebuilt third-party library functions with known bounded VLAs whose stack cost
+# is explicitly budgeted in `leaf_reserve_bytes` of their CallChainSpec. Never add
+# first-party application/HAL functions here.
+ALLOWED_VENDOR_DYN_SP: frozenset[str] = frozenset({
+    "esp_voip_process_api",
+})
 
 # Static helper functions genuinely inlined by Xtensa GCC (-O2) under our build
 # configuration, mapped to the enclosing non-inlined caller whose `entry` frame
@@ -109,6 +119,15 @@ FUNCTION_LIMITS: dict[str, int] = {
     "orb_web_start": 320,
     "push_web_state_to_ui": 192,
     "orb_net_has_api_key": 128,
+    # Audio & ESP-SR AFE tasks (orb_afe_feed / orb_afe_fetch / orb_audio_play)
+    "afe_feed_task": 160,
+    "afe_fetch_task": 160,
+    "deliver_mic_frame_20ms": 160,
+    "audio_play_task": 160,
+    "raw_mic_task": 160,
+    "afe_feed": 160,
+    "afe_fetch_with_delay": 128,
+    "dios_ssp_aec_res_process": 3072,
 }
 
 
@@ -297,6 +316,60 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
         ),
         notes="Dedicated internal-SRAM worker for NVS/SNTP/BLE-release/httpd_start (offloaded from sys_evt).",
     ),
+    CallChainSpec(
+        name="orb_afe_feed I2S TDM -> ESP-SR AEC linear+res processing",
+        task_name="orb_afe_feed",
+        max_static_bytes=3328,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "afe_feed_task",
+            "afe_feed",
+            "aec_linear_process",
+            "esp_voip_process_api",
+            "dios_ssp_aec_process_api",
+            "dios_ssp_aec_res_process",
+        ),
+        notes="PSRAM stack (no flash/NVS ops); reserve covers esp_voip_process_api VLA (~1536 B) + RTOS/ISR spill. Previously overflowed 4096 B stack.",
+    ),
+    CallChainSpec(
+        name="orb_afe_fetch ESP-SR fetch -> WebRTC VAD 16 kHz",
+        task_name="orb_afe_fetch",
+        max_static_bytes=1280,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_fetch_task",
+            "afe_fetch_with_delay",
+            "afe_vad_run_multi_mic",
+            "vad_process_with_trigger",
+            "WebRtcVad_Process",
+            "WebRtcVad_CalcVad16khz",
+            "GmmProbability",
+        ),
+        notes="Internal SRAM stack; runs WebRTC VAD 16 kHz and dispatches upper-layer mic callbacks.",
+    ),
+    CallChainSpec(
+        name="orb_afe_fetch 20ms frame delivery -> moss_mic_cb",
+        task_name="orb_afe_fetch",
+        max_static_bytes=512,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_fetch_task",
+            "deliver_mic_frame_20ms",
+            "moss_mic_cb",
+        ),
+        notes="Internal SRAM stack; delivers 20ms PCM frames to MOSS/Meeting/Frame callbacks.",
+    ),
+    CallChainSpec(
+        name="orb_audio_play mixer -> ES8311 I2S TX write",
+        task_name="orb_audio_play",
+        max_static_bytes=512,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "audio_play_task",
+            "esp_codec_dev_write",
+        ),
+        notes="PSRAM stack (no flash/NVS ops); mixes playback ring + SFX and writes I2S DMA.",
+    ),
 )
 
 
@@ -407,6 +480,7 @@ def load_task_stack_budgets(
     moss_src = repo_root / "ui/apps/moss/orb_moss_live.c"
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
     wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
+    audio_src = repo_root / "firmware/components/orb_hal/orb_hal_audio.c"
     esp_ws_src = (
         repo_root
         / "firmware/managed_components/espressif__esp_websocket_client/esp_websocket_client.c"
@@ -415,6 +489,9 @@ def load_task_stack_budgets(
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
     ws_tx_stack = _extract_c_macro(ws_src, "ORB_WS_TX_TASK_STACK")
     net_evt_stack = _extract_c_macro(wifi_src, "ORB_NET_EVT_TASK_STACK_BYTES")
+    afe_feed_stack = _extract_c_macro(audio_src, "ORB_AFE_FEED_STACK_BYTES")
+    afe_fetch_stack = _extract_c_macro(audio_src, "ORB_AFE_FETCH_STACK_BYTES")
+    audio_play_stack = _extract_c_macro(audio_src, "ORB_AUDIO_PLAY_STACK_BYTES")
     ws_rx_stack, ws_rx_src_desc = _extract_ws_client_task_stack(repo_root, ws_src, esp_ws_src)
 
     # Verify PSRAM stack capability and resolve sys_evt stack size from sdkconfig/defaults.
@@ -474,6 +551,24 @@ def load_task_stack_budgets(
             stack_bytes=net_evt_stack,
             stack_region="Internal SRAM",
             source_desc="firmware/components/orb_net/orb_net_wifi.c (ORB_NET_EVT_TASK_STACK_BYTES)",
+        ),
+        "orb_afe_feed": TaskBudget(
+            task_name="orb_afe_feed",
+            stack_bytes=afe_feed_stack,
+            stack_region="PSRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AFE_FEED_STACK_BYTES)",
+        ),
+        "orb_afe_fetch": TaskBudget(
+            task_name="orb_afe_fetch",
+            stack_bytes=afe_fetch_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AFE_FETCH_STACK_BYTES)",
+        ),
+        "orb_audio_play": TaskBudget(
+            task_name="orb_audio_play",
+            stack_bytes=audio_play_stack,
+            stack_region="PSRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AUDIO_PLAY_STACK_BYTES)",
         ),
     }
 
@@ -732,7 +827,13 @@ def parse_disassembly_text(
     cur_audited_insns: list[_InsnLine] = []
 
     def flush_cur_fn() -> None:
-        if cur_sym and cur_canon and cur_canon in audited_symbols and cur_audited_insns:
+        if (
+            cur_sym
+            and cur_canon
+            and cur_canon in audited_symbols
+            and cur_canon not in ALLOWED_VENDOR_DYN_SP
+            and cur_audited_insns
+        ):
             dyn_adjust.extend(
                 _scan_function_dyn_sp(cur_sym, cur_fn_start, cur_audited_insns, resync_fn)
             )

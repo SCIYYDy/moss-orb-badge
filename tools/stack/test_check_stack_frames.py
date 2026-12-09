@@ -271,10 +271,12 @@ class StackAuditHardeningTests(unittest.TestCase):
         fake_repo = self.tmp_dir / "repo"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
         (fake_repo / "firmware/managed_components/espressif__esp_websocket_client").mkdir(parents=True)
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c", fake_repo / "firmware/components/orb_hal/orb_hal_audio.c")
         ws_c = fake_repo / "firmware/components/orb_net/orb_net_ws.c"
         ws_txt = (REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c").read_text(encoding="utf-8")
         # Shrink ORB_WS_TX_TASK_STACK below WS TX worst-case static+reserve (640+2560=3200 B).
@@ -468,6 +470,39 @@ class StackAuditHardeningTests(unittest.TestCase):
         res = self._run_cli(objdump_path=mock)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("net_event_handler", res.stderr)
+
+    def test_rejects_undersized_afe_feed_stack_for_esp_sr_aec(self) -> None:
+        """Regression guard: shrinking ORB_AFE_FEED_STACK_BYTES back to 4096 B must
+        fail the stack audit against ESP-SR AEC's 2672 B dios_ssp_aec_res_process frame."""
+        fake_repo = self.tmp_dir / "repo_afe"
+        (fake_repo / "ui/apps/moss").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
+        (fake_repo / "firmware/managed_components/espressif__esp_websocket_client").mkdir(parents=True)
+
+        shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c", fake_repo / "firmware/components/orb_net/orb_net_ws.c")
+        audio_txt = (REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c").read_text(encoding="utf-8")
+        audio_txt = audio_txt.replace("#define ORB_AFE_FEED_STACK_BYTES     8192U", "#define ORB_AFE_FEED_STACK_BYTES     4096U")
+        (fake_repo / "firmware/components/orb_hal/orb_hal_audio.c").write_text(audio_txt, encoding="utf-8")
+        shutil.copy2(REPO_ROOT / "firmware/sdkconfig.defaults", fake_repo / "firmware/sdkconfig.defaults")
+
+        mock = self.tmp_dir / "afe_feed_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"dios_ssp_aec_res_process": 2672}),
+        )
+        res = self._run_cli(
+            objdump_path=mock,
+            repo_root=fake_repo,
+            sdkconfig=fake_repo / "firmware/sdkconfig.defaults",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("orb_afe_feed", res.stderr)
+        self.assertIn("task stack 4096 B", res.stderr)
 
 
 if __name__ == "__main__":
