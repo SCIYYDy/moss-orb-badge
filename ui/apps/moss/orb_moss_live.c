@@ -3403,6 +3403,7 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     cfg.cbs.on_raw_event         = on_live_raw_event;
     cfg.user_data = &s_ml;
 
+    MOSS_LOGI("connecting MOSS Live url=%s", SVC_LIVE_DEFAULT_URL);
     s_ml.live = svc_live_create(&cfg);
     if (!s_ml.live || svc_live_connect(s_ml.live) != ORB_NET_OK) {
         MOSS_LOGW("svc_live_connect failed");

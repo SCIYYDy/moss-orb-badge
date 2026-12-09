@@ -16,6 +16,7 @@
 #include "orb_power.h"
 #include "orb_ui.h"
 #include "orb_web.h"
+#include "svc_live.h"
 #include "sys/orb_sys_setup.h"
 
 #include <stdatomic.h>
@@ -478,7 +479,8 @@ void app_main(void)
             orb_live_use_fake_all();
 #else
             orb_live_register_all();
-            ESP_LOGI(TAG, "Real cloud backends registered (MOSS / Meeting / Frame)");
+            ESP_LOGI(TAG, "Real cloud backends registered (MOSS=%s / Meeting / Frame, api_key=%s)",
+                     SVC_LIVE_DEFAULT_URL, orb_net_has_api_key() ? "present" : "missing");
 #endif
             orb_sys_boot_evaluate();
             log_mem_snapshot("after_boot_eval");

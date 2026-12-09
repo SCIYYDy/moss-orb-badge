@@ -385,6 +385,8 @@ static void test_live_probe_jsonl_replay(void)
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     char line[8192];
@@ -575,6 +577,8 @@ static void test_live_watchdog_and_fallback_binary_pairing(void)
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     /* Complete minimal handshake */
@@ -639,6 +643,8 @@ static void test_live_duplex_speech_and_rejection_vs_bargein(void)
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-dup\"}}";
@@ -862,6 +868,8 @@ static void test_live_rejection_speech_stopped_before_transcript_done_and_ready_
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-rej\"}}";
@@ -1075,6 +1083,8 @@ static void test_live_rejection_speech_stopped_after_playback_finished(void)
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-rej-pb\"}}";
@@ -1241,6 +1251,8 @@ static void test_live_ws_backpressure_preserves_ack_state_and_playback_stopped(v
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-bp\"}}";
@@ -1528,7 +1540,7 @@ static void test_fw_orb_net_ws_slow_close_over_1s_join_order_no_uaf(void)
 
     orb_ws_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
-    cfg.url = "wss://api.mosi.cn/v1/realtime";
+    cfg.url = SVC_LIVE_DEFAULT_URL;
     cfg.on_event = fw_ws_test_on_event;
     cfg.on_tx_result = fw_ws_test_on_tx_result;
     cfg.user_data = &obs;
@@ -1608,6 +1620,8 @@ static void test_b2_svc_live_passes_output_transcript_run_id_and_response_ended(
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-b2\"}}";
@@ -1660,6 +1674,8 @@ static void test_i3_svc_live_interrupted_missing_text_is_null(void)
     svc_live_t *live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    ORB_TEST_EQ_STR(mock_ws_last_url(),
+                    "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime");
     mock_ws_emit_connected();
 
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-i3\"}}";

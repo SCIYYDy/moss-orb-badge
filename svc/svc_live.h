@@ -12,7 +12,7 @@ extern "C" {
 /**
  * @file svc_live.h
  * @brief MOSS Live 1.0 full-duplex realtime voice + emotion tool + barge-in client
- *        (wss://api.mosi.cn/v1/realtime?model=moss-live-1.0).
+ *        (wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime).
  *
  * Implements all protocol details verified in docs/api-notes.md §2.1 & §7:
  *  - attach_session -> session.update (persona, instructions, set_emotion tool)
@@ -26,7 +26,7 @@ extern "C" {
  *    and caller-controlled idle disconnect.
  */
 
-#define SVC_LIVE_DEFAULT_URL          "wss://api.mosi.cn/v1/realtime?model=moss-live-1.0"
+#define SVC_LIVE_DEFAULT_URL          "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime"
 #define SVC_LIVE_DEFAULT_PING_MS      15000
 #define SVC_LIVE_DEFAULT_WATCHDOG_MS  10000
 
