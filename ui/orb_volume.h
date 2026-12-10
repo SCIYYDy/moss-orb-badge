@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -97,6 +98,64 @@ int32_t orb_volume_boost_voice_sample(int16_t sample);
  * hyperbolic compression strictly bounded within (-ORB_VOLUME_LIMITER_CEILING, +CEILING).
  */
 int16_t orb_volume_soft_limit_i16(int32_t sample);
+
+/* ---- P0-2: Adaptive Playback Jitter Prebuffer Controller (16 kHz) ---- */
+
+#define ORB_JBUF_PREBUF_MS         95U   /* Initial per-turn prebuffer (<100 ms = 1-chunk startup) */
+#define ORB_JBUF_REBUF_MS          160U  /* First mid-turn underrun rebuffer target */
+#define ORB_JBUF_REBUF_MAX_MS      180U  /* Subsequent mid-turn underrun rebuffer cap */
+#define ORB_JBUF_PREBUF_SAMPLES    ((16000U * ORB_JBUF_PREBUF_MS) / 1000U)
+#define ORB_JBUF_REBUF_SAMPLES     ((16000U * ORB_JBUF_REBUF_MS) / 1000U)
+#define ORB_JBUF_REBUF_MAX_SAMPLES ((16000U * ORB_JBUF_REBUF_MAX_MS) / 1000U)
+
+typedef struct {
+    bool     buffering;
+    size_t   target_samples;
+    uint32_t enter_ms;
+    uint32_t turn_underruns;
+} orb_jbuf_ctrl_t;
+
+/** Start a new response turn: reset adaptive threshold back to ORB_JBUF_PREBUF_SAMPLES (95 ms). */
+void orb_jbuf_ctrl_start_turn(orb_jbuf_ctrl_t *jb, uint32_t now_ms);
+
+/** Stop/flush current response turn: clear buffering gate and reset adaptive underrun count. */
+void orb_jbuf_ctrl_stop(orb_jbuf_ctrl_t *jb);
+
+/** Advance buffering gate; returns true when playback is allowed to drain. */
+bool orb_jbuf_ctrl_ready(orb_jbuf_ctrl_t *jb, size_t buffered_samples,
+                         bool stream_active, uint32_t now_ms, uint32_t max_wait_ms);
+
+/** Trigger adaptive mid-turn rebuffer on underrun (95 ms -> 160 ms -> 180 ms within same turn). */
+void orb_jbuf_ctrl_on_underrun(orb_jbuf_ctrl_t *jb, uint32_t now_ms);
+
+/* ---- P1-1: AEC-Safe Post-AFE Uplink Speech Calibration + Soft Limiter (16 kHz) ---- */
+
+/*
+ * Board post-AFE speech sits around -34..-42 dBFS (median -47.9 dBFS including gaps) vs Mac -21 dBFS.
+ * Applying +14.0 dB (5.012x) AFTER hardware-reference ESP-SR AFE preserves calibrated MIC3 AEC
+ * linearity while lifting speech into -26..-20 dBFS, tapering smoothly toward unity (0 dB) in
+ * quiet silence (<-54 dBFS) to avoid noise-floor hiss, and soft-limiting peaks strictly < -1.0 dBFS.
+ */
+#define ORB_UPLINK_GAIN_LINEAR     5.0118723f /* +14.0 dB */
+#define ORB_UPLINK_LIMITER_KNEE    22000      /* -3.46 dBFS transparent linear knee */
+#define ORB_UPLINK_LIMITER_CEILING 29204      /* -1.00 dBFS strict asymptotic ceiling */
+
+typedef struct {
+    float env;
+} orb_uplink_dsp_t;
+
+/** Reset post-AFE uplink envelope state (call on mic_start). */
+void orb_uplink_dsp_reset(orb_uplink_dsp_t *dsp);
+
+/** Smooth C1 uplink soft limiter strictly bounded within (-29204, +29204) (<-1.0 dBFS). */
+int16_t orb_uplink_soft_limit_i16(int32_t sample);
+
+/** Process one post-AFE 16 kHz mono sample with noise-gated +14 dB gain + -1 dBFS soft limiter. */
+int16_t orb_uplink_dsp_process_sample(orb_uplink_dsp_t *dsp, int16_t sample, bool *out_limited);
+
+/** Process a post-AFE 16 kHz mono frame in-place; optionally returns count of soft-limited samples. */
+void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
+                                  uint32_t *out_limited);
 
 #ifdef __cplusplus
 }

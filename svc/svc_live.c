@@ -70,6 +70,9 @@ struct svc_live {
     bool     auto_reconnect;
     bool     mic_enabled;
     bool     poc05_mode;
+    bool     skip_session_update;
+    bool     has_custom_persona_prompt;
+    bool     has_custom_instructions;
     bool     awaiting_voice_change;
     uint32_t connect_timeout_ms;
     uint32_t ping_interval_ms;
@@ -528,11 +531,15 @@ static int send_session_update(svc_live_t *live)
     cJSON_AddStringToObject(root, "action", "session.update");
 
     cJSON *sess = cJSON_CreateObject();
-    cJSON *persona = cJSON_CreateObject();
-    cJSON_AddStringToObject(persona, "name", live->persona_name);
-    cJSON_AddStringToObject(persona, "prompt", live->persona_prompt);
-    cJSON_AddItemToObject(sess, "persona", persona);
-    cJSON_AddStringToObject(sess, "instructions", live->instructions);
+    if (!live->poc05_mode || live->has_custom_persona_prompt) {
+        cJSON *persona = cJSON_CreateObject();
+        cJSON_AddStringToObject(persona, "name", live->persona_name);
+        cJSON_AddStringToObject(persona, "prompt", live->persona_prompt);
+        cJSON_AddItemToObject(sess, "persona", persona);
+    }
+    if (!live->poc05_mode || live->has_custom_instructions) {
+        cJSON_AddStringToObject(sess, "instructions", live->instructions);
+    }
 
     /* poc05 rejects session.tools ("client tools are defined in the agent tool catalog");
      * keep set_emotion tool registration intact on standard api.mosi.cn endpoints. */
@@ -629,6 +636,29 @@ static void finish_handshake_ready(svc_live_t *live)
     set_state(live, SVC_LIVE_STATE_READY);
 }
 
+static void continue_handshake_after_session_cfg(svc_live_t *live)
+{
+    live_lock(live);
+    bool skip_media_cfg = live->poc05_mode;
+    bool need_voice = (live->poc05_mode && live->voice_name[0] != '\0');
+    if (need_voice) {
+        live->awaiting_voice_change = true;
+    }
+    live_unlock(live);
+
+    if (need_voice) {
+        if (send_change_voice(live) != ORB_NET_OK) {
+            LIVE_LOGW("change_voice send failed; degrading gracefully to default voice");
+            finish_handshake_ready(live);
+        }
+    } else if (skip_media_cfg) {
+        /* poc05 without voice override: skip media.configure and enter READY directly */
+        finish_handshake_ready(live);
+    } else {
+        send_media_configure(live);
+    }
+}
+
 static int send_playback_completed(svc_live_t *live, const char *run_id, const char *turn_id)
 {
     cJSON *root = cJSON_CreateObject();
@@ -689,35 +719,25 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
     if (strcmp(action, "session_attached") == 0) {
         const cJSON *jsid = data ? cJSON_GetObjectItemCaseSensitive(data, "session_id") : NULL;
+        bool skip_su = false;
         live_lock(live);
         if (cJSON_IsString(jsid) && jsid->valuestring) {
             snprintf(live->session_id, sizeof(live->session_id), "%s", jsid->valuestring);
         }
         live->backoff_ms = 1000;
         live->tried_saved_session = false;
+        skip_su = live->skip_session_update;
         live_unlock(live);
         set_state(live, SVC_LIVE_STATE_CONFIGURING);
-        send_session_update(live);
-    } else if (strcmp(action, "session.updated") == 0) {
-        live_lock(live);
-        bool skip_media_cfg = live->poc05_mode;
-        bool need_voice = (live->poc05_mode && live->voice_name[0] != '\0');
-        if (need_voice) {
-            live->awaiting_voice_change = true;
-        }
-        live_unlock(live);
-
-        if (need_voice) {
-            if (send_change_voice(live) != ORB_NET_OK) {
-                LIVE_LOGW("change_voice send failed; degrading gracefully to default voice");
-                finish_handshake_ready(live);
-            }
-        } else if (skip_media_cfg) {
-            /* poc05 without voice override: skip media.configure and enter READY directly */
-            finish_handshake_ready(live);
+        if (skip_su) {
+            /* poc05 default config: skip session.update to preserve server prefix-warm KV cache
+             * and avoid injecting unsupported set_emotion instructions. */
+            continue_handshake_after_session_cfg(live);
         } else {
-            send_media_configure(live);
+            send_session_update(live);
         }
+    } else if (strcmp(action, "session.updated") == 0) {
+        continue_handshake_after_session_cfg(live);
     } else if (strcmp(action, "voice_changed") == 0) {
         const cJSON *jname = data ? cJSON_GetObjectItemCaseSensitive(data, "name") : NULL;
         const char *vname = (cJSON_IsString(jname) && jname->valuestring) ? jname->valuestring : "";
@@ -1417,12 +1437,14 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
     if (cfg && cfg->api_key && cfg->api_key[0]) {
         snprintf(live->api_key_override, sizeof(live->api_key_override), "%s", cfg->api_key);
     }
+    live->has_custom_persona_prompt = (cfg && cfg->persona_prompt && cfg->persona_prompt[0] != '\0');
+    live->has_custom_instructions   = (cfg && cfg->instructions && cfg->instructions[0] != '\0');
     snprintf(live->persona_name, sizeof(live->persona_name), "%s",
              (cfg && cfg->persona_name) ? cfg->persona_name : DEFAULT_PERSONA_NAME);
     snprintf(live->persona_prompt, sizeof(live->persona_prompt), "%s",
-             (cfg && cfg->persona_prompt) ? cfg->persona_prompt : DEFAULT_PERSONA_PROMPT);
+             live->has_custom_persona_prompt ? cfg->persona_prompt : DEFAULT_PERSONA_PROMPT);
     snprintf(live->instructions, sizeof(live->instructions), "%s",
-             (cfg && cfg->instructions) ? cfg->instructions : DEFAULT_INSTRUCTIONS);
+             live->has_custom_instructions ? cfg->instructions : DEFAULT_INSTRUCTIONS);
 
     live->auto_reconnect = cfg ? cfg->auto_reconnect : true;
     live->mic_enabled = cfg ? cfg->mic_enabled_on_open : true;
@@ -1434,6 +1456,11 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
     } else {
         live->poc05_mode = svc_live_url_is_poc05(live->url);
     }
+    /* On poc05, skip session.update when caller did not supply custom persona_prompt/instructions
+     * so poc05's prefix-warm LLM KV cache remains valid and no set_emotion tool prompt is injected. */
+    live->skip_session_update = live->poc05_mode &&
+                                !live->has_custom_persona_prompt &&
+                                !live->has_custom_instructions;
     if (live->poc05_mode) {
         const char *vname = (cfg && cfg->voice_name) ? cfg->voice_name : SVC_LIVE_POC05_DEFAULT_VOICE;
         snprintf(live->voice_name, sizeof(live->voice_name), "%s", vname);

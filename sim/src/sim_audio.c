@@ -1354,3 +1354,12 @@ void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
     out->vol_pct      = orb_audio_play_get_volume();
     out->buffered_ms  = (uint32_t)((orb_audio_play_get_buffered_samples() * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
 }
+
+void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pre_rms_dbfs  = -96.0f;
+    out->post_rms_dbfs = -96.0f;
+}

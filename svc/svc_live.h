@@ -15,12 +15,14 @@ extern "C" {
  *        (wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime?model=moss-live-1.0).
  *
  * Implements all protocol details verified in docs/api-notes.md §2.1 & §7, plus
- * poc05 compatibility (omits unsupported session.tools / media.configure,
- * optional change_voice handshake, and anti-aliasing 3:1 FIR downsampling for
- * 48 kHz downlink PCM16):
- *  - attach_session -> session.update (persona, instructions[, set_emotion tool])
- *    -> [media.configure (16kHz pcm16 uplink & downlink, client playback) | change_voice]
- *    -> mic_state
+ * poc05 compatibility (skips session.update when using default prompt so poc05
+ * prefix-warm KV cache stays intact, omits unsupported session.tools /
+ * media.configure, optional change_voice handshake, and anti-aliasing 3:1 FIR
+ * downsampling for 48 kHz downlink PCM16):
+ *  - api.mosi.cn: attach_session -> session.update (persona, instructions, set_emotion)
+ *    -> media.configure (16kHz pcm16) -> mic_state -> READY
+ *  - poc05 default: attach_session -> change_voice("voice-female@r1") -> mic_state -> READY
+ *  - poc05 custom prompt: attach_session -> session.update (no tools) -> change_voice -> mic_state -> READY
  *  - Binary PCM uplink; downlink binary frames paired with response.audio.context
  *  - Playback ACKs: chunk_played() -> playback.chunk.completed / playback.completed
  *    and playback_stopped() -> playback.stopped
@@ -209,7 +211,7 @@ void svc_live_destroy(svc_live_t *live);
  */
 void svc_live_poll(svc_live_t *live);
 
-/** Send raw 16kHz mono s16le PCM uplink frame (recommended 40ms=1280B or 50ms=1600B). */
+/** Send raw 16kHz mono s16le PCM uplink frame (recommended 20ms=640B or 40ms=1280B). */
 int svc_live_send_pcm(svc_live_t *live, const uint8_t *pcm, size_t len);
 
 /** Toggle uplink microphone state (`mic_state`). */

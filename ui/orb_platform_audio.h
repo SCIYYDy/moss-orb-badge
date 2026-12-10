@@ -210,6 +210,18 @@ bool orb_audio_play_is_ducked(void);
 /** Snapshot playback buffer/underrun/loudness telemetry (optionally resetting window counters). */
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset);
 
+/** Post-AFE uplink capture level telemetry (pre-gain vs post-gain + soft limiter). */
+typedef struct {
+    float    pre_rms_dbfs;    /**< Post-AFE pre-gain RMS in dBFS (-96.0 when silent) */
+    uint16_t pre_peak;        /**< Post-AFE pre-gain peak |sample| (0..32767) */
+    float    post_rms_dbfs;   /**< Post-gain/limiter uplink RMS in dBFS (-96.0 when silent) */
+    uint16_t post_peak;       /**< Post-gain/limiter peak |sample| (bounded < -1 dBFS) */
+    uint32_t limited_samples; /**< Samples compressed by the uplink soft limiter */
+} orb_audio_mic_stats_t;
+
+/** Snapshot post-AFE uplink level telemetry (optionally resetting window counters). */
+void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset);
+
 /* ---- Bring-Up Diagnostics ---- */
 
 /**

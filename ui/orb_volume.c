@@ -184,3 +184,130 @@ int16_t orb_volume_soft_limit_i16(int32_t sample)
     }
     return (int16_t)(sign * (int32_t)compressed);
 }
+
+/* ---- P0-2: Adaptive Playback Jitter Prebuffer Controller ---- */
+
+void orb_jbuf_ctrl_start_turn(orb_jbuf_ctrl_t *jb, uint32_t now_ms)
+{
+    if (!jb) return;
+    jb->buffering      = true;
+    jb->target_samples = ORB_JBUF_PREBUF_SAMPLES;
+    jb->enter_ms       = now_ms;
+    jb->turn_underruns = 0U;
+}
+
+void orb_jbuf_ctrl_stop(orb_jbuf_ctrl_t *jb)
+{
+    if (!jb) return;
+    jb->buffering      = false;
+    jb->target_samples = ORB_JBUF_PREBUF_SAMPLES;
+    jb->enter_ms       = 0U;
+    jb->turn_underruns = 0U;
+}
+
+bool orb_jbuf_ctrl_ready(orb_jbuf_ctrl_t *jb, size_t buffered_samples,
+                         bool stream_active, uint32_t now_ms, uint32_t max_wait_ms)
+{
+    if (!jb) return true;
+    if (!jb->buffering) return true;
+    bool ready = (buffered_samples >= jb->target_samples) ||
+                 !stream_active ||
+                 (buffered_samples > 0U && (now_ms - jb->enter_ms) >= max_wait_ms);
+    if (ready) {
+        jb->buffering = false;
+    }
+    return !jb->buffering;
+}
+
+void orb_jbuf_ctrl_on_underrun(orb_jbuf_ctrl_t *jb, uint32_t now_ms)
+{
+    if (!jb) return;
+    jb->turn_underruns++;
+    jb->buffering = true;
+    jb->target_samples = (jb->turn_underruns <= 1U)
+                         ? ORB_JBUF_REBUF_SAMPLES
+                         : ORB_JBUF_REBUF_MAX_SAMPLES;
+    jb->enter_ms = now_ms;
+}
+
+/* ---- P1-1: AEC-Safe Post-AFE Uplink Speech Calibration + Soft Limiter ---- */
+
+void orb_uplink_dsp_reset(orb_uplink_dsp_t *dsp)
+{
+    if (!dsp) return;
+    dsp->env = 0.0f;
+}
+
+int16_t orb_uplink_soft_limit_i16(int32_t sample)
+{
+    const int32_t knee     = ORB_UPLINK_LIMITER_KNEE;
+    const int32_t headroom = ORB_UPLINK_LIMITER_CEILING - ORB_UPLINK_LIMITER_KNEE; /* 7204 */
+    int32_t sign = (sample < 0) ? -1 : 1;
+    int64_t mag  = (sample < 0) ? -(int64_t)sample : (int64_t)sample;
+
+    if (mag <= knee) {
+        return (int16_t)sample;
+    }
+
+    int64_t excess = mag - knee;
+    int64_t compressed = (int64_t)knee + ((int64_t)headroom * excess) / ((int64_t)headroom + excess);
+    if (compressed >= ORB_UPLINK_LIMITER_CEILING) {
+        compressed = ORB_UPLINK_LIMITER_CEILING - 1;
+    }
+    return (int16_t)(sign * (int32_t)compressed);
+}
+
+int16_t orb_uplink_dsp_process_sample(orb_uplink_dsp_t *dsp, int16_t sample, bool *out_limited)
+{
+    /* Fast attack (4 ms) / smooth release (120 ms) peak envelope @ 16 kHz */
+    static const float k_att      = 0.9844964f; /* exp(-1 / (0.004 * 16000)) */
+    static const float k_rel      = 0.9994793f; /* exp(-1 / (0.120 * 16000)) */
+    static const float k_floor_lo = 65.0f;      /* -54.0 dBFS: keep quiet room floor at unity (0 dB) */
+    static const float k_floor_hi = 260.0f;     /* -42.0 dBFS: full +14.0 dB speech calibration */
+
+    float xf = (float)sample;
+    float ax = (xf < 0.0f) ? -xf : xf;
+    float env = ax;
+    if (dsp) {
+        env = dsp->env;
+        env = (ax > env) ? (k_att * env + (1.0f - k_att) * ax)
+                         : (k_rel * env + (1.0f - k_rel) * ax);
+        dsp->env = env;
+    }
+
+    float gain;
+    if (env <= k_floor_lo) {
+        gain = 1.0f;
+    } else if (env >= k_floor_hi) {
+        gain = ORB_UPLINK_GAIN_LINEAR;
+    } else {
+        float t = (env - k_floor_lo) / (k_floor_hi - k_floor_lo);
+        gain = 1.0f + (ORB_UPLINK_GAIN_LINEAR - 1.0f) * t;
+    }
+
+    float scaled = xf * gain;
+    if (scaled > 200000.0f)  scaled = 200000.0f;
+    if (scaled < -200000.0f) scaled = -200000.0f;
+    int32_t q = (int32_t)((scaled >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f));
+    int32_t mag = (q < 0) ? -q : q;
+    if (out_limited) {
+        *out_limited = (mag > ORB_UPLINK_LIMITER_KNEE);
+    }
+    return orb_uplink_soft_limit_i16(q);
+}
+
+void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
+                                  uint32_t *out_limited)
+{
+    uint32_t lim_cnt = 0U;
+    if (pcm) {
+        for (size_t i = 0; i < samples; i++) {
+            bool lim = false;
+            pcm[i] = orb_uplink_dsp_process_sample(dsp, pcm[i], &lim);
+            if (lim) lim_cnt++;
+        }
+    }
+    if (out_limited) {
+        *out_limited = lim_cnt;
+    }
+}

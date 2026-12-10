@@ -12,6 +12,7 @@ idf_component_register(
         esp_event
         esp_http_client
         espressif__esp_websocket_client
+        tcp_transport
         wifi_provisioning
         protocomm
         mbedtls

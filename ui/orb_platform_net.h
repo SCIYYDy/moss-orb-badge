@@ -284,6 +284,7 @@ typedef struct {
     uint32_t failed_control;
     uint32_t failed_audio;
     uint32_t dropped_on_close;
+    uint32_t dropped_audio_stale; /**< Stale uplink audio evicted to bound TX latency */
     uint32_t max_tx_ms;
     uint32_t total_tx_ms;
     uint32_t max_q_depth;

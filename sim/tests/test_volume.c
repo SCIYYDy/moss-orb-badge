@@ -253,6 +253,109 @@ static void test_voice_eq_drc_and_buzz_rejection(void)
     CHECK(floor_pk < 250, "noise floor gate keeps silence quiet (<250 peak)");
 }
 
+static void test_adaptive_jitter_prebuffer(void)
+{
+    orb_jbuf_ctrl_t jb;
+    memset(&jb, 0, sizeof(jb));
+
+    /* 1. New turn starts at 95 ms (1520 samples): <1 chunk stays buffering, 1x100ms chunk (1600) starts immediately */
+    orb_jbuf_ctrl_start_turn(&jb, 1000);
+    CHECK(jb.buffering && jb.target_samples == ORB_JBUF_PREBUF_SAMPLES, "turn starts at 95 ms prebuf");
+    CHECK(!orb_jbuf_ctrl_ready(&jb, 1200, true, 1020, 1500), "75 ms < 95 ms stays buffering");
+    CHECK(orb_jbuf_ctrl_ready(&jb, 1600, true, 1040, 1500), "1st 100 ms chunk immediately triggers startup");
+    CHECK(!jb.buffering, "buffering flag cleared after startup");
+
+    /* 2. Mid-turn 1st underrun raises rebuffer target to 160 ms (2560 samples) */
+    orb_jbuf_ctrl_on_underrun(&jb, 1500);
+    CHECK(jb.buffering && jb.target_samples == ORB_JBUF_REBUF_SAMPLES, "1st underrun raises target to 160 ms");
+    CHECK(!orb_jbuf_ctrl_ready(&jb, 1600, true, 1550, 1500), "100 ms stays rebuffering after underrun");
+    CHECK(orb_jbuf_ctrl_ready(&jb, 2560, true, 1600, 1500), "160 ms resumes playback after 1st underrun");
+
+    /* 3. Mid-turn 2nd underrun raises rebuffer target to 180 ms (2880 samples) */
+    orb_jbuf_ctrl_on_underrun(&jb, 2000);
+    CHECK(jb.buffering && jb.target_samples == ORB_JBUF_REBUF_MAX_SAMPLES, "2nd underrun caps target at 180 ms");
+    CHECK(!orb_jbuf_ctrl_ready(&jb, 2600, true, 2050, 1500), "162 ms stays rebuffering at 180 ms cap");
+    CHECK(orb_jbuf_ctrl_ready(&jb, 2880, true, 2100, 1500), "180 ms resumes playback");
+
+    /* 4. Next turn resets cleanly back to 95 ms (1520 samples) */
+    orb_jbuf_ctrl_start_turn(&jb, 3000);
+    CHECK(jb.buffering && jb.target_samples == ORB_JBUF_PREBUF_SAMPLES && jb.turn_underruns == 0,
+          "next turn resets adaptive threshold back to 95 ms");
+    CHECK(orb_jbuf_ctrl_ready(&jb, 1600, true, 3020, 1500), "next turn starts on 1st 100 ms chunk");
+
+    /* 5. Short end-of-stream (<95 ms) flushes immediately when stream_active becomes false */
+    orb_jbuf_ctrl_start_turn(&jb, 4000);
+    CHECK(orb_jbuf_ctrl_ready(&jb, 400, false, 4020, 1500), "stream end bypasses prebuf gate");
+}
+
+static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
+{
+    /* 1. Soft limiter linearity, monotonicity, odd symmetry, and strict < -1 dBFS ceiling */
+    CHECK(orb_uplink_soft_limit_i16(0) == 0, "uplink limiter preserves 0");
+    CHECK(orb_uplink_soft_limit_i16(15000) == 15000, "uplink limiter linear below knee");
+    CHECK(orb_uplink_soft_limit_i16(ORB_UPLINK_LIMITER_KNEE) == ORB_UPLINK_LIMITER_KNEE,
+          "uplink limiter continuous at knee");
+    int16_t prev = -32768;
+    for (int32_t x = -180000; x <= 180000; x += 500) {
+        int16_t y = orb_uplink_soft_limit_i16(x);
+        CHECK(y >= prev, "uplink limiter monotonic");
+        CHECK(orb_uplink_soft_limit_i16(-x) == -y, "uplink limiter odd-symmetric");
+        CHECK(y < ORB_UPLINK_LIMITER_CEILING && y > -ORB_UPLINK_LIMITER_CEILING,
+              "uplink limiter strictly within (-1 dBFS, +1 dBFS) with zero hard clipping");
+        prev = y;
+    }
+
+    /* 2. Typical ESP32 post-AFE speech (-38 dBFS sine) lifted by +14 dB into -26..-20 dBFS, zero limiting */
+    orb_uplink_dsp_t dsp;
+    orb_uplink_dsp_reset(&dsp);
+    int16_t speech[3200]; /* 200 ms */
+    double in_sq = 0.0, out_sq = 0.0;
+    for (int i = 0; i < 3200; i++) {
+        /* Amplitude 582 -> RMS 411.5 -> -38.0 dBFS */
+        double s = 582.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        speech[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+        if (i >= 800) in_sq += (double)speech[i] * (double)speech[i];
+    }
+    uint32_t lim_cnt = 0;
+    orb_uplink_dsp_process_frame(&dsp, speech, 3200, &lim_cnt);
+    for (int i = 800; i < 3200; i++) out_sq += (double)speech[i] * (double)speech[i];
+    double in_db  = 20.0 * log10(sqrt(in_sq / 2400.0) / 32768.0);
+    double out_db = 20.0 * log10(sqrt(out_sq / 2400.0) / 32768.0);
+    CHECK(in_db > -39.0 && in_db < -37.0, "input speech around -38 dBFS");
+    CHECK(out_db > -25.0 && out_db < -23.0, "post-AFE +14 dB lifts -38 dBFS speech to ~-24 dBFS");
+    CHECK(lim_cnt == 0, "normal speech stays strictly below soft-limiter knee (zero distortion)");
+
+    /* 3. Quiet silence / noise floor (-60 dBFS) stays at unity (no hiss amplification) */
+    orb_uplink_dsp_reset(&dsp);
+    int16_t floor_buf[1600];
+    double floor_in_sq = 0.0, floor_out_sq = 0.0;
+    for (int i = 0; i < 1600; i++) {
+        floor_buf[i] = (int16_t)(((i * 37) % 61) - 30); /* peak 30 < 65 (-54 dBFS) */
+        floor_in_sq += (double)floor_buf[i] * (double)floor_buf[i];
+    }
+    orb_uplink_dsp_process_frame(&dsp, floor_buf, 1600, &lim_cnt);
+    for (int i = 0; i < 1600; i++) floor_out_sq += (double)floor_buf[i] * (double)floor_buf[i];
+    CHECK(floor_out_sq <= floor_in_sq * 1.1, "quiet noise floor stays at unity (0 dB gain)");
+    CHECK(lim_cnt == 0, "quiet noise floor never hits limiter");
+
+    /* 4. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
+    orb_uplink_dsp_reset(&dsp);
+    int16_t loud[1600];
+    for (int i = 0; i < 1600; i++) {
+        double s = 32767.0 * sin(2.0 * 3.14159265358979323846 * 500.0 * (double)i / 16000.0);
+        loud[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+    }
+    orb_uplink_dsp_process_frame(&dsp, loud, 1600, &lim_cnt);
+    int32_t max_abs = 0;
+    for (int i = 0; i < 1600; i++) {
+        int32_t a = loud[i] < 0 ? -(int32_t)loud[i] : (int32_t)loud[i];
+        if (a > max_abs) max_abs = a;
+    }
+    CHECK(lim_cnt > 100, "full-scale loud input engages soft limiter");
+    CHECK(max_abs > 26000 && max_abs < ORB_UPLINK_LIMITER_CEILING,
+          "full-scale peak stays strictly < 29204 (-1.0 dBFS), zero hard clip");
+}
+
 int main(void)
 {
     test_default_boot_and_persistence();
@@ -260,6 +363,8 @@ int main(void)
     test_deferred_commit_during_drag();
     test_voice_makeup_and_soft_limiter();
     test_voice_eq_drc_and_buzz_rejection();
+    test_adaptive_jitter_prebuffer();
+    test_uplink_speech_gain_noise_gate_and_soft_limiter();
 
     if (s_fail == 0) {
         printf("ALL test_volume tests PASSED.\n");

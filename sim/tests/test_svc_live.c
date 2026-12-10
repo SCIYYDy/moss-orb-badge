@@ -1477,7 +1477,7 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
     ORB_TEST_CHECK(atomic_load(&obs.connected));
     ORB_TEST_CHECK(fw_orb_ws_is_connected(ws));
 
-    /* Hold TX task inside first send so we can saturate the real FIFO deterministically */
+    /* Hold TX task inside first send so we can saturate the queues deterministically */
     fw_ws_set_tx_gate(true);
     const char *prime = "{\"action\":\"ping\"}";
     ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, prime, strlen(prime)), ORB_NET_OK);
@@ -1486,38 +1486,44 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
     }
     ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.tx_entered_send), 1);
 
-    /* Saturate AUDIO quota with ORB_WS_TX_AUDIO_MAX_ITEMS (80) Base64 TEXT frames (ASR uplink) */
-    const char *asr_audio = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"AAAA\"}";
-    for (int i = 0; i < (int)ORB_WS_TX_AUDIO_MAX_ITEMS; i++) {
-        ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
-                        ORB_NET_OK);
+    /* Enqueue 18 audio frames (640 B each, seq=0..17): queue caps at ORB_WS_TX_AUDIO_MAX_ITEMS (12)
+     * and drops the oldest 6 stale frames (seq=0..5), retaining seq=6..17. */
+    uint8_t pcm[640];
+    for (int i = 0; i < 18; i++) {
+        memset(pcm, (uint8_t)i, sizeof(pcm));
+        ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, pcm, sizeof(pcm)), ORB_NET_OK);
     }
-    /* Next audio text frame and binary PCM frame MUST both fail with ORB_NET_ERR_QUEUE_FULL */
-    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, asr_audio, strlen(asr_audio), ORB_WS_TX_AUDIO),
+    /* Oversized single audio frame (> ORB_WS_TX_AUDIO_MAX_BYTES) MUST be rejected with QUEUE_FULL */
+    uint8_t *huge_audio = (uint8_t *)calloc(1, ORB_WS_TX_AUDIO_MAX_BYTES + 64U);
+    ORB_TEST_CHECK(huge_audio != NULL);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, huge_audio, ORB_WS_TX_AUDIO_MAX_BYTES + 64U),
                     ORB_NET_ERR_QUEUE_FULL);
-    uint8_t pcm[64] = {0};
-    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, pcm, sizeof(pcm)), ORB_NET_ERR_QUEUE_FULL);
+    free(huge_audio);
 
-    /* Reserved 16 CONTROL slots MUST still accept control frames despite 100% audio saturation */
-    const char *ctrl = "{\"action\":\"playback.stopped\"}";
-    for (int i = 0; i < (int)ORB_WS_TX_CTRL_RESERVE_ITEMS; i++) {
-        ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_OK);
+    /* Enqueue control frames AFTER audio backlog: must fit independently up to ORB_WS_TX_CTRL_MAX_ITEMS (32)
+     * AND preempt ALL queued audio frames on the wire! */
+    const char *ctrl_stop = "{\"action\":\"playback.stopped\"}";
+    const char *ctrl_mic  = "{\"action\":\"mic_state\",\"enabled\":true}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl_stop, strlen(ctrl_stop)), ORB_NET_OK);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl_mic, strlen(ctrl_mic)), ORB_NET_OK);
+    for (int i = 2; i < (int)ORB_WS_TX_CTRL_MAX_ITEMS; i++) {
+        ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl_stop, strlen(ctrl_stop)), ORB_NET_OK);
     }
-    /* Next control frame exceeds total 96-slot FIFO -> ORB_NET_ERR_QUEUE_FULL */
-    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_ERR_QUEUE_FULL);
+    /* Next control frame exceeds ORB_WS_TX_CTRL_MAX_ITEMS -> ORB_NET_ERR_QUEUE_FULL */
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl_stop, strlen(ctrl_stop)), ORB_NET_ERR_QUEUE_FULL);
 
-    /* Release gate and inject 2 write failures -> verify SENT vs FAILED reporting */
+    /* Release gate and inject 2 write failures -> verify SENT vs FAILED reporting + priority order */
     pthread_mutex_lock(&g_fw_ws.gate_mu);
-    g_fw_ws.send_fail_next = 2;
+    g_fw_ws.send_fail_next = 2; /* Fails prime + 1st queued ctrl */
     g_fw_ws.hold_tx_gate = false;
     pthread_cond_broadcast(&g_fw_ws.gate_cv);
     pthread_mutex_unlock(&g_fw_ws.gate_mu);
 
-    const uint32_t expected_total = ORB_WS_TX_MAX_ITEMS + 1U; /* 1 prime + 96 queued */
+    const uint32_t expected_wire = ORB_WS_TX_CTRL_MAX_ITEMS + ORB_WS_TX_AUDIO_MAX_ITEMS + 1U;
     for (int i = 0; i < 300; i++) {
         orb_ws_tx_stats_t st;
         fw_orb_ws_get_tx_stats(ws, &st);
-        if (st.sent_control + st.failed_control + st.sent_audio + st.failed_audio >= expected_total) {
+        if (st.sent_control + st.failed_control + st.sent_audio + st.failed_audio >= expected_wire) {
             break;
         }
         fw_ws_sleep_ms(5);
@@ -1525,35 +1531,33 @@ static void test_fw_orb_net_ws_fifo_control_reservation_and_tx_outcomes(void)
 
     orb_ws_tx_stats_t st;
     ORB_TEST_CHECK(fw_orb_ws_get_tx_stats(ws, &st));
-    ORB_TEST_EQ_INT(st.enqueued_audio, (int)ORB_WS_TX_AUDIO_MAX_ITEMS);
-    ORB_TEST_EQ_INT(st.enqueued_control, (int)(ORB_WS_TX_CTRL_RESERVE_ITEMS + 1U)); /* 1 prime + 16 control */
-    ORB_TEST_EQ_INT(st.rejected_queue_full, 3);
-    /* First 2 writes failed (1 priming ctrl + 1 first audio frame) */
-    ORB_TEST_EQ_INT(st.failed_control + st.failed_audio, 2);
-    ORB_TEST_EQ_INT(st.sent_control + st.sent_audio, (int)(expected_total - 2U));
-    ORB_TEST_EQ_INT(atomic_load(&obs.tx_failed_ctrl) + atomic_load(&obs.tx_failed_audio), 2);
-    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl) + atomic_load(&obs.tx_sent_audio), (int)(expected_total - 2U));
+    ORB_TEST_EQ_INT(st.enqueued_audio, 18);
+    ORB_TEST_EQ_INT(st.dropped_audio_stale, 6);
+    ORB_TEST_EQ_INT(st.enqueued_control, (int)(ORB_WS_TX_CTRL_MAX_ITEMS + 1U)); /* 1 prime + 32 ctrl */
+    ORB_TEST_EQ_INT(st.rejected_queue_full, 2); /* 1 huge audio + 1 overflow ctrl */
+    ORB_TEST_EQ_INT(st.failed_control, 2);
+    ORB_TEST_EQ_INT(st.failed_audio, 0);
+    ORB_TEST_EQ_INT(st.sent_control, (int)(ORB_WS_TX_CTRL_MAX_ITEMS - 1U)); /* 31 succeeded */
+    ORB_TEST_EQ_INT(st.sent_audio, (int)ORB_WS_TX_AUDIO_MAX_ITEMS); /* 12 newest succeeded */
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_dropped), 6); /* 6 stale audio evictions reported in FIFO order */
 
-    /* Verify audio byte-cap (136 KiB) leaves 24 KiB reserved for control frames */
-    fw_ws_set_tx_gate(true);
-    int entered_before = atomic_load(&g_fw_ws.tx_entered_send);
-    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, prime, strlen(prime)), ORB_NET_OK);
-    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) <= entered_before; i++) {
-        fw_ws_sleep_ms(5);
+    /* Verify strict wire ordering: ALL 31 remaining control frames were sent BEFORE the 12 audio frames,
+     * and the 12 audio frames are strictly seq=6..17 (oldest 0..5 evicted). */
+    pthread_mutex_lock(&g_fw_ws.trace_mu);
+    ORB_TEST_EQ_INT((int)g_fw_ws.sent_log_len, 31 + 12);
+    for (size_t i = 0; i < 31; i++) {
+        ORB_TEST_CHECK(!g_fw_ws.sent_log[i].binary);
     }
-    uint8_t big_audio[4096];
-    memset(big_audio, 0x33, sizeof(big_audio));
-    for (int i = 0; i < (int)(ORB_WS_TX_AUDIO_MAX_BYTES / sizeof(big_audio)); i++) { /* 34 * 4096 = 136 KiB */
-        ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_OK);
+    for (size_t i = 0; i < 12; i++) {
+        ORB_TEST_CHECK(g_fw_ws.sent_log[31 + i].binary);
+        ORB_TEST_EQ_INT(g_fw_ws.sent_log[31 + i].len, 640);
+        ORB_TEST_EQ_INT(g_fw_ws.sent_log[31 + i].first_byte, (int)(6U + i));
     }
-    ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, big_audio, sizeof(big_audio)), ORB_NET_ERR_QUEUE_FULL);
-    /* Control text still fits cleanly in reserved 24 KiB */
-    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_OK);
-    fw_ws_set_tx_gate(false);
+    pthread_mutex_unlock(&g_fw_ws.trace_mu);
 
     /* Close -> subsequent sends and duplicate close MUST return ORB_NET_ERR_CLOSED */
     ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "done"), ORB_NET_OK);
-    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl, strlen(ctrl)), ORB_NET_ERR_CLOSED);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, ctrl_stop, strlen(ctrl_stop)), ORB_NET_ERR_CLOSED);
     ORB_TEST_EQ_INT(fw_orb_ws_send_binary(ws, pcm, sizeof(pcm)), ORB_NET_ERR_CLOSED);
     ORB_TEST_EQ_INT(fw_orb_ws_close(ws, 1000, "dup"), ORB_NET_ERR_CLOSED);
 
@@ -1775,23 +1779,10 @@ static void test_poc05_handshake_and_url_compat(void)
     mock_ws_emit_text(s1, strlen(s1));
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
 
-    /* session.update MUST omit session.tools on poc05 */
-    const char *su = find_tx_by_action("session.update", 0);
-    ORB_TEST_CHECK(su != NULL);
-    cJSON *jsu = cJSON_Parse(su);
-    ORB_TEST_CHECK(jsu != NULL);
-    const cJSON *jsess = cJSON_GetObjectItemCaseSensitive(jsu, "session");
-    ORB_TEST_CHECK(cJSON_IsObject(jsess));
-    ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "persona") != NULL);
-    ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "instructions") != NULL);
-    ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "tools") == NULL);
-    cJSON_Delete(jsu);
-
-    /* session.updated MUST skip media.configure, send change_voice("voice-female@r1"),
-     * and wait for voice_changed before sending mic_state(true) and entering READY */
-    const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
-    mock_ws_emit_text(s2, strlen(s2));
-    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    /* P0-1: Default poc05 config (no custom persona_prompt/instructions) MUST skip session.update
+     * and media.configure, immediately sending change_voice("voice-female@r1") to preserve
+     * poc05 prefix-warm KV cache and avoid injecting unsupported set_emotion instructions. */
+    ORB_TEST_EQ_INT(count_tx_by_action("session.update"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("media.configure"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
@@ -1821,14 +1812,56 @@ static void test_poc05_handshake_and_url_compat(void)
     svc_live_destroy(live);
     mock_net_reset();
 
-    /* Explicit SVC_LIVE_COMPAT_MOSI override works even with a poc05 URL and NEVER sends change_voice */
+    /* Custom persona_prompt on poc05 DOES send session.update (still omitting tools and default set_emotion instructions) */
     memset(&obs, 0, sizeof(obs));
+    cfg.persona_prompt = "自定义人设";
+    cfg.instructions = NULL;
+    live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+    mock_ws_emit_text(s1, strlen(s1));
+    ORB_TEST_EQ_INT(count_tx_by_action("session.update"), 1);
+    {
+        const char *su = find_tx_by_action("session.update", 0);
+        ORB_TEST_CHECK(su != NULL);
+        cJSON *jsu = cJSON_Parse(su);
+        ORB_TEST_CHECK(jsu != NULL);
+        const cJSON *jsess = cJSON_GetObjectItemCaseSensitive(jsu, "session");
+        ORB_TEST_CHECK(cJSON_IsObject(jsess));
+        ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "persona") != NULL);
+        ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "instructions") == NULL);
+        ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "tools") == NULL);
+        cJSON_Delete(jsu);
+    }
+    const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
+    mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
+    mock_ws_emit_text(vc, strlen(vc));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    svc_live_destroy(live);
+    mock_net_reset();
+
+    /* Explicit SVC_LIVE_COMPAT_MOSI override works even with a poc05 URL: keeps full session.update + tools + media.configure */
+    memset(&obs, 0, sizeof(obs));
+    cfg.persona_prompt = NULL;
+    cfg.instructions = NULL;
     cfg.compat_mode = SVC_LIVE_COMPAT_MOSI;
     live = svc_live_create(&cfg);
     ORB_TEST_CHECK(live != NULL);
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
     mock_ws_emit_connected();
     mock_ws_emit_text(s1, strlen(s1));
+    ORB_TEST_EQ_INT(count_tx_by_action("session.update"), 1);
+    {
+        const char *su = find_tx_by_action("session.update", 0);
+        cJSON *jsu = cJSON_Parse(su);
+        const cJSON *jsess = cJSON_GetObjectItemCaseSensitive(jsu, "session");
+        ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "persona") != NULL);
+        ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "instructions") != NULL);
+        ORB_TEST_CHECK(cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(jsess, "tools")));
+        cJSON_Delete(jsu);
+    }
     mock_ws_emit_text(s2, strlen(s2));
     ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("media.configure"), 1);
@@ -1864,8 +1897,8 @@ static void test_poc05_change_voice_error_fallback_and_reconnect(void)
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-vc-err\"}}";
     const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
     mock_ws_emit_text(s1, strlen(s1));
-    mock_ws_emit_text(s2, strlen(s2));
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    ORB_TEST_EQ_INT(count_tx_by_action("session.update"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
     ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
 
@@ -1884,7 +1917,7 @@ static void test_poc05_change_voice_error_fallback_and_reconnect(void)
         cJSON_Delete(jms);
     }
 
-    /* Reconnect after drop -> re-attaches session and MUST send change_voice again */
+    /* Reconnect after drop -> re-attaches session, skips session.update, and MUST send change_voice again */
     mock_ws_emit_closed(1006, "network drop");
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_RECONNECT_WAIT);
     mock_ws_clear_tx();
@@ -1895,8 +1928,8 @@ static void test_poc05_change_voice_error_fallback_and_reconnect(void)
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONNECTING);
     mock_ws_emit_connected();
     mock_ws_emit_text(s1, strlen(s1));
-    mock_ws_emit_text(s2, strlen(s2));
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    ORB_TEST_EQ_INT(count_tx_by_action("session.update"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
     ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
 
@@ -2053,10 +2086,8 @@ static void test_poc05_48khz_downlink_inference_and_large_frames(void)
     ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
     mock_ws_emit_connected();
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-48k\"}}";
-    const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
     const char *vc = "{\"action\":\"voice_changed\",\"data\":{\"name\":\"voice-female@r1\"}}";
     mock_ws_emit_text(s1, strlen(s1));
-    mock_ws_emit_text(s2, strlen(s2));
     mock_ws_emit_text(vc, strlen(vc));
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
 

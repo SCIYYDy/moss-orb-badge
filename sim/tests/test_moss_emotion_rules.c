@@ -173,6 +173,11 @@ void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
     (void)reset;
     if (out) memset(out, 0, sizeof(*out));
 }
+void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (out) memset(out, 0, sizeof(*out));
+}
 void orb_net_set_realtime_ps(bool enable) { (void)enable; }
 bool orb_net_is_realtime_ps_active(void) { return false; }
 
