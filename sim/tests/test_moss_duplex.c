@@ -437,6 +437,12 @@ void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
 void orb_net_set_realtime_ps(bool enable) { (void)enable; }
 bool orb_net_is_realtime_ps_active(void) { return false; }
 
+bool svc_live_has_api_key_override(void) { return false; }
+bool svc_live_resolve_api_key(char *buf, size_t buf_size, const char **out_source)
+{
+    if (out_source) *out_source = "nvs";
+    return orb_net_get_api_key(buf, buf_size);
+}
 svc_live_t *svc_live_create(const svc_live_config_t *cfg) { (void)cfg; return NULL; }
 int svc_live_connect(svc_live_t *live) { (void)live; return -1; }
 void svc_live_disconnect(svc_live_t *live)

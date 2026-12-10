@@ -83,6 +83,7 @@ struct orb_ws {
     uint8_t *rx_buf;
     size_t   rx_cap;
     size_t   rx_len;
+    size_t   rx_frame_base;
     uint8_t  rx_opcode;
 };
 
@@ -392,6 +393,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
             }
 
             ws->rx_len = 0;
+            ws->rx_frame_base = 0;
             ws->rx_opcode = 0;
             if (ws->on_event) {
                 orb_ws_event_t ev = {.type = ORB_WS_EVT_CONNECTED};
@@ -431,12 +433,19 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                 if (data->payload_offset == 0) {
                     ws->rx_opcode = op;
                     ws->rx_len = 0;
+                    ws->rx_frame_base = 0;
+                }
+            } else if (op == 0x00) {
+                /* RFC 6455 continuation frame: payload_offset restarts at 0 per frame */
+                if (data->payload_offset == 0) {
+                    ws->rx_frame_base = ws->rx_len;
                 }
             }
             if (ws->rx_opcode != 0x01 && ws->rx_opcode != 0x02) break;
 
             if (data->data_ptr && data->data_len > 0) {
-                size_t need = (size_t)data->payload_offset + (size_t)data->data_len + 1;
+                size_t write_off = ws->rx_frame_base + (size_t)data->payload_offset;
+                size_t need = write_off + (size_t)data->data_len + 1;
                 if (need > ws->rx_cap) {
                     size_t new_cap = ws->rx_cap ? ws->rx_cap * 2 : ORB_WS_DEFAULT_RX_BUF;
                     while (new_cap < need) new_cap *= 2;
@@ -444,13 +453,14 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                     if (!nb) {
                         ESP_LOGE(TAG, "RX reassembly OOM (%u bytes)", (unsigned)need);
                         ws->rx_len = 0;
+                        ws->rx_frame_base = 0;
                         break;
                     }
                     ws->rx_buf = nb;
                     ws->rx_cap = new_cap;
                 }
-                memcpy(ws->rx_buf + data->payload_offset, data->data_ptr, (size_t)data->data_len);
-                size_t end_off = (size_t)data->payload_offset + (size_t)data->data_len;
+                memcpy(ws->rx_buf + write_off, data->data_ptr, (size_t)data->data_len);
+                size_t end_off = write_off + (size_t)data->data_len;
                 if (end_off > ws->rx_len) ws->rx_len = end_off;
             }
 
@@ -470,6 +480,7 @@ static void ws_event_handler(void *handler_args, esp_event_base_t base,
                     ws->on_event(ws, &ev, ws->user_data);
                 }
                 ws->rx_len = 0;
+                ws->rx_frame_base = 0;
                 ws->rx_opcode = 0;
             }
             break;
@@ -601,7 +612,7 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
         .headers = hdr_block,
         .crt_bundle_attach = esp_crt_bundle_attach,
         .network_timeout_ms = (int)(cfg->connect_timeout_ms ? cfg->connect_timeout_ms : 10000),
-        .buffer_size = 4096,
+        .buffer_size = 16384, /* PSRAM-backed (SPIRAM_MALLOC_ALWAYSINTERNAL=0); fits 9600B-16KB frames in 1 read */
         .task_core_id_set = true,
         .task_core_id = 0,
         .task_prio = 7, /* Above LVGL (4) & orb_ws_tx (6) so downlink audio never starves */

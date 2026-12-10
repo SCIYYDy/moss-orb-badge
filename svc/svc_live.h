@@ -12,11 +12,13 @@ extern "C" {
 /**
  * @file svc_live.h
  * @brief MOSS Live 1.0 full-duplex realtime voice + emotion tool + barge-in client
- *        (wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime).
+ *        (wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime?model=moss-live-1.0).
  *
- * Implements all protocol details verified in docs/api-notes.md §2.1 & §7:
- *  - attach_session -> session.update (persona, instructions, set_emotion tool)
- *    -> media.configure (16kHz pcm16 uplink & downlink, client playback) -> mic_state
+ * Implements all protocol details verified in docs/api-notes.md §2.1 & §7, plus
+ * poc05 compatibility (omits unsupported session.tools / media.configure and
+ * anti-aliasing 3:1 FIR downsampling for 48 kHz downlink PCM16):
+ *  - attach_session -> session.update (persona, instructions[, set_emotion tool])
+ *    -> [media.configure (16kHz pcm16 uplink & downlink, client playback)] -> mic_state
  *  - Binary PCM uplink; downlink binary frames paired with response.audio.context
  *  - Playback ACKs: chunk_played() -> playback.chunk.completed / playback.completed
  *    and playback_stopped() -> playback.stopped
@@ -26,7 +28,7 @@ extern "C" {
  *    and caller-controlled idle disconnect.
  */
 
-#define SVC_LIVE_DEFAULT_URL          "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime"
+#define SVC_LIVE_DEFAULT_URL          "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime?model=moss-live-1.0"
 #define SVC_LIVE_DEFAULT_PING_MS      15000
 #define SVC_LIVE_DEFAULT_WATCHDOG_MS  10000
 
@@ -60,7 +62,7 @@ typedef enum {
 
 typedef struct {
     char     run_id[80];
-    char     turn_id[32];
+    char     turn_id[80];
     char     chunk_id[32];
     uint32_t duration_ms;
     uint32_t sample_rate;
@@ -144,20 +146,41 @@ typedef struct {
                               const char *status, void *user_data);
 } svc_live_callbacks_t;
 
+typedef enum {
+    SVC_LIVE_COMPAT_AUTO = 0,  /**< Auto-detect poc05 vs standard api.mosi.cn from URL */
+    SVC_LIVE_COMPAT_MOSI = 1,  /**< Standard api.mosi.cn: session.tools + media.configure */
+    SVC_LIVE_COMPAT_POC05 = 2, /**< poc05: omit session.tools & media.configure, default 48kHz DL */
+} svc_live_compat_mode_t;
+
 typedef struct {
-    const char          *url;                /**< NULL -> SVC_LIVE_DEFAULT_URL */
-    const char          *api_key;            /**< NULL -> read via orb_net_get_api_key() */
-    const char          *persona_name;       /**< NULL -> "小圆" */
-    const char          *persona_prompt;     /**< NULL -> default cute desktop companion */
-    const char          *instructions;       /**< NULL -> default short reply + set_emotion */
-    bool                 auto_reconnect;     /**< Exponential backoff 1s..30s */
-    bool                 mic_enabled_on_open;/**< Send mic_state=true after media.configured */
-    uint32_t             connect_timeout_ms; /**< Default 10000 */
-    uint32_t             ping_interval_ms;   /**< Default 15000 */
-    uint32_t             reply_watchdog_ms;  /**< Default 10000 */
-    svc_live_callbacks_t cbs;
-    void                *user_data;
+    const char            *url;                /**< NULL -> SVC_LIVE_DEFAULT_URL */
+    const char            *api_key;            /**< NULL -> resolve via svc_live_resolve_api_key() */
+    const char            *persona_name;       /**< NULL -> "小圆" */
+    const char            *persona_prompt;     /**< NULL -> default cute desktop companion */
+    const char            *instructions;       /**< NULL -> default short reply + set_emotion */
+    svc_live_compat_mode_t compat_mode;        /**< Default SVC_LIVE_COMPAT_AUTO */
+    bool                   auto_reconnect;     /**< Exponential backoff 1s..30s */
+    bool                   mic_enabled_on_open;/**< Send mic_state=true when ready */
+    uint32_t               connect_timeout_ms; /**< Default 10000 */
+    uint32_t               ping_interval_ms;   /**< Default 15000 */
+    uint32_t               reply_watchdog_ms;  /**< Default 10000 */
+    svc_live_callbacks_t   cbs;
+    void                  *user_data;
 } svc_live_config_t;
+
+/**
+ * Returns true if a local compile-time MOSS Live API key override
+ * (ORB_MOSS_LIVE_API_KEY_OVERRIDE) is compiled in and non-empty.
+ */
+bool svc_live_has_api_key_override(void);
+
+/**
+ * Resolve the Bearer API key for MOSS Live without modifying NVS:
+ *  - If compiled with ORB_MOSS_LIVE_API_KEY_OVERRIDE, returns that key with *out_source="override".
+ *  - Otherwise falls back to orb_net_get_api_key() with *out_source="nvs".
+ * Never logs key contents.
+ */
+bool svc_live_resolve_api_key(char *buf, size_t buf_size, const char **out_source);
 
 /** Create MOSS Live client instance (does not connect until svc_live_connect). */
 svc_live_t *svc_live_create(const svc_live_config_t *cfg);

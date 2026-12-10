@@ -479,8 +479,10 @@ void app_main(void)
             orb_live_use_fake_all();
 #else
             orb_live_register_all();
-            ESP_LOGI(TAG, "Real cloud backends registered (MOSS=%s / Meeting / Frame, api_key=%s)",
-                     SVC_LIVE_DEFAULT_URL, orb_net_has_api_key() ? "present" : "missing");
+            ESP_LOGI(TAG, "Real cloud backends registered (MOSS=%s / Meeting / Frame, api_key=%s, moss_key_src=%s)",
+                     SVC_LIVE_DEFAULT_URL,
+                     orb_net_has_api_key() ? "present" : "missing",
+                     svc_live_has_api_key_override() ? "override" : "nvs");
 #endif
             orb_sys_boot_evaluate();
             log_mem_snapshot("after_boot_eval");

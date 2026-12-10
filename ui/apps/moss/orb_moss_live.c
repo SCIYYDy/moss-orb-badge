@@ -67,7 +67,7 @@ typedef struct {
     moss_ack_type_t type;
     uint32_t        conn_gen;
     char            run_id[80];
-    char            turn_id[32];
+    char            turn_id[80];
     char            chunk_id[32];
     uint32_t        played_ms;
     bool            is_final_chunk;
@@ -79,7 +79,7 @@ typedef struct {
     bool               audio_started_seen;
     uint32_t           seq;
     char               run_id[80];
-    char               turn_id[32];
+    char               turn_id[80];
     char               kind[24];
     char               user_text[192];
     char               bot_text[384];
@@ -106,7 +106,7 @@ typedef struct {
 
 typedef struct {
     char     run_id[80];
-    char     turn_id[32];
+    char     turn_id[80];
     char     chunk_id[32];
     uint64_t start_sample;
     uint64_t end_sample;
@@ -116,7 +116,7 @@ typedef struct {
 typedef struct {
     uint32_t           seq;
     char               run_id[80];
-    char               turn_id[32];
+    char               turn_id[80];
     char               kind[24];
     bool               tool_called;
     orb_moss_emotion_t tool_emotion;
@@ -181,7 +181,7 @@ typedef struct {
 typedef struct {
     bool     valid;
     char     run_id[80];
-    char     turn_id[32];
+    char     turn_id[80];
     bool     is_final;
     uint64_t updated_ms;
     size_t   clean_len;
@@ -219,7 +219,7 @@ typedef struct {
     char                fb_bot_copy[384];
     char                fb_user_copy[192];
     char                fb_run_copy[80];
-    char                fb_turn_copy[32];
+    char                fb_turn_copy[80];
     char                fb_kind_copy[24];
     orb_moss_emo_eval_t fb_eval;
 
@@ -277,7 +277,8 @@ typedef struct {
     bool     interrupt_req;
     bool     mic_mute_dirty;
     bool     mic_muted;
-    char     api_key[256]; /* Pre-read on LVGL thread so PSRAM worker never touches NVS */
+    char        api_key[256]; /* Pre-read on LVGL thread so PSRAM worker never touches NVS */
+    const char *api_key_src;  /* "override" or "nvs" (static literal, never contains key) */
 
     /* Active session state (owned by worker thread) */
     svc_live_t *live;
@@ -346,9 +347,9 @@ typedef struct {
     uint32_t           align_last_recv_ms;
     bool               align_done_logged;
     char               active_run_id[80];
-    char               active_turn_id[32];
+    char               active_turn_id[80];
     char               stopped_run_id[80];
-    char               stopped_turn_id[32];
+    char               stopped_turn_id[80];
     bool               active_run_has_audio;
     bool               run_audio_done;
     uint32_t           run_chunks_rx;
@@ -375,9 +376,9 @@ typedef struct {
     bool     user_speech_during_speaking;
     bool     speech_barge_in_accepted;
     bool     speech_done_seen;
-    char     concurrent_speech_turn[32];
+    char     concurrent_speech_turn[80];
     char     concurrent_user_text[192];
-    char     rejected_turns[MOSS_MAX_REJECTED_TURNS][32];
+    char     rejected_turns[MOSS_MAX_REJECTED_TURNS][80];
     size_t   rejected_turn_pos;
     uint32_t rejected_anon_pending;
 
@@ -3267,7 +3268,7 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
     }
 }
 
-static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
+static void worker_start_session(uint32_t gen, const char *api_key, const char *key_src, bool muted)
 {
     worker_stop_session(0, false);
 
@@ -3403,7 +3404,10 @@ static void worker_start_session(uint32_t gen, const char *api_key, bool muted)
     cfg.cbs.on_raw_event         = on_live_raw_event;
     cfg.user_data = &s_ml;
 
-    MOSS_LOGI("connecting MOSS Live url=%s", SVC_LIVE_DEFAULT_URL);
+    MOSS_LOGI("connecting MOSS Live url=%s key=%s(%s)",
+              SVC_LIVE_DEFAULT_URL,
+              (api_key && api_key[0]) ? "present" : "missing",
+              key_src ? key_src : "nvs");
     s_ml.live = svc_live_create(&cfg);
     if (!s_ml.live || svc_live_connect(s_ml.live) != ORB_NET_OK) {
         MOSS_LOGW("svc_live_connect failed");
@@ -3433,7 +3437,7 @@ static void worker_handle_user_interrupt(void)
     if (!s_ml.session_active || !s_ml.live) return;
 
     char run_id[80] = {0};
-    char turn_id[32] = {0};
+    char turn_id[80] = {0};
     /* User tap on face: immediately stop local playback & enqueue pre-stop chunk ACKs
      * followed by playback.stopped into the single bounded ACK queue. */
     size_t frozen_chars = 0;
@@ -3575,6 +3579,7 @@ static void moss_worker_loop(void)
         char *key_copy = ensure_scratch() ? s_ml.scratch->worker_key_copy : NULL;
         if (key_copy) key_copy[0] = '\0';
 
+        const char *key_src = "nvs";
         lock_cmd();
         do_shutdown = s_ml.shutdown_req;
         do_start    = s_ml.start_req;
@@ -3585,6 +3590,7 @@ static void moss_worker_loop(void)
         gen         = s_ml.session_gen;
         if (do_start && key_copy) {
             snprintf(key_copy, sizeof(s_ml.scratch->worker_key_copy), "%s", s_ml.api_key);
+            key_src = s_ml.api_key_src ? s_ml.api_key_src : "nvs";
         }
         s_ml.start_req      = false;
         s_ml.stop_req       = false;
@@ -3601,7 +3607,7 @@ static void moss_worker_loop(void)
             worker_stop_session(gen, true);
         }
         if (do_start) {
-            worker_start_session(gen, key_copy ? key_copy : "", muted);
+            worker_start_session(gen, key_copy ? key_copy : "", key_src, muted);
             if (key_copy) memset(key_copy, 0, sizeof(s_ml.scratch->worker_key_copy));
         }
         if (do_intr) {
@@ -3747,11 +3753,13 @@ static void moss_live_start(void *ctx)
 
     /* Pre-read API key on LVGL thread (internal SRAM stack on ESP32-S3) */
     char key_buf[256] = {0};
-    (void)orb_net_get_api_key(key_buf, sizeof(key_buf));
+    const char *key_src = "nvs";
+    (void)svc_live_resolve_api_key(key_buf, sizeof(key_buf), &key_src);
 
     lock_cmd();
     s_ml.session_gen++;
     snprintf(s_ml.api_key, sizeof(s_ml.api_key), "%s", key_buf);
+    s_ml.api_key_src   = key_src;
     s_ml.stop_req      = false;
     s_ml.interrupt_req = false;
     s_ml.start_req     = true;
