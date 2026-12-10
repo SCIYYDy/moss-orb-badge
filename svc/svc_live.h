@@ -15,10 +15,12 @@ extern "C" {
  *        (wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime?model=moss-live-1.0).
  *
  * Implements all protocol details verified in docs/api-notes.md §2.1 & §7, plus
- * poc05 compatibility (omits unsupported session.tools / media.configure and
- * anti-aliasing 3:1 FIR downsampling for 48 kHz downlink PCM16):
+ * poc05 compatibility (omits unsupported session.tools / media.configure,
+ * optional change_voice handshake, and anti-aliasing 3:1 FIR downsampling for
+ * 48 kHz downlink PCM16):
  *  - attach_session -> session.update (persona, instructions[, set_emotion tool])
- *    -> [media.configure (16kHz pcm16 uplink & downlink, client playback)] -> mic_state
+ *    -> [media.configure (16kHz pcm16 uplink & downlink, client playback) | change_voice]
+ *    -> mic_state
  *  - Binary PCM uplink; downlink binary frames paired with response.audio.context
  *  - Playback ACKs: chunk_played() -> playback.chunk.completed / playback.completed
  *    and playback_stopped() -> playback.stopped
@@ -29,6 +31,7 @@ extern "C" {
  */
 
 #define SVC_LIVE_DEFAULT_URL          "wss://poc-05.sotatts.online/playground/moss-live-platform/v1/realtime?model=moss-live-1.0"
+#define SVC_LIVE_POC05_DEFAULT_VOICE  "voice-female@r1"
 #define SVC_LIVE_DEFAULT_PING_MS      15000
 #define SVC_LIVE_DEFAULT_WATCHDOG_MS  10000
 
@@ -158,6 +161,7 @@ typedef struct {
     const char            *persona_name;       /**< NULL -> "小圆" */
     const char            *persona_prompt;     /**< NULL -> default cute desktop companion */
     const char            *instructions;       /**< NULL -> default short reply + set_emotion */
+    const char            *voice_name;         /**< NULL -> SVC_LIVE_POC05_DEFAULT_VOICE on poc05; NULL on api.mosi.cn */
     svc_live_compat_mode_t compat_mode;        /**< Default SVC_LIVE_COMPAT_AUTO */
     bool                   auto_reconnect;     /**< Exponential backoff 1s..30s */
     bool                   mic_enabled_on_open;/**< Send mic_state=true when ready */

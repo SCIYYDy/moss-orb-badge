@@ -2990,6 +2990,7 @@ static void on_live_raw_event(const char *action, const char *json, size_t len, 
         strcmp(action, "response.interrupted") != 0 &&
         strcmp(action, "response.ended") != 0 &&
         strcmp(action, "output.transcript.done") != 0 &&
+        strcmp(action, "voice_changed") != 0 &&
         strcmp(action, "error") != 0) {
         return;
     }

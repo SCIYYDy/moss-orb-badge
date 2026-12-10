@@ -1787,11 +1787,28 @@ static void test_poc05_handshake_and_url_compat(void)
     ORB_TEST_CHECK(cJSON_GetObjectItemCaseSensitive(jsess, "tools") == NULL);
     cJSON_Delete(jsu);
 
-    /* session.updated MUST skip media.configure, send mic_state(true), and enter READY with 0 errors */
+    /* session.updated MUST skip media.configure, send change_voice("voice-female@r1"),
+     * and wait for voice_changed before sending mic_state(true) and entering READY */
     const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
     mock_ws_emit_text(s2, strlen(s2));
-    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
     ORB_TEST_EQ_INT(count_tx_by_action("media.configure"), 0);
+    ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
+    {
+        const char *cv = find_tx_by_action("change_voice", 0);
+        ORB_TEST_CHECK(cv != NULL);
+        cJSON *jcv = cJSON_Parse(cv);
+        ORB_TEST_CHECK(jcv != NULL);
+        const cJSON *jvn = cJSON_GetObjectItemCaseSensitive(jcv, "voice_name");
+        ORB_TEST_CHECK(cJSON_IsString(jvn) && strcmp(jvn->valuestring, SVC_LIVE_POC05_DEFAULT_VOICE) == 0);
+        ORB_TEST_EQ_STR(jvn->valuestring, "voice-female@r1");
+        cJSON_Delete(jcv);
+    }
+
+    const char *vc = "{\"action\":\"voice_changed\",\"data\":{\"name\":\"voice-female@r1\"}}";
+    mock_ws_emit_text(vc, strlen(vc));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
     ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 1);
     const char *ms = find_tx_by_action("mic_state", 0);
     ORB_TEST_CHECK(ms != NULL);
@@ -1804,7 +1821,7 @@ static void test_poc05_handshake_and_url_compat(void)
     svc_live_destroy(live);
     mock_net_reset();
 
-    /* Explicit SVC_LIVE_COMPAT_MOSI override works even with a poc05 URL */
+    /* Explicit SVC_LIVE_COMPAT_MOSI override works even with a poc05 URL and NEVER sends change_voice */
     memset(&obs, 0, sizeof(obs));
     cfg.compat_mode = SVC_LIVE_COMPAT_MOSI;
     live = svc_live_create(&cfg);
@@ -1813,8 +1830,109 @@ static void test_poc05_handshake_and_url_compat(void)
     mock_ws_emit_connected();
     mock_ws_emit_text(s1, strlen(s1));
     mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 0);
     ORB_TEST_EQ_INT(count_tx_by_action("media.configure"), 1);
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    const char *mc = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(mc, strlen(mc));
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 0);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    svc_live_destroy(live);
+    mock_net_reset();
+}
+
+static void test_poc05_change_voice_error_fallback_and_reconnect(void)
+{
+    mock_net_reset();
+    mock_net_set_now_ms(1000);
+    live_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+
+    svc_live_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.auto_reconnect = true;
+    cfg.mic_enabled_on_open = true;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_error = obs_on_error;
+    cfg.user_data = &obs;
+
+    svc_live_t *live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+
+    const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-vc-err\"}}";
+    const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
+    ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
+
+    /* Server rejects change_voice with error -> must log warning, degrade gracefully, send mic_state(true), enter READY */
+    const char *err = "{\"action\":\"error\",\"data\":{\"error\":{\"code\":\"unknown_voice\",\"message\":\"unknown voice_name\"}}}";
+    mock_ws_emit_text(err, strlen(err));
+    ORB_TEST_EQ_INT(obs.error_count, 1);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 1);
+    {
+        const char *ms = find_tx_by_action("mic_state", 0);
+        ORB_TEST_CHECK(ms != NULL);
+        cJSON *jms = cJSON_Parse(ms);
+        ORB_TEST_CHECK(jms != NULL);
+        ORB_TEST_CHECK(cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(jms, "enabled")));
+        cJSON_Delete(jms);
+    }
+
+    /* Reconnect after drop -> re-attaches session and MUST send change_voice again */
+    mock_ws_emit_closed(1006, "network drop");
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_RECONNECT_WAIT);
+    mock_ws_clear_tx();
+    obs.error_count = 0;
+
+    mock_net_advance_ms(1000);
+    svc_live_poll(live);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONNECTING);
+    mock_ws_emit_connected();
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_CONFIGURING);
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 1);
+    ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 0);
+
+    const char *vc = "{\"action\":\"voice_changed\",\"data\":{\"name\":\"voice-female@r1\"}}";
+    mock_ws_emit_text(vc, strlen(vc));
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    ORB_TEST_EQ_INT(count_tx_by_action("mic_state"), 1);
+    ORB_TEST_EQ_INT(obs.error_count, 0);
+
+    svc_live_destroy(live);
+    mock_net_reset();
+
+    /* Explicit api.mosi.cn URL with SVC_LIVE_COMPAT_AUTO must NEVER send change_voice even if voice_name is set */
+    memset(&obs, 0, sizeof(obs));
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = "wss://api.mosi.cn/v1/realtime?model=moss-live-1.0";
+    cfg.voice_name = "voice-female@r1";
+    cfg.auto_reconnect = false;
+    cfg.mic_enabled_on_open = true;
+    cfg.cbs.on_state = obs_on_state;
+    cfg.cbs.on_error = obs_on_error;
+    cfg.user_data = &obs;
+
+    live = svc_live_create(&cfg);
+    ORB_TEST_CHECK(live != NULL);
+    ORB_TEST_EQ_INT(svc_live_connect(live), ORB_NET_OK);
+    mock_ws_emit_connected();
+    mock_ws_emit_text(s1, strlen(s1));
+    mock_ws_emit_text(s2, strlen(s2));
+    const char *mc = "{\"action\":\"media.configured\",\"data\":{\"output_audio\":{\"sample_rate\":16000,\"channels\":1}}}";
+    mock_ws_emit_text(mc, strlen(mc));
+    ORB_TEST_EQ_INT(count_tx_by_action("change_voice"), 0);
+    ORB_TEST_EQ_INT(count_tx_by_action("media.configure"), 1);
+    ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
+    ORB_TEST_EQ_INT(obs.error_count, 0);
+
     svc_live_destroy(live);
     mock_net_reset();
 }
@@ -1936,8 +2054,10 @@ static void test_poc05_48khz_downlink_inference_and_large_frames(void)
     mock_ws_emit_connected();
     const char *s1 = "{\"action\":\"session_attached\",\"data\":{\"session_id\":\"s-48k\"}}";
     const char *s2 = "{\"action\":\"session.updated\",\"data\":{\"error\":\"\"}}";
+    const char *vc = "{\"action\":\"voice_changed\",\"data\":{\"name\":\"voice-female@r1\"}}";
     mock_ws_emit_text(s1, strlen(s1));
     mock_ws_emit_text(s2, strlen(s2));
+    mock_ws_emit_text(vc, strlen(vc));
     ORB_TEST_EQ_INT(svc_live_get_state(live), SVC_LIVE_STATE_READY);
 
     /* Generate 300ms (14400 samples @ 48kHz) 1 kHz sine; send as 9600B (100ms) + 19200B (200ms) */
@@ -2127,6 +2247,7 @@ int main(void)
     ORB_TEST_RUN(test_b2_svc_live_passes_output_transcript_run_id_and_response_ended);
     ORB_TEST_RUN(test_i3_svc_live_interrupted_missing_text_is_null);
     ORB_TEST_RUN(test_poc05_handshake_and_url_compat);
+    ORB_TEST_RUN(test_poc05_change_voice_error_fallback_and_reconnect);
     ORB_TEST_RUN(test_decim3_fir_unit_and_frequency_response);
     ORB_TEST_RUN(test_poc05_48khz_downlink_inference_and_large_frames);
     ORB_TEST_RUN(test_fw_orb_net_ws_large_frame_and_continuation_reassembly);

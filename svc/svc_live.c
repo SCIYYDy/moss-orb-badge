@@ -8,10 +8,16 @@
 #include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+static const char *TAG = "svc_live";
+#define LIVE_LOGI(fmt, ...) ESP_LOGI(TAG, fmt, ##__VA_ARGS__)
+#define LIVE_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
 #else
 #include <pthread.h>
+#define LIVE_LOGI(fmt, ...) do { printf("[svc_live] " fmt "\n", ##__VA_ARGS__); fflush(stdout); } while (0)
+#define LIVE_LOGW(fmt, ...) do { fprintf(stderr, "[svc_live] WARN: " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
 #endif
 
 #define LIVE_MAX_RUNS           8
@@ -60,9 +66,11 @@ struct svc_live {
     char     persona_name[64];
     char     persona_prompt[512];
     char     instructions[1024];
+    char     voice_name[64];
     bool     auto_reconnect;
     bool     mic_enabled;
     bool     poc05_mode;
+    bool     awaiting_voice_change;
     uint32_t connect_timeout_ms;
     uint32_t ping_interval_ms;
     uint32_t reply_watchdog_ms;
@@ -483,6 +491,7 @@ static void reset_conn_protocol_state_locked(svc_live_t *live)
     memset(live->rejected_turns, 0, sizeof(live->rejected_turns));
     live->rejected_turn_pos = 0;
     live->rejected_anon_pending = 0;
+    live->awaiting_voice_change = false;
     live->media_sr_configured = false;
     live->out_sample_rate = live->poc05_mode ? 48000U : 16000U;
     live->out_channels = 1U;
@@ -593,6 +602,33 @@ static int send_media_configure(svc_live_t *live)
     return rc;
 }
 
+static int send_change_voice(svc_live_t *live)
+{
+    char vname[64] = {0};
+    live_lock(live);
+    snprintf(vname, sizeof(vname), "%s", live->voice_name);
+    live_unlock(live);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ORB_NET_ERR_NOMEM;
+    cJSON_AddStringToObject(root, "action", "change_voice");
+    cJSON_AddStringToObject(root, "voice_name", vname);
+    int rc = send_cjson(live, root);
+    cJSON_Delete(root);
+    return rc;
+}
+
+static void finish_handshake_ready(svc_live_t *live)
+{
+    live_lock(live);
+    live->awaiting_voice_change = false;
+    live->last_ping_ms = orb_net_now_ms();
+    bool mic_en = live->mic_enabled;
+    live_unlock(live);
+    svc_live_set_mic(live, mic_en);
+    set_state(live, SVC_LIVE_STATE_READY);
+}
+
 static int send_playback_completed(svc_live_t *live, const char *run_id, const char *turn_id)
 {
     cJSON *root = cJSON_CreateObject();
@@ -665,18 +701,34 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
     } else if (strcmp(action, "session.updated") == 0) {
         live_lock(live);
         bool skip_media_cfg = live->poc05_mode;
-        bool mic_en = live->mic_enabled;
-        if (skip_media_cfg) {
-            live->last_ping_ms = orb_net_now_ms();
+        bool need_voice = (live->poc05_mode && live->voice_name[0] != '\0');
+        if (need_voice) {
+            live->awaiting_voice_change = true;
         }
         live_unlock(live);
 
-        if (skip_media_cfg) {
-            /* poc05 does not support media.configure; enter READY directly */
-            svc_live_set_mic(live, mic_en);
-            set_state(live, SVC_LIVE_STATE_READY);
+        if (need_voice) {
+            if (send_change_voice(live) != ORB_NET_OK) {
+                LIVE_LOGW("change_voice send failed; degrading gracefully to default voice");
+                finish_handshake_ready(live);
+            }
+        } else if (skip_media_cfg) {
+            /* poc05 without voice override: skip media.configure and enter READY directly */
+            finish_handshake_ready(live);
         } else {
             send_media_configure(live);
+        }
+    } else if (strcmp(action, "voice_changed") == 0) {
+        const cJSON *jname = data ? cJSON_GetObjectItemCaseSensitive(data, "name") : NULL;
+        const char *vname = (cJSON_IsString(jname) && jname->valuestring) ? jname->valuestring : "";
+        bool was_awaiting = false;
+        live_lock(live);
+        was_awaiting = live->awaiting_voice_change;
+        live->awaiting_voice_change = false;
+        live_unlock(live);
+        LIVE_LOGI("voice_changed name=%s", vname[0] ? vname : "(empty)");
+        if (was_awaiting) {
+            finish_handshake_ready(live);
         }
     } else if (strcmp(action, "media.configured") == 0) {
         live_lock(live);
@@ -692,11 +744,8 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
                 if (cJSON_IsNumber(ch) && ch->valueint > 0) live->out_channels = (uint16_t)ch->valueint;
             }
         }
-        live->last_ping_ms = orb_net_now_ms();
-        bool mic_en = live->mic_enabled;
         live_unlock(live);
-        svc_live_set_mic(live, mic_en);
-        set_state(live, SVC_LIVE_STATE_READY);
+        finish_handshake_ready(live);
     } else if (strcmp(action, "input.speech.started") == 0 ||
                strcmp(action, "input.speech.stopped") == 0) {
         bool started = (strcmp(action, "input.speech.started") == 0);
@@ -1138,6 +1187,8 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
 
         bool retry_fresh = false;
+        bool voice_fallback = false;
+        char vname_copy[64] = {0};
         void (*err_cb)(const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -1145,6 +1196,12 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         if (live->state == SVC_LIVE_STATE_ATTACHING && live->tried_saved_session) {
             live->session_id[0] = '\0';
             retry_fresh = true;
+        } else if (live->state == SVC_LIVE_STATE_CONFIGURING && live->awaiting_voice_change) {
+            live->awaiting_voice_change = false;
+            voice_fallback = true;
+            snprintf(vname_copy, sizeof(vname_copy), "%s", live->voice_name);
+            err_cb = live->cbs.on_error;
+            ud = live->user_data;
         } else {
             err_cb = live->cbs.on_error;
             ud = live->user_data;
@@ -1153,6 +1210,13 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
         if (retry_fresh) {
             send_attach_session(live, false);
+        } else if (voice_fallback) {
+            LIVE_LOGW("change_voice('%s') failed (code=%s msg=%s); degrading gracefully",
+                      vname_copy, code, msg);
+            if (err_cb) {
+                err_cb(code, msg, ud);
+            }
+            finish_handshake_ready(live);
         } else if (err_cb) {
             err_cb(code, msg, ud);
         }
@@ -1369,6 +1433,10 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
         live->poc05_mode = false;
     } else {
         live->poc05_mode = svc_live_url_is_poc05(live->url);
+    }
+    if (live->poc05_mode) {
+        const char *vname = (cfg && cfg->voice_name) ? cfg->voice_name : SVC_LIVE_POC05_DEFAULT_VOICE;
+        snprintf(live->voice_name, sizeof(live->voice_name), "%s", vname);
     }
     live->connect_timeout_ms = (cfg && cfg->connect_timeout_ms) ? cfg->connect_timeout_ms : 10000;
     live->ping_interval_ms = (cfg && cfg->ping_interval_ms) ? cfg->ping_interval_ms : SVC_LIVE_DEFAULT_PING_MS;
