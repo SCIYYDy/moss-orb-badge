@@ -305,14 +305,14 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
         prev = y;
     }
 
-    /* 2. Typical ESP32 post-AFE speech (-38 dBFS sine) lifted by +14 dB into -26..-20 dBFS, zero limiting */
+    /* 2. Typical near-field post-AFE speech (-35 dBFS sine) lifted by +12 dB into -26..-20 dBFS, zero limiting */
     orb_uplink_dsp_t dsp;
     orb_uplink_dsp_reset(&dsp);
     int16_t speech[3200]; /* 200 ms */
     double in_sq = 0.0, out_sq = 0.0;
     for (int i = 0; i < 3200; i++) {
-        /* Amplitude 582 -> RMS 411.5 -> -38.0 dBFS */
-        double s = 582.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        /* Amplitude 823 -> RMS 582.0 -> -35.0 dBFS (peak env ~700 > ORB_UPLINK_GATE_HI=520) */
+        double s = 823.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
         speech[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
         if (i >= 800) in_sq += (double)speech[i] * (double)speech[i];
     }
@@ -321,16 +321,33 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
     for (int i = 800; i < 3200; i++) out_sq += (double)speech[i] * (double)speech[i];
     double in_db  = 20.0 * log10(sqrt(in_sq / 2400.0) / 32768.0);
     double out_db = 20.0 * log10(sqrt(out_sq / 2400.0) / 32768.0);
-    CHECK(in_db > -39.0 && in_db < -37.0, "input speech around -38 dBFS");
-    CHECK(out_db > -25.0 && out_db < -23.0, "post-AFE +14 dB lifts -38 dBFS speech to ~-24 dBFS");
+    CHECK(in_db > -36.0 && in_db < -34.0, "input near-field speech around -35 dBFS");
+    CHECK(out_db > -24.0 && out_db < -22.0, "post-AFE +12 dB lifts -35 dBFS speech to ~-23 dBFS");
     CHECK(lim_cnt == 0, "normal speech stays strictly below soft-limiter knee (zero distortion)");
 
-    /* 3. Quiet silence / noise floor (-60 dBFS) stays at unity (no hiss amplification) */
+    /* 3. Residual AEC echo & distant office talk (-46 dBFS, peak 220 < 260) stay at unity (0 dB) */
+    orb_uplink_dsp_reset(&dsp);
+    int16_t echo_buf[3200];
+    double echo_in_sq = 0.0, echo_out_sq = 0.0;
+    for (int i = 0; i < 3200; i++) {
+        /* Amplitude 220 -> RMS 155.6 -> -46.5 dBFS (below -42 dBFS gate) */
+        double s = 220.0 * sin(2.0 * 3.14159265358979323846 * 600.0 * (double)i / 16000.0);
+        echo_buf[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+        if (i >= 800) echo_in_sq += (double)echo_buf[i] * (double)echo_buf[i];
+    }
+    orb_uplink_dsp_process_frame(&dsp, echo_buf, 3200, &lim_cnt);
+    for (int i = 800; i < 3200; i++) echo_out_sq += (double)echo_buf[i] * (double)echo_buf[i];
+    double echo_out_db = 20.0 * log10(sqrt(echo_out_sq / 2400.0) / 32768.0);
+    CHECK(echo_out_sq <= echo_in_sq * 1.05, "residual echo / far-field chatter stays at unity (0 dB)");
+    CHECK(echo_out_db < -45.5, "residual echo stays strictly < -45 dBFS (never boosted into B_jaec)");
+    CHECK(lim_cnt == 0, "residual echo never hits limiter");
+
+    /* 4. Quiet silence / noise floor (-60 dBFS) stays at unity (no hiss amplification) */
     orb_uplink_dsp_reset(&dsp);
     int16_t floor_buf[1600];
     double floor_in_sq = 0.0, floor_out_sq = 0.0;
     for (int i = 0; i < 1600; i++) {
-        floor_buf[i] = (int16_t)(((i * 37) % 61) - 30); /* peak 30 < 65 (-54 dBFS) */
+        floor_buf[i] = (int16_t)(((i * 37) % 61) - 30); /* peak 30 < 260 (-42 dBFS) */
         floor_in_sq += (double)floor_buf[i] * (double)floor_buf[i];
     }
     orb_uplink_dsp_process_frame(&dsp, floor_buf, 1600, &lim_cnt);
@@ -338,7 +355,21 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
     CHECK(floor_out_sq <= floor_in_sq * 1.1, "quiet noise floor stays at unity (0 dB gain)");
     CHECK(lim_cnt == 0, "quiet noise floor never hits limiter");
 
-    /* 4. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
+    /* 5. Transition zone (-38.5 dBFS sine, peak ~540 -> env ~440) applies partial smooth gain */
+    orb_uplink_dsp_reset(&dsp);
+    int16_t mid_buf[3200];
+    double mid_in_sq = 0.0, mid_out_sq = 0.0;
+    for (int i = 0; i < 3200; i++) {
+        double s = 460.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        mid_buf[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+        if (i >= 800) mid_in_sq += (double)mid_buf[i] * (double)mid_buf[i];
+    }
+    orb_uplink_dsp_process_frame(&dsp, mid_buf, 3200, &lim_cnt);
+    for (int i = 800; i < 3200; i++) mid_out_sq += (double)mid_buf[i] * (double)mid_buf[i];
+    double mid_gain_db = 10.0 * log10(mid_out_sq / mid_in_sq);
+    CHECK(mid_gain_db > 1.5 && mid_gain_db < 10.5, "gate transition zone applies smooth partial gain");
+
+    /* 6. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
     orb_uplink_dsp_reset(&dsp);
     int16_t loud[1600];
     for (int i = 0; i < 1600; i++) {

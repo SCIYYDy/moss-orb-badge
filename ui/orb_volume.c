@@ -260,10 +260,10 @@ int16_t orb_uplink_soft_limit_i16(int32_t sample)
 int16_t orb_uplink_dsp_process_sample(orb_uplink_dsp_t *dsp, int16_t sample, bool *out_limited)
 {
     /* Fast attack (4 ms) / smooth release (120 ms) peak envelope @ 16 kHz */
-    static const float k_att      = 0.9844964f; /* exp(-1 / (0.004 * 16000)) */
-    static const float k_rel      = 0.9994793f; /* exp(-1 / (0.120 * 16000)) */
-    static const float k_floor_lo = 65.0f;      /* -54.0 dBFS: keep quiet room floor at unity (0 dB) */
-    static const float k_floor_hi = 260.0f;     /* -42.0 dBFS: full +14.0 dB speech calibration */
+    static const float k_att      = 0.9844964f;        /* exp(-1 / (0.004 * 16000)) */
+    static const float k_rel      = 0.9994793f;        /* exp(-1 / (0.120 * 16000)) */
+    static const float k_floor_lo = ORB_UPLINK_GATE_LO; /* -42.0 dBFS: keep floor, echo & far-field at 0 dB */
+    static const float k_floor_hi = ORB_UPLINK_GATE_HI; /* -36.0 dBFS: full +12.0 dB near-field calibration */
 
     float xf = (float)sample;
     float ax = (xf < 0.0f) ? -xf : xf;

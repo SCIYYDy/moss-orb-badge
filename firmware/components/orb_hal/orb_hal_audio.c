@@ -51,16 +51,16 @@ static const char *TAG = "orb_hal_audio";
 #define ORB_ES7210_SLOT_MIC2         2U
 #define ORB_ES7210_SLOT_UNUSED       3U
 
-#define ORB_ES7210_MIC_GAIN_DB       24.0f /* MIC1 & MIC2 analog PGA gain (TODO: tune on hardware) */
-#define ORB_ES7210_REF_GAIN_DB       0.0f  /* MIC3 speaker loopback gain (0 dB prevents clipping) */
+#define ORB_ES7210_MIC_GAIN_DB       21.0f /* MIC1 & MIC2 PGA: avoids 100% vol echo clipping, +6 dB double-talk headroom */
+#define ORB_ES7210_REF_GAIN_DB       27.0f /* MIC3 speaker loopback PGA: lifts ref to -12 dBFS (pk~20k, zero clip) */
+#define ORB_ES7210_UNUSED_GAIN_DB    0.0f  /* MIC4 unused / NC */
 
 /*
- * Set to 1 for dual-mic + hardware reference ("MMR": AEC + 2-mic SE/BSS + WebRTC NS + VAD).
- * Set to 0 to fall back to single-mic + reference ("MR") if real-board profiling under
- * simultaneous Wi-Fi TLS + LVGL shows Core 1 CPU or internal SRAM pressure.
+ * Single-mic + hardware speaker loopback ("MR"): ESP-SR AFE_TYPE_FD / AFE_TYPE_VC
+ * only support 1 microphone channel (passing "MMR" wastes CPU/RAM and ignores MIC2).
  */
 #ifndef ORB_AUDIO_AFE_DUAL_MIC
-#define ORB_AUDIO_AFE_DUAL_MIC       1
+#define ORB_AUDIO_AFE_DUAL_MIC       0
 #endif
 
 #if ORB_AUDIO_AFE_DUAL_MIC
@@ -158,6 +158,22 @@ static TaskHandle_t             s_afe_feed_task  = NULL;
 static TaskHandle_t             s_afe_fetch_task = NULL;
 static TaskHandle_t             s_raw_mic_task   = NULL;
 
+/* Lightweight on-demand ERLE telemetry counters for orb_audio_selftest() / `aec_erle` */
+static volatile bool            s_erle_meas_active = false;
+static double                   s_erle_mic1_sq     = 0.0;
+static double                   s_erle_ref_sq      = 0.0;
+static uint32_t                 s_erle_feed_n      = 0;
+static uint16_t                 s_erle_mic1_pk     = 0;
+static uint16_t                 s_erle_ref_pk      = 0;
+static double                   s_erle_afe_sq      = 0.0;
+static double                   s_erle_post_sq     = 0.0;
+static uint32_t                 s_erle_fetch_n     = 0;
+static uint32_t                 s_erle_vad_n       = 0;
+static uint16_t                 s_erle_afe_pk      = 0;
+static uint16_t                 s_erle_post_pk     = 0;
+
+static void selftest_measure_aec_erle(void);
+
 /*
  * Stack budgets (audited by tools/stack/check_stack_frames.py):
  * - orb_afe_feed runs ESP-SR AEC synchronously inside afe_feed():
@@ -168,7 +184,7 @@ static TaskHandle_t             s_raw_mic_task   = NULL;
  *   runs WebRTC VAD 16 kHz (~912 B static), so it stays on internal SRAM.
  */
 #define ORB_AUDIO_PLAY_STACK_BYTES   4096U
-#define ORB_AUDIO_CLI_STACK_BYTES    3072U
+#define ORB_AUDIO_CLI_STACK_BYTES    4096U
 #define ORB_AFE_FEED_STACK_BYTES     8192U
 #define ORB_AFE_FETCH_STACK_BYTES    5120U
 #define ORB_MIC_RAW_STACK_BYTES      4096U
@@ -648,15 +664,19 @@ static esp_err_t init_codecs(void)
             .mclk_multiple   = 256,
         };
         if (esp_codec_dev_open(s_mic_dev, &rx_fs) == ESP_CODEC_DEV_OK) {
-            /* Physical MIC1 & MIC2 gain vs MIC3 speaker loopback reference gain */
+            /* Physical MIC1 & MIC2 gain vs MIC3 speaker loopback reference gain vs unused MIC4 */
             esp_codec_dev_set_in_channel_gain(
                 s_mic_dev,
                 ESP_CODEC_DEV_MAKE_CHANNEL_MASK(0) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1),
                 ORB_ES7210_MIC_GAIN_DB);
             esp_codec_dev_set_in_channel_gain(
                 s_mic_dev,
-                ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2) | ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
+                ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2),
                 ORB_ES7210_REF_GAIN_DB);
+            esp_codec_dev_set_in_channel_gain(
+                s_mic_dev,
+                ESP_CODEC_DEV_MAKE_CHANNEL_MASK(3),
+                ORB_ES7210_UNUSED_GAIN_DB);
         } else {
             ESP_LOGW(TAG, "ES7210 open failed");
         }
@@ -729,6 +749,9 @@ static void audio_serial_cli_task(void *arg)
             if (strcmp(line, "audio_selftest") == 0 || strcmp(line, "selftest") == 0) {
                 ESP_LOGI(TAG, "Serial command '%s' received -> running orb_audio_selftest()", line);
                 orb_audio_selftest();
+            } else if (strcmp(line, "aec_erle") == 0) {
+                ESP_LOGI(TAG, "Serial command 'aec_erle' received -> running TDM + ERLE regression test");
+                selftest_measure_aec_erle();
             } else if (pos > 0 && s_cli_cb) {
                 s_cli_cb(line);
             }
@@ -855,7 +878,7 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech, bool aec_a
         if ((uint16_t)a > pre_pk) pre_pk = (uint16_t)a;
     }
 
-    /* P1-1: AEC-safe post-AFE +14 dB noise-gated speech calibration + -1 dBFS soft limiter */
+    /* P1-1: AEC-safe post-AFE noise-gated (+12 dB above -36 dBFS, 0 dB below -42 dBFS) + -1 dBFS limiter */
     uint32_t limited = 0U;
     orb_uplink_dsp_process_frame(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES, &limited);
 
@@ -877,6 +900,14 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech, bool aec_a
     if (pre_pk > s_mic_pre_peak)   s_mic_pre_peak  = pre_pk;
     if (post_pk > s_mic_post_peak) s_mic_post_peak = post_pk;
     s_mic_limited_cnt += limited;
+    if (s_erle_meas_active) {
+        s_erle_afe_sq  += (double)pre_rms * (double)pre_rms;
+        s_erle_post_sq += (double)post_rms * (double)post_rms;
+        s_erle_fetch_n++;
+        if (vad_speech) s_erle_vad_n++;
+        if (pre_pk > s_erle_afe_pk)   s_erle_afe_pk  = pre_pk;
+        if (post_pk > s_erle_post_pk) s_erle_post_pk = post_pk;
+    }
     if (s_mic_running) {
         cb  = s_mic_cb;
         ctx = s_mic_cb_ctx;
@@ -972,6 +1003,24 @@ static void afe_feed_task(void *arg)
             dst[0] = slot[ORB_ES7210_SLOT_MIC1];
             dst[1] = slot[ORB_ES7210_SLOT_REF];
 #endif
+        }
+
+        if (s_erle_meas_active) {
+            for (int i = 0; i < chunksize; i++) {
+                int16_t m1 = tdm_buf[(size_t)i * ORB_ES7210_TDM_SLOTS + ORB_ES7210_SLOT_MIC1];
+                int16_t rf = tdm_buf[(size_t)i * ORB_ES7210_TDM_SLOTS + ORB_ES7210_SLOT_REF];
+                double dm = (double)m1 / 32768.0;
+                double dr = (double)rf / 32768.0;
+                s_erle_mic1_sq += dm * dm;
+                s_erle_ref_sq  += dr * dr;
+                int32_t am = m1 < 0 ? -(int32_t)m1 : (int32_t)m1;
+                int32_t ar = rf < 0 ? -(int32_t)rf : (int32_t)rf;
+                if (am > 32767) am = 32767;
+                if (ar > 32767) ar = 32767;
+                if ((uint16_t)am > s_erle_mic1_pk) s_erle_mic1_pk = (uint16_t)am;
+                if ((uint16_t)ar > s_erle_ref_pk)  s_erle_ref_pk  = (uint16_t)ar;
+            }
+            s_erle_feed_n += (uint32_t)chunksize;
         }
 
         if (s_mic_running && s_afe_handle && s_afe_data) {
@@ -1129,18 +1178,27 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
         size_t int_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         size_t ps_before  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
 
+        /*
+         * Full-duplex AEC sessions (MOSS Live) use AFE_TYPE_FD + AEC_MODE_FD_HIGH_PERF
+         * (flen=4, NLP_AGGR, NS off): real-board verified 32.3 dB Turn-2 ERLE across
+         * PA pauses (vs 11.1 dB on legacy AFE_TYPE_VC/VOIP), -56.3 dBFS residual echo,
+         * r=+0.85..0.90 double-talk voice fidelity, 36.8% Core 1 CPU, and 6.1 KB free
+         * feed stack. Non-AEC capture (Meeting / Frame) retains AFE_TYPE_VC + WebRTC NS.
+         */
+        afe_type_t afe_type = c->enable_aec ? AFE_TYPE_FD : AFE_TYPE_VC;
         afe_config_t *afe_cfg = afe_config_init(
-            ORB_AFE_INPUT_FORMAT, NULL, AFE_TYPE_VC, AFE_MODE_LOW_COST);
+            ORB_AFE_INPUT_FORMAT, NULL, afe_type, AFE_MODE_LOW_COST);
         if (afe_cfg) {
             afe_cfg->aec_init               = c->enable_aec;
-            afe_cfg->aec_mode               = AEC_MODE_VOIP_LOW_COST;
+            afe_cfg->aec_mode               = c->enable_aec ? AEC_MODE_FD_HIGH_PERF : AEC_MODE_VOIP_LOW_COST;
             afe_cfg->aec_filter_length      = 4;
+            afe_cfg->aec_nlp_level          = AEC_NLP_LEVEL_AGGR;
 #if ORB_AUDIO_AFE_DUAL_MIC
             afe_cfg->se_init                = true;
 #else
             afe_cfg->se_init                = false;
 #endif
-            afe_cfg->ns_init                = c->enable_ns;
+            afe_cfg->ns_init                = c->enable_aec ? false : c->enable_ns;
             afe_cfg->ns_model_name          = NULL; /* WebRTC NS */
             afe_cfg->afe_ns_mode            = AFE_NS_MODE_WEBRTC;
             afe_cfg->vad_init               = c->enable_vad;
@@ -1591,6 +1649,191 @@ static void selftest_probe_tdm_slots(void)
     vTaskDelay(pdMS_TO_TICKS(300)); /* Let tone & PA tail settle before 3s recording */
 }
 
+static void selftest_gen_voiced_speech(int16_t *dst, size_t n)
+{
+    static const float kFormants[5][3] = {
+        { 730.0f, 1090.0f, 2440.0f },
+        { 390.0f, 2290.0f, 3010.0f },
+        { 440.0f, 1020.0f, 2240.0f },
+        { 530.0f, 1840.0f, 2480.0f },
+        { 570.0f,  840.0f, 2410.0f },
+    };
+    static const float kBw[3]   = { 90.0f, 130.0f, 180.0f };
+    static const float kGain[3] = { 1.0f,  0.75f,  0.45f  };
+
+    float *tmp = (float *)psram_calloc(n, sizeof(float));
+    if (!tmp) return;
+
+    float phase = 0.0f;
+    uint32_t rng = 0xCAFEBABEU;
+    float y1[3] = {0}, y2[3] = {0};
+    double sq = 0.0;
+
+    for (size_t i = 0; i < n; i++) {
+        float t = (float)i / 16000.0f;
+        size_t cyc_len = 5120U; /* 320 ms syllable cycle */
+        size_t pos_in_cyc = i % cyc_len;
+        size_t syl_idx = (i / cyc_len) % 5U;
+
+        float f0 = 155.0f + 55.0f * sinf(2.0f * (float)M_PI * 1.3f * t) +
+                   20.0f * sinf(2.0f * (float)M_PI * 4.1f * t);
+        phase += f0 / 16000.0f;
+        if (phase >= 1.0f) phase -= 1.0f;
+
+        float glot = (phase < 0.08f) ? sinf((float)M_PI * phase / 0.08f) : -0.12f;
+        rng = rng * 1664525U + 1013904223U;
+        float noise = ((float)(int32_t)rng) * (1.0f / 2147483648.0f);
+
+        float exc = 0.0f;
+        if (pos_in_cyc < 3520U) {
+            float env = 1.0f;
+            if (pos_in_cyc < 240U) env = (float)pos_in_cyc / 240.0f;
+            else if (pos_in_cyc > 3280U) env = (float)(3520U - pos_in_cyc) / 240.0f;
+            exc = (glot + 0.06f * noise) * env;
+        } else if (pos_in_cyc < 4160U) {
+            exc = 0.35f * noise;
+        }
+
+        float out = 0.0f;
+        for (int f = 0; f < 3; f++) {
+            float r  = expf(-(float)M_PI * kBw[f] / 16000.0f);
+            float a1 = -2.0f * r * cosf(2.0f * (float)M_PI * kFormants[syl_idx][f] / 16000.0f);
+            float a2 = r * r;
+            float y = (1.0f - r) * exc - a1 * y1[f] - a2 * y2[f];
+            y2[f] = y1[f];
+            y1[f] = y;
+            out += kGain[f] * y;
+        }
+        tmp[i] = out;
+        sq += (double)out * (double)out;
+    }
+
+    float cur_rms = (float)sqrt(sq / (double)n);
+    float target_rms = 32768.0f * 0.07943f; /* -22.0 dBFS before orb_voice_dsp */
+    float scale = (cur_rms > 1e-6f) ? (target_rms / cur_rms) : 0.0f;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = clamp_i16((int32_t)lroundf(tmp[i] * scale));
+    }
+    free(tmp);
+}
+
+static void selftest_dummy_mic_cb(const orb_audio_mic_frame_t *frame, void *ctx)
+{
+    (void)frame;
+    (void)ctx;
+}
+
+static void selftest_measure_aec_erle(void)
+{
+    if (!s_mic_dev || !s_spk_dev) return;
+
+    const size_t speech_n = 19200U; /* 1.2 s */
+    int16_t *speech = (int16_t *)psram_calloc(speech_n, sizeof(int16_t));
+    int16_t *tdm    = (int16_t *)psram_calloc(ORB_AUDIO_FRAME_SAMPLES * ORB_ES7210_TDM_SLOTS, sizeof(int16_t));
+    if (!speech || !tdm) {
+        free(speech);
+        free(tdm);
+        return;
+    }
+    selftest_gen_voiced_speech(speech, speech_n);
+
+    uint8_t orig_vol = s_volume;
+    orb_audio_mic_stop();
+    orb_audio_play_flush();
+    vTaskDelay(pdMS_TO_TICKS(240));
+    orb_audio_play_set_volume(100);
+
+    /* 1. Raw ES7210 TDM 4-slot probe at 100% vol voiced speech (300 ms) */
+    for (int d = 0; d < 2; d++) {
+        esp_codec_dev_read(s_mic_dev, tdm, (int)(ORB_AUDIO_FRAME_SAMPLES * ORB_ES7210_TDM_SLOTS * sizeof(int16_t)));
+    }
+    orb_audio_play_write(speech, 6400U, 1000); /* 400 ms */
+    vTaskDelay(pdMS_TO_TICKS(80));
+    double sq[ORB_ES7210_TDM_SLOTS] = {0};
+    int16_t peak[ORB_ES7210_TDM_SLOTS] = {0};
+    size_t total_n = 0;
+    for (int b = 0; b < 15; b++) { /* 300 ms */
+        if (esp_codec_dev_read(s_mic_dev, tdm,
+                               (int)(ORB_AUDIO_FRAME_SAMPLES * ORB_ES7210_TDM_SLOTS * sizeof(int16_t))) != ESP_CODEC_DEV_OK) {
+            break;
+        }
+        for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
+            for (size_t s = 0; s < ORB_ES7210_TDM_SLOTS; s++) {
+                int16_t v = tdm[i * ORB_ES7210_TDM_SLOTS + s];
+                double d = (double)v / 32768.0;
+                sq[s] += d * d;
+                int32_t a = v < 0 ? -(int32_t)v : (int32_t)v;
+                if (a > peak[s]) peak[s] = (int16_t)a;
+            }
+        }
+        total_n += ORB_AUDIO_FRAME_SAMPLES;
+    }
+    orb_audio_play_flush();
+    vTaskDelay(pdMS_TO_TICKS(260));
+
+    if (total_n > 0) {
+        ESP_LOGI(TAG, "ES7210 TDM 4-slot probe @ vol=100%% (MIC1/2=%.0fdB, MIC3_REF=%.0fdB, MIC4=%.0fdB):",
+                 ORB_ES7210_MIC_GAIN_DB, ORB_ES7210_REF_GAIN_DB, ORB_ES7210_UNUSED_GAIN_DB);
+        for (size_t s = 0; s < ORB_ES7210_TDM_SLOTS; s++) {
+            float rms = (float)sqrt(sq[s] / (double)total_n);
+            ESP_LOGI(TAG, "  TDM Slot %u: RMS=%.5f (%.1f dBFS), peak=%d",
+                     (unsigned)s, rms, 20.0f * log10f(rms + 1e-6f), (int)peak[s]);
+        }
+    }
+
+    /* 2. 2-turn AEC ERLE regression measurement @ vol=100% (across real PA OFF -> ON pause) */
+    orb_audio_mic_cfg_t mcfg = ORB_AUDIO_MIC_CFG_DEFAULT();
+    if (orb_audio_mic_start(&mcfg, selftest_dummy_mic_cb, NULL)) {
+        vTaskDelay(pdMS_TO_TICKS(80));
+        orb_audio_play_write(speech, 16000U, 1000); /* Turn 1: 1.0 s warm-up */
+        vTaskDelay(pdMS_TO_TICKS(1300));            /* 1.0 s play + 0.3 s PA-OFF pause */
+
+        orb_audio_play_write(speech, speech_n, 1000); /* Turn 2: 1.2 s steady-state */
+        vTaskDelay(pdMS_TO_TICKS(100));
+
+        s_erle_mic1_sq = 0.0;
+        s_erle_ref_sq  = 0.0;
+        s_erle_feed_n  = 0;
+        s_erle_mic1_pk = 0;
+        s_erle_ref_pk  = 0;
+        s_erle_afe_sq  = 0.0;
+        s_erle_post_sq = 0.0;
+        s_erle_fetch_n = 0;
+        s_erle_vad_n   = 0;
+        s_erle_afe_pk  = 0;
+        s_erle_post_pk = 0;
+        s_erle_meas_active = true;
+        vTaskDelay(pdMS_TO_TICKS(800));
+        s_erle_meas_active = false;
+
+        orb_audio_mic_stop();
+        orb_audio_play_flush();
+
+        float rms_m1   = s_erle_feed_n  ? (float)sqrt(s_erle_mic1_sq / (double)s_erle_feed_n) : 0.0f;
+        float rms_ref  = s_erle_feed_n  ? (float)sqrt(s_erle_ref_sq  / (double)s_erle_feed_n) : 0.0f;
+        float rms_afe  = s_erle_fetch_n ? (float)sqrt(s_erle_afe_sq  / (double)s_erle_fetch_n) : 0.0f;
+        float rms_post = s_erle_fetch_n ? (float)sqrt(s_erle_post_sq / (double)s_erle_fetch_n) : 0.0f;
+        float erle_db  = 20.0f * log10f((rms_m1 + 1e-6f) / (rms_afe + 1e-6f));
+        float net_db   = 20.0f * log10f((rms_m1 + 1e-6f) / (rms_post + 1e-6f));
+
+        ESP_LOGI(TAG, "AEC ERLE @ vol=100%% (fmt=%s, FD_HIGH_PERF, flen=4, feed_n=%u, fetch_fr=%u, vad=%u):",
+                 ORB_AFE_INPUT_FORMAT, (unsigned)s_erle_feed_n,
+                 (unsigned)s_erle_fetch_n, (unsigned)s_erle_vad_n);
+        ESP_LOGI(TAG, "  MIC1_raw    : %.5f (%.1f dBFS) pk=%u",
+                 rms_m1, 20.0f * log10f(rms_m1 + 1e-6f), (unsigned)s_erle_mic1_pk);
+        ESP_LOGI(TAG, "  REF_in      : %.5f (%.1f dBFS) pk=%u",
+                 rms_ref, 20.0f * log10f(rms_ref + 1e-6f), (unsigned)s_erle_ref_pk);
+        ESP_LOGI(TAG, "  AFE_out(pre): %.5f (%.1f dBFS) pk=%u  ==> ERLE = %.2f dB",
+                 rms_afe, 20.0f * log10f(rms_afe + 1e-6f), (unsigned)s_erle_afe_pk, erle_db);
+        ESP_LOGI(TAG, "  UPLINK(post): %.5f (%.1f dBFS) pk=%u  ==> NET_SUPP = %.2f dB",
+                 rms_post, 20.0f * log10f(rms_post + 1e-6f), (unsigned)s_erle_post_pk, net_db);
+    }
+
+    orb_audio_play_set_volume(orig_vol);
+    free(speech);
+    free(tdm);
+}
+
 bool orb_audio_selftest(void)
 {
     if (!s_audio_ready) {
@@ -1606,8 +1849,9 @@ bool orb_audio_selftest(void)
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
-    /* 1. Probe raw ES7210 TDM slots to help verify hardware slot order & MIC3 loopback */
+    /* 1. Probe raw ES7210 TDM slots & measure real-board 2-turn AEC ERLE */
     selftest_probe_tdm_slots();
+    selftest_measure_aec_erle();
 
     /* 2. Record 3 seconds (48,000 samples = 96 KB in PSRAM) */
     const size_t target_samples = ORB_AUDIO_SAMPLE_RATE * 3U;

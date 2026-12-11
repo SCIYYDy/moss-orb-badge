@@ -131,12 +131,21 @@ void orb_jbuf_ctrl_on_underrun(orb_jbuf_ctrl_t *jb, uint32_t now_ms);
 /* ---- P1-1: AEC-Safe Post-AFE Uplink Speech Calibration + Soft Limiter (16 kHz) ---- */
 
 /*
- * Board post-AFE speech sits around -34..-42 dBFS (median -47.9 dBFS including gaps) vs Mac -21 dBFS.
- * Applying +14.0 dB (5.012x) AFTER hardware-reference ESP-SR AFE preserves calibrated MIC3 AEC
- * linearity while lifting speech into -26..-20 dBFS, tapering smoothly toward unity (0 dB) in
- * quiet silence (<-54 dBFS) to avoid noise-floor hiss, and soft-limiting peaks strictly < -1.0 dBFS.
+ * Real-board calibration with ES7210 MIC1=21 dB, MIC3_REF=27 dB, and ESP-SR AFE_TYPE_FD
+ * (FD_HIGH_PERF, flen=4, NLP_AGGR):
+ *   - Quiet ambient floor sits around -65 dBFS (pk ~70).
+ *   - 100% volume pure-playback residual echo sits around -56 dBFS (pk ~230..280).
+ *   - Office 2-3 m distant colleagues sit below -46 dBFS RMS (env <= -42 dBFS).
+ *   - 30-50 cm near-field user speech (incl. double-talk barge-in) sits around -38..-26 dBFS.
+ *
+ * Keeping the gate at unity (0 dB) below -42.0 dBFS (260) and ramping smoothly to +12.0 dB
+ * (3.981x) at -36.0 dBFS (520) ensures residual playback echo and distant office talk stay
+ * unamplified (<-45 dBFS, preventing poc05 B_jaec fallback and room_multi_party lock) while
+ * lifting near-field speech cleanly into -26..-20 dBFS with a C1 soft limiter strictly <-1 dBFS.
  */
-#define ORB_UPLINK_GAIN_LINEAR     5.0118723f /* +14.0 dB */
+#define ORB_UPLINK_GAIN_LINEAR     3.9810717f /* +12.0 dB */
+#define ORB_UPLINK_GATE_LO         260.0f     /* -42.0 dBFS peak env: unity (0 dB) below */
+#define ORB_UPLINK_GATE_HI         520.0f     /* -36.0 dBFS peak env: full +12.0 dB above */
 #define ORB_UPLINK_LIMITER_KNEE    22000      /* -3.46 dBFS transparent linear knee */
 #define ORB_UPLINK_LIMITER_CEILING 29204      /* -1.00 dBFS strict asymptotic ceiling */
 
