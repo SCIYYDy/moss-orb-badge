@@ -335,7 +335,11 @@ void orb_aec_post_init(orb_aec_post_t *st)
 void orb_aec_post_notify_aec_reset(orb_aec_post_t *st)
 {
     if (!st) return;
-    /* Re-enter cold-start -18 dB clamp while keeping learned ambient noise floor & counters */
+    /* Re-enter cold-start -18 dB clamp and clear stale ref envelope/history while keeping
+     * learned ambient noise floor & cumulative diagnostic counters. */
+    memset(st->ref_pwr_hist, 0, sizeof(st->ref_pwr_hist));
+    st->ref_hist_idx        = 0U;
+    st->p_ref_env           = 1e-10f;
     st->cold_start          = true;
     st->cold_active_subs    = 0U;
     st->cold_good_erle_subs = 0U;
@@ -351,6 +355,26 @@ void orb_aec_post_notify_aec_reset(orb_aec_post_t *st)
     st->lp_z1               = 0.0f;
     st->lp_z2               = 0.0f;
     st->cur_gain            = ORB_AEC_POST_FAR_FLOOR_COLD;
+}
+
+void orb_aec_post_reset_transients(orb_aec_post_t *st)
+{
+    if (!st) return;
+    /* Clear transient hold/envelope bits on warm persistent AEC reuse across WS reconnect
+     * while keeping learned p_noise, kappa1, p_low_noise, kappa_low, cold_start & counters. */
+    memset(st->ref_pwr_hist, 0, sizeof(st->ref_pwr_hist));
+    st->ref_hist_idx    = 0U;
+    st->p_ref_env       = 1e-10f;
+    st->bp_z1           = 0.0f;
+    st->bp_z2           = 0.0f;
+    st->lp_z1           = 0.0f;
+    st->lp_z2           = 0.0f;
+    st->dtd_hold_subs   = 0U;
+    st->tier1_streak    = 0U;
+    st->diverge_subs    = 0U;
+    st->diverged        = false;
+    st->prev_dtd_active = false;
+    st->cur_gain        = 1.0f;
 }
 
 void orb_aec_post_process_512(orb_aec_post_t *st,
@@ -402,7 +426,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
     static const float k_k1_max       = 1.9952623e-2f; /* -17.0 dB */
     static const float k_klow_min     = 1.5848932e-5f; /* -48.0 dB */
     static const float k_klow_max     = 6.3095734e-3f; /* -22.0 dB */
-    static const float k_cng_min_norm = 0.001f;        /* -60.0 dBFS */
+    static const float k_cng_min_norm = 0.0015488166f; /* -56.2 dBFS (~50.7 LSB, inside [-60,-56] dBFS; raw-TTS PNR < 5.0) */
     static const float k_cng_max_norm = 0.0015848932f; /* -56.0 dBFS */
 
     /* Subblock-rate (8 ms) IIR smoothing factors: 1 - exp(-8 / tau_ms) */
@@ -478,14 +502,14 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
         if (p_low < 1e-10f) p_low = 1e-10f;
         float rho_ml = (sum_ml * k_inv_128) / (sqrtf(p_mic * p_lin) + 1e-10f);
 
-        /* 4-subblock (32 ms) reference peak-hold envelope */
+        /* 4-subblock (32 ms) reference peak-hold envelope + desk T60 (~180 ms) tail decay */
         st->ref_pwr_hist[st->ref_hist_idx] = p_ref;
         st->ref_hist_idx = (uint8_t)((st->ref_hist_idx + 1U) & 3U);
         float ref_max = st->ref_pwr_hist[0];
         if (st->ref_pwr_hist[1] > ref_max) ref_max = st->ref_pwr_hist[1];
         if (st->ref_pwr_hist[2] > ref_max) ref_max = st->ref_pwr_hist[2];
         if (st->ref_pwr_hist[3] > ref_max) ref_max = st->ref_pwr_hist[3];
-        float ref_dec = 0.92f * st->p_ref_env;
+        float ref_dec = 0.62f * st->p_ref_env;
         st->p_ref_env = (ref_max > ref_dec) ? ref_max : ref_dec;
         if (st->p_ref_env < 1e-10f) st->p_ref_env = 1e-10f;
 
@@ -526,8 +550,8 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
         float erle_ratio = p_mic / (p_lin + 1e-10f);
         float erle_db    = 10.0f * log10f(erle_ratio > 1e-6f ? erle_ratio : 1e-6f);
 
-        /* Cold-start exit monitor (1500 ms active far-end OR ERLE >= 12 dB for 160 ms) */
-        if (st->p_ref_env > k_ref_far_min) {
+        /* Cold-start exit & linear ERLE monitor (require live instantaneous far-end ref) */
+        if (p_ref > k_ref_far_min && st->p_ref_env > k_ref_far_min) {
             erle_db_sum += erle_db;
             erle_db_cnt++;
             if (st->cold_start) {
@@ -561,8 +585,14 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
 
         bool dt_hit = (!ref_silent) && (path_a || path_b);
 
-        /* Divergence protection (>300 ms ERLE < 8 dB / P_lin > 0.5*P_mic on pure far-end) */
-        if (!st->cold_start && st->p_ref_env > k_ref_div_min) {
+        /*
+         * Divergence protection (>300 ms ERLE < 8 dB / P_lin > 0.5*P_mic on pure far-end):
+         * Requires live instantaneous reference (`p_ref > k_ref_div_min`) AND acoustic mic
+         * echo significantly above ambient floor (`p_mic > 16 * p_noise`, +12 dB SNR) so
+         * utterance-end stops, audio.stop flushes, and quiet/ducked playback never false-trigger.
+         */
+        if (!st->cold_start && p_ref > k_ref_div_min && st->p_ref_env > k_ref_div_min &&
+            p_mic > (16.0f * st->p_noise)) {
             bool far_unconv = (!dt_hit && st->dtd_hold_subs == 0U) &&
                               (erle_ratio < 6.3095734f || p_lin > 0.5f * p_mic);
             bool blowup     = (p_lin > 1.25f * p_mic);
@@ -581,7 +611,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             } else {
                 st->diverge_subs = 0U;
             }
-        } else if (ref_silent) {
+        } else if (ref_silent || p_ref <= k_ref_far_min) {
             st->diverge_subs = 0U;
         }
 
@@ -813,6 +843,12 @@ void orb_preduck_ctrl_on_server_confirm(orb_preduck_ctrl_t *ctrl)
     ctrl->server_confirmed  = true;
     ctrl->local_active      = false;
     ctrl->unconfirmed_count = 0U;
+}
+
+void orb_preduck_ctrl_on_server_release(orb_preduck_ctrl_t *ctrl)
+{
+    if (!ctrl) return;
+    ctrl->server_confirmed = false;
 }
 
 void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl)

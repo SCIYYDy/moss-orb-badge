@@ -113,6 +113,8 @@ static bool                         s_audio_ready  = false;
 /* Playback state (PSRAM ring buffers + internal mutex/semaphore) */
 static SemaphoreHandle_t s_play_mtx        = NULL;
 static SemaphoreHandle_t s_play_wake_sem   = NULL;
+/* Standalone mutex for ES8311 DAC volume curve / gain / REG32 I2C access (never nested with s_play_mtx / s_mic_mtx) */
+static SemaphoreHandle_t s_spk_vol_mtx     = NULL;
 static int16_t          *s_play_ring       = NULL; /* PSRAM: 128 KB */
 static size_t            s_play_head       = 0;
 static size_t            s_play_tail       = 0;
@@ -190,6 +192,7 @@ static orb_aec_post_t           s_aec_post       = {0};
 static orb_aec_spsc_item_t     *s_aec_spsc       = NULL; /* PSRAM: 8 x ~1 KB */
 static atomic_uint              s_aec_spsc_head  = 0;
 static atomic_uint              s_aec_spsc_tail  = 0;
+static atomic_uint              s_stat_aec_spsc_drops = 0;
 static SemaphoreHandle_t        s_aec_spsc_sem   = NULL;
 
 static TaskHandle_t             s_cli_task       = NULL;
@@ -650,10 +653,15 @@ static void apply_speaker_vol_curve(bool duplex)
         .vol_map = (esp_codec_dev_vol_map_t *)(duplex ? k_vol_map_duplex : k_vol_map_normal),
         .count   = duplex ? 4 : 3,
     };
+
+    /* Serialize esp_codec_dev_set_vol_curve (realloc vol_map) and ES8311 I2C RMW across tasks */
+    if (s_spk_vol_mtx) xSemaphoreTake(s_spk_vol_mtx, portMAX_DELAY);
     (void)esp_codec_dev_set_vol_curve(s_spk_dev, &curve);
     s_vol_curve_duplex = duplex;
-    esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
-    esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
+    uint8_t vol = s_volume;
+    esp_codec_dev_set_out_vol(s_spk_dev, vol);
+    esp_codec_dev_set_out_mute(s_spk_dev, vol == 0);
+    if (s_spk_vol_mtx) xSemaphoreGive(s_spk_vol_mtx);
 }
 
 static esp_err_t init_codecs(void)
@@ -833,6 +841,7 @@ esp_err_t orb_hal_audio_init(void)
 
     s_play_mtx      = xSemaphoreCreateMutex();
     s_play_wake_sem = xSemaphoreCreateBinary();
+    s_spk_vol_mtx   = xSemaphoreCreateMutex();
     s_mic_mtx       = xSemaphoreCreateMutex();
     s_mic_events    = xEventGroupCreate();
     s_aec_spsc_sem  = xSemaphoreCreateBinary();
@@ -841,7 +850,7 @@ esp_err_t orb_hal_audio_init(void)
     s_sfx_buf   = (int16_t *)psram_calloc(ORB_SFX_BUF_SAMPLES, sizeof(int16_t));
     s_aec_spsc  = (orb_aec_spsc_item_t *)psram_calloc(ORB_AEC_SPSC_SLOTS, sizeof(orb_aec_spsc_item_t));
 
-    if (!s_play_mtx || !s_play_wake_sem || !s_mic_mtx || !s_mic_events ||
+    if (!s_play_mtx || !s_play_wake_sem || !s_spk_vol_mtx || !s_mic_mtx || !s_mic_events ||
         !s_aec_spsc_sem || !s_play_ring || !s_sfx_buf || !s_aec_spsc) {
         ESP_LOGE(TAG, "Audio buffer/primitive allocation failed");
         return ESP_ERR_NO_MEM;
@@ -935,6 +944,9 @@ static bool aec_ensure_instance(bool force_recreate)
         s_aec_inst = NULL;
     }
     if (s_aec_inst) {
+        /* Reusing warm persistent linear AEC across WS reconnect: clear transient holds/envelopes
+         * while keeping converged linear weights, p_noise, kappa1/kappa_low, and s_m12_comb. */
+        orb_aec_post_reset_transients(&s_aec_post);
         return true;
     }
 
@@ -1177,8 +1189,8 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
                                                  now_ms,
                                                  &pd_trig,
                                                  &pd_false);
-        taskEXIT_CRITICAL(&s_duck_spinlock);
         atomic_store_explicit(&s_local_preduck_gain, local_gain, memory_order_relaxed);
+        taskEXIT_CRITICAL(&s_duck_spinlock);
 
         if (pd_trig) {
             atomic_fetch_add_explicit(&s_stat_preduck_cnt, 1U, memory_order_relaxed);
@@ -1202,21 +1214,22 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             (void)aec_ensure_instance(true);
         }
 
-        /* Push processed 512-sample block + dtd_near_active to PSRAM SPSC queue */
+        /* Push processed 512-sample block + dtd_near_active to PSRAM SPSC queue.
+         * Strict single-writer invariant: producer NEVER mutates s_aec_spsc_head; when full
+         * (256 ms backlog), drop newest block and still wake consumer to drain. */
         if (s_mic_running && s_aec_spsc) {
             unsigned tail = atomic_load_explicit(&s_aec_spsc_tail, memory_order_relaxed);
             unsigned next = (tail + 1U) % ORB_AEC_SPSC_SLOTS;
             unsigned head = atomic_load_explicit(&s_aec_spsc_head, memory_order_acquire);
-            if (next == head) {
-                /* Drop oldest slot rather than blocking I2S RX */
-                atomic_store_explicit(&s_aec_spsc_head, (head + 1U) % ORB_AEC_SPSC_SLOTS,
-                                      memory_order_release);
+            if (next != head) {
+                orb_aec_spsc_item_t *slot_out = &s_aec_spsc[tail];
+                memcpy(slot_out->pcm, lin_512, chunk_bytes);
+                slot_out->samples         = (uint16_t)chunk;
+                slot_out->dtd_near_active = post_info.dtd_near_active;
+                atomic_store_explicit(&s_aec_spsc_tail, next, memory_order_release);
+            } else {
+                atomic_fetch_add_explicit(&s_stat_aec_spsc_drops, 1U, memory_order_relaxed);
             }
-            orb_aec_spsc_item_t *slot_out = &s_aec_spsc[tail];
-            memcpy(slot_out->pcm, lin_512, chunk_bytes);
-            slot_out->samples         = (uint16_t)chunk;
-            slot_out->dtd_near_active = post_info.dtd_near_active;
-            atomic_store_explicit(&s_aec_spsc_tail, next, memory_order_release);
             if (s_aec_spsc_sem) {
                 xSemaphoreGive(s_aec_spsc_sem);
             }
@@ -1571,8 +1584,8 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
             }
             taskENTER_CRITICAL(&s_duck_spinlock);
             orb_preduck_ctrl_reset(&s_preduck_ctrl);
-            taskEXIT_CRITICAL(&s_duck_spinlock);
             atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+            taskEXIT_CRITICAL(&s_duck_spinlock);
 
             s_direct_aec_mode = true;
             s_afe_aec_active  = true;
@@ -1743,8 +1756,8 @@ void orb_audio_mic_stop(void)
     /* Reset local pre-duck and restore non-duplex speaker curve on exit from AEC */
     taskENTER_CRITICAL(&s_duck_spinlock);
     orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
-    taskEXIT_CRITICAL(&s_duck_spinlock);
     atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+    taskEXIT_CRITICAL(&s_duck_spinlock);
     if (s_vol_curve_duplex) {
         apply_speaker_vol_curve(false);
     }
@@ -1829,7 +1842,6 @@ uint64_t orb_audio_play_flush(void)
     s_stream_had_audio = false;
     orb_jbuf_ctrl_stop(&s_jbuf);
     s_in_underrun      = false;
-    atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
     atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
     s_duck_gain        = 1.0f;
     orb_voice_dsp_reset(&s_voice_dsp);
@@ -1837,6 +1849,7 @@ uint64_t orb_audio_play_flush(void)
     xSemaphoreGive(s_play_mtx);
     taskENTER_CRITICAL(&s_duck_spinlock);
     orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
+    atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
     taskEXIT_CRITICAL(&s_duck_spinlock);
     s_play_rms = 0.0f;
     return snapshot;
@@ -1890,12 +1903,14 @@ float orb_audio_play_get_rms(void)
 void orb_audio_play_set_volume(uint8_t percent)
 {
     if (percent > 100) percent = 100;
+    if (s_spk_vol_mtx) xSemaphoreTake(s_spk_vol_mtx, portMAX_DELAY);
     s_volume = percent;
     if (s_spk_dev) {
         esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
         esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
     }
-    if (s_volume == 0) {
+    if (s_spk_vol_mtx) xSemaphoreGive(s_spk_vol_mtx);
+    if (percent == 0) {
         pa_set(false);
     }
 }
@@ -1920,7 +1935,6 @@ void orb_audio_play_set_stream_active(bool active)
         s_stream_had_audio = false;
         s_in_underrun      = false;
         orb_jbuf_ctrl_start_turn(&s_jbuf, orb_platform_uptime_ms());
-        atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
         atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
         s_duck_gain        = 1.0f;
         orb_voice_dsp_reset(&s_voice_dsp);
@@ -1928,13 +1942,13 @@ void orb_audio_play_set_stream_active(bool active)
         orb_jbuf_ctrl_stop(&s_jbuf);
         s_stream_had_audio = false;
         s_in_underrun      = false;
-        atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
         atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
         wake = (s_play_count > 0);
     }
     xSemaphoreGive(s_play_mtx);
     taskENTER_CRITICAL(&s_duck_spinlock);
     orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
+    atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
     taskEXIT_CRITICAL(&s_duck_spinlock);
     if (wake && s_play_wake_sem) {
         xSemaphoreGive(s_play_wake_sem);
@@ -1946,20 +1960,26 @@ void orb_audio_play_set_duck(bool duck)
     atomic_store_explicit(&s_server_duck_gain,
                           duck ? ORB_PREDUCK_SERVER_GAIN : 1.0f,
                           memory_order_relaxed);
+    taskENTER_CRITICAL(&s_duck_spinlock);
     if (duck) {
-        taskENTER_CRITICAL(&s_duck_spinlock);
         orb_preduck_ctrl_on_server_confirm(&s_preduck_ctrl);
-        taskEXIT_CRITICAL(&s_duck_spinlock);
         atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+    } else {
+        orb_preduck_ctrl_on_server_release(&s_preduck_ctrl);
+    }
+    taskEXIT_CRITICAL(&s_duck_spinlock);
+    if (duck) {
         atomic_fetch_add_explicit(&s_stat_srvduck_cnt, 1U, memory_order_relaxed);
     }
 }
 
 void orb_audio_play_set_local_preduck(bool active)
 {
+    taskENTER_CRITICAL(&s_duck_spinlock);
     atomic_store_explicit(&s_local_preduck_gain,
                           active ? ORB_PREDUCK_LOCAL_GAIN : 1.0f,
                           memory_order_relaxed);
+    taskEXIT_CRITICAL(&s_duck_spinlock);
 }
 
 bool orb_audio_play_is_ducked(void)
@@ -1974,14 +1994,17 @@ void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
     if (!out) return;
     memset(out, 0, sizeof(*out));
     out->pcm_rms_dbfs = -96.0f;
-    out->vol_pct      = s_volume;
 
+    /* Protect ES8311 I2C REG32 read against concurrent curve/volume updates (never nested with s_play_mtx) */
+    if (s_spk_vol_mtx) xSemaphoreTake(s_spk_vol_mtx, portMAX_DELAY);
+    out->vol_pct = s_volume;
     if (s_spk_ctrl_if && s_spk_ctrl_if->read_reg) {
         int rv = 0;
         if (s_spk_ctrl_if->read_reg(s_spk_ctrl_if, 0x32, 1, &rv, 1) == 0) {
             out->es8311_reg32 = (uint8_t)(rv & 0xFF);
         }
     }
+    if (s_spk_vol_mtx) xSemaphoreGive(s_spk_vol_mtx);
 
     if (!s_play_mtx) return;
     xSemaphoreTake(s_play_mtx, portMAX_DELAY);

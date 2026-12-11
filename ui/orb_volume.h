@@ -229,9 +229,17 @@ void orb_aec_post_init(orb_aec_post_t *st);
 
 /**
  * Notify post-filter that the linear AEC instance was recreated (e.g., divergence recovery):
- * re-enters cold-start protection (-18 dB clamp) while preserving learned noise floor & counters.
+ * re-enters cold-start protection (-18 dB clamp) and clears ref envelope/history while
+ * preserving learned noise floor & counters.
  */
 void orb_aec_post_notify_aec_reset(orb_aec_post_t *st);
+
+/**
+ * Clear transient envelope/hold/streak bits when reusing a warm persistent linear AEC
+ * instance across a WebSocket reconnect, while preserving learned noise floor, kappa1,
+ * kappa_low, cold-start convergence status, and cumulative diagnostic counters.
+ */
+void orb_aec_post_reset_transients(orb_aec_post_t *st);
 
 /**
  * Process one 512-sample (32 ms) block as 4 x 128-sample (8 ms) subblocks.
@@ -291,6 +299,13 @@ float orb_preduck_ctrl_step(orb_preduck_ctrl_t *ctrl,
 
 /** Notify controller that cloud `input.speech.started` confirmed barge-in (clears false streak). */
 void orb_preduck_ctrl_on_server_confirm(orb_preduck_ctrl_t *ctrl);
+
+/**
+ * Notify controller that cloud Tier-2 ducking was released during an ongoing playback turn
+ * (e.g., `no_response` / `speech.stopped` recovery) so subsequent barge-ins in the same turn
+ * can engage Tier-1 local pre-duck again.
+ */
+void orb_preduck_ctrl_on_server_release(orb_preduck_ctrl_t *ctrl);
 
 /** Clear active Tier-1/server confirmation on playback flush or stream end (does not count false). */
 void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl);

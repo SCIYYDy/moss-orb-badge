@@ -788,11 +788,87 @@ static void test_stage3_silence_coldstart_and_divergence(void)
     CHECK(post.cur_gain < 0.20f, "diverged far-only gain must clamp toward -18 dB (got %.3f)",
           (double)post.cur_gain);
 
-    /* Recovery notification re-enters cold-start cleanly while preserving diverge_count */
+    /* Recovery notification re-enters cold-start cleanly, clears ref env/hist, preserves diverge_count */
     orb_aec_post_notify_aec_reset(&post);
     CHECK(post.cold_start && !post.diverged && post.diverge_count == 1U,
           "aec reset re-enters cold-start while preserving diverge_count");
-    printf("[STAGE3] Silence passthrough + cold-start early exit + divergence recovery PASS\n");
+    CHECK(post.p_ref_env <= 1e-9f && post.ref_pwr_hist[0] == 0.0f && post.ref_pwr_hist[3] == 0.0f,
+          "aec reset must clear stale p_ref_env and ref_pwr_hist (got p_ref_env=%.3e)",
+          (double)post.p_ref_env);
+
+    /* 4. Suggestion 3: orb_aec_post_reset_transients clears transient holds while keeping learned trackers */
+    post.cold_start = false;
+    post.p_noise = 2.5e-6f;
+    post.kappa1 = 0.0021f;
+    post.p_low_noise = 5.0e-7f;
+    post.kappa_low = 0.0004f;
+    post.p_ref_env = 0.02f;
+    post.ref_pwr_hist[0] = 0.02f;
+    post.dtd_hold_subs = 25U;
+    post.tier1_streak = 12U;
+    post.diverge_subs = 18U;
+    post.cur_gain = 0.25f;
+    orb_aec_post_reset_transients(&post);
+    CHECK(!post.cold_start && post.p_ref_env <= 1e-9f && post.ref_pwr_hist[0] == 0.0f &&
+          post.dtd_hold_subs == 0U && post.tier1_streak == 0U && post.diverge_subs == 0U &&
+          fabsf(post.cur_gain - 1.0f) < 1e-4f,
+          "reset_transients clears envelope/hold/streak/gain and keeps cold_start=false");
+    CHECK(fabsf(post.p_noise - 2.5e-6f) < 1e-9f && fabsf(post.kappa1 - 0.0021f) < 1e-6f &&
+          fabsf(post.p_low_noise - 5.0e-7f) < 1e-9f && fabsf(post.kappa_low - 0.0004f) < 1e-6f &&
+          post.diverge_count == 1U,
+          "reset_transients preserves learned p_noise/kappa1/p_low_noise/kappa_low/diverge_count");
+
+    /* 5. Blocker 1 direct numerical reproduction: 1.0 s converged playback (-16.5 dBFS MIC3,
+     * ERLE = 25 dB) -> abrupt stop into -58 dBFS silence must NEVER false-trigger divergence,
+     * AND quiet/Tier-2-ducked echo near ambient floor must NEVER false-trigger divergence. */
+    orb_aec_post_init(&post);
+    uint32_t rng = 0x31415926U;
+    for (int b = 0; b < 32; b++) { /* 1.024 s converged playback */
+        for (int i = 0; i < 512; i++) {
+            double s = sin(2.0 * M_PI * 950.0 * (double)(b * 512 + i) / 16000.0);
+            ref[i] = clamp_i16(6950.0 * s);  /* -16.5 dBFS RMS */
+            mic[i] = clamp_i16(5200.0 * s + 41.0 * rng_gauss(&rng)); /* -19.0 dBFS */
+            lin[i] = clamp_i16(290.0 * s + 41.0 * rng_gauss(&rng));  /* ERLE ~25 dB */
+        }
+        orb_aec_post_process_512(&post, mic, ref, lin, out, true, 0.0f, &info);
+    }
+    CHECK(!post.cold_start && post.diverge_count == 0U,
+          "converged playback exited cold-start with 0 diverge");
+    int silent_blocks_to_exempt = -1;
+    for (int b = 0; b < 32; b++) { /* 1.024 s abrupt silence (-72 dBFS ref, -58 dBFS mic/lin) */
+        for (int i = 0; i < 512; i++) {
+            ref[i] = clamp_i16(8.0 * rng_gauss(&rng));
+            int16_t amb = clamp_i16(41.0 * rng_gauss(&rng));
+            mic[i] = amb;
+            lin[i] = amb;
+        }
+        orb_aec_post_process_512(&post, mic, ref, lin, out, false, 0.0f, &info);
+        CHECK(!info.diverged, "abrupt stop into silence must NEVER report diverged (block %d)", b);
+        if (silent_blocks_to_exempt < 0 && post.p_ref_env < 6.3095734e-6f) {
+            silent_blocks_to_exempt = b + 1;
+        }
+    }
+    CHECK(post.diverge_count == 0U, "abrupt stop must keep diverge_count == 0 (got %u)",
+          (unsigned)post.diverge_count);
+    CHECK(silent_blocks_to_exempt > 0 && silent_blocks_to_exempt <= 6,
+          "p_ref_env must decay to ref_silent (<-52 dBFS) within <= 192 ms (got %d blocks)",
+          silent_blocks_to_exempt);
+
+    /* Low-volume / Tier-2-ducked playback where mic echo is near noise floor (p_mic <= 16*p_noise) */
+    for (int b = 0; b < 20; b++) { /* 640 ms */
+        for (int i = 0; i < 512; i++) {
+            double s = sin(2.0 * M_PI * 1000.0 * (double)(b * 512 + i) / 16000.0);
+            ref[i] = clamp_i16(700.0 * s); /* ~-36 dBFS (> -38 dBFS) */
+            int16_t amb = clamp_i16(41.0 * rng_gauss(&rng));
+            mic[i] = clamp_i16(60.0 * s + (double)amb); /* ~-53 dBFS, near ambient floor */
+            lin[i] = amb; /* Perfect AEC, yet p_mic/p_lin < +8 dB physically */
+        }
+        orb_aec_post_process_512(&post, mic, ref, lin, out, true, 0.0f, &info);
+        CHECK(!info.diverged, "low-volume playback near noise floor must NOT false-trigger divergence");
+    }
+    CHECK(post.diverge_count == 0U, "low-volume playback must keep diverge_count == 0");
+
+    printf("[STAGE3] Silence passthrough + cold-start + divergence + abrupt-stop + warm-reuse PASS\n");
 }
 
 static void test_stage4_preduck_controller(void)
@@ -835,7 +911,16 @@ static void test_stage4_preduck_controller(void)
     g = orb_preduck_ctrl_step(&ctrl, true, false, false, 45800U, &trig, &fexp);
     CHECK(!fexp && fabsf(g - 1.0f) < 1e-4f && ctrl.false_count == 3U,
           "server confirmation yields to Tier-2 without incrementing false_count");
-    printf("[STAGE4] Pre-duck controller (650 ms timeout, 3x/15s +2dB/30s penalty, server confirm) PASS\n");
+
+    /* Blocker 3 regression: same-turn server_confirm -> server_release (e.g., no_response
+     * recovery during ongoing TTS) MUST re-enable Tier-1 local pre-duck (0.40f) cleanly! */
+    g = orb_preduck_ctrl_step(&ctrl, true, true, true, 46200U, &trig, &fexp);
+    CHECK(!trig && fabsf(g - 1.0f) < 1e-4f, "while server_confirmed=true, Tier-1 stays yielded");
+    orb_preduck_ctrl_on_server_release(&ctrl);
+    g = orb_preduck_ctrl_step(&ctrl, true, true, true, 46500U, &trig, &fexp);
+    CHECK(trig && !fexp && fabsf(g - 0.40f) < 1e-4f,
+          "after server_release in same playback turn, Tier-1 MUST re-trigger at 0.40f (-8 dB)");
+    printf("[STAGE4] Pre-duck controller (650 ms timeout, 3x/15s +2dB/30s, confirm/release) PASS\n");
 }
 
 /* ---- Full End-to-End Hammerstein Pipeline Runner ---- */
@@ -849,6 +934,7 @@ typedef struct {
     uint32_t gate_open_frames;
     uint32_t preduck_triggers;
     uint32_t dtd_triggers;
+    uint32_t diverge_resets;
     double dt_corr;
     double dt_open_latency_ms;
     double dt_first_syl_retention_pct;
@@ -974,6 +1060,13 @@ static void run_full_duplex_sim(double dac_gain_db, double alpha2, double alpha3
                                  block_has_play, boost_db, &pinfo);
         memcpy(post_all + base, post_512, sizeof(post_512));
 
+        /* Mirror orb_hal_audio.c divergence recovery faithfully (Blocker 1 anti-blindspot) */
+        if (pinfo.diverged) {
+            out->diverge_resets++;
+            sim_pbfdaf_init(&af);
+            orb_aec_post_notify_aec_reset(&post);
+        }
+
         /* Measure double-talk open latency to 0 dB (cur_gain >= 0.99) */
         if (near_speech && out->dt_open_latency_ms < 0.0 &&
             base + 512U > near_start && pinfo.cur_gain >= 0.99f) {
@@ -1039,18 +1132,19 @@ static void run_full_duplex_sim(double dac_gain_db, double alpha2, double alpha3
         out->uplink_peak_dbfs = 20.0 * log10(((double)ul_pk + 1e-6) / 32768.0);
     }
 
-    /* 4-second sliding-window GCC-PHAT PNR (for pure playback G1 checks) */
-    if (!near_speech && total_samples >= 128000U) {
+    /* 4-second sliding-window GCC-PHAT PNR against RAW original tts_downlink
+     * (Suggestion 1: aligns verbatim with poc05 EstimateAlignmentWindow reference stream) */
+    if (!near_speech && tts_downlink && total_samples >= 128000U) {
         double max_pnr = 0.0;
         for (size_t wstart = 64000U; wstart + 64000U <= ul_pos; wstart += 32000U) {
             /* Skip windows spanning the 2 s Turn-1/Turn-2 silent pause if far energy is low */
             double far_e = 0.0;
             for (size_t i = 0; i < 64000U; i++) {
-                double f = (double)downlink_all[wstart + i] / 32768.0;
+                double f = (double)tts_downlink[wstart + i] / 32768.0;
                 far_e += f * f;
             }
             if (far_e < 1.0) continue;
-            double pnr = compute_gcc_phat_pnr(uplink_all + wstart, downlink_all + wstart, 64000U);
+            double pnr = compute_gcc_phat_pnr(uplink_all + wstart, tts_downlink + wstart, 64000U);
             if (pnr > max_pnr) max_pnr = pnr;
         }
         out->max_gcc_pnr = max_pnr;
@@ -1117,15 +1211,15 @@ static void test_G1_pure_playback_and_legacy_comparison(void)
     printf("[G1-LEGACY] +6.0dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB\n",
            thd_old, leg.erle_turn1_db, leg.erle_turn2_db);
     printf("[G1-NOM   ] +1.5dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
-           "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR=%.2f, gate_open=%u, preduck_false=%u\n",
+           "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR(raw)=%.2f, gate_open=%u, preduck_false=%u, div=%u\n",
            thd_nom, nom.erle_turn1_db, nom.erle_turn2_db,
            nom.uplink_rms_dbfs, nom.uplink_peak_dbfs, nom.max_gcc_pnr,
-           nom.gate_open_frames, nom.preduck_triggers);
+           nom.gate_open_frames, nom.preduck_triggers, nom.diverge_resets);
     printf("[G1-STRESS] +1.5dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
-           "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR=%.2f, gate_open=%u, preduck_false=%u\n",
+           "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR(raw)=%.2f, gate_open=%u, preduck_false=%u, div=%u\n",
            thd_wst, wst.erle_turn1_db, wst.erle_turn2_db,
            wst.uplink_rms_dbfs, wst.uplink_peak_dbfs, wst.max_gcc_pnr,
-           wst.gate_open_frames, wst.preduck_triggers);
+           wst.gate_open_frames, wst.preduck_triggers, wst.diverge_resets);
 
     CHECK(leg.erle_turn1_db < 19.0, "Legacy 15%% THD baseline must reproduce <19 dB ERLE cap (got %.2f)",
           leg.erle_turn1_db);
@@ -1137,18 +1231,20 @@ static void test_G1_pure_playback_and_legacy_comparison(void)
     CHECK(nom.uplink_peak_dbfs <= -43.0,
           "G1 nominal pure-playback uplink peak must be <= -43.0 dBFS (got %.2f)", nom.uplink_peak_dbfs);
     CHECK(nom.max_gcc_pnr < 5.2,
-          "G1 nominal 4s GCC-PHAT PNR must be < 5.2 (got %.2f)", nom.max_gcc_pnr);
-    CHECK(nom.gate_open_frames == 0U && nom.preduck_triggers == 0U,
-          "G1 nominal 30s playback must have 0 gate false opens and 0 preduck false triggers");
+          "G1 nominal 4s GCC-PHAT PNR (raw TTS) must be < 5.2 (got %.2f)", nom.max_gcc_pnr);
+    CHECK(nom.gate_open_frames == 0U && nom.preduck_triggers == 0U && nom.diverge_resets == 0U,
+          "G1 nominal 30s playback must have 0 gate opens, 0 preducks, 0 diverge_resets (div=%u)",
+          nom.diverge_resets);
 
     CHECK(wst.uplink_rms_dbfs <= -54.0,
           "G1 4%% THD stress uplink RMS must be <= -54.0 dBFS (got %.2f)", wst.uplink_rms_dbfs);
     CHECK(wst.uplink_peak_dbfs <= -43.0,
           "G1 4%% THD stress uplink peak must be <= -43.0 dBFS (got %.2f)", wst.uplink_peak_dbfs);
     CHECK(wst.max_gcc_pnr < 5.2,
-          "G1 4%% THD stress 4s GCC-PHAT PNR must be < 5.2 (got %.2f)", wst.max_gcc_pnr);
-    CHECK(wst.gate_open_frames == 0U && wst.preduck_triggers == 0U,
-          "G1 4%% THD stress must have 0 gate false opens and 0 preduck false triggers");
+          "G1 4%% THD stress 4s GCC-PHAT PNR (raw TTS) must be < 5.2 (got %.2f)", wst.max_gcc_pnr);
+    CHECK(wst.gate_open_frames == 0U && wst.preduck_triggers == 0U && wst.diverge_resets == 0U,
+          "G1 4%% THD stress must have 0 gate opens, 0 preducks, 0 diverge_resets (div=%u)",
+          wst.diverge_resets);
 
     free(tts);
 }
@@ -1179,16 +1275,16 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
     CHECK(g2_19.dt_corr >= 0.80, "G2 (-38 dBFS, SER=-19 dB) corr must be >= 0.80 (got %.3f)", g2_19.dt_corr);
     CHECK(g2_19.dt_open_latency_ms >= 0.0 && g2_19.dt_open_latency_ms <= 64.0,
           "G2 (-38 dBFS, SER=-19 dB) open latency must be <= 64 ms (got %.1f ms)", g2_19.dt_open_latency_ms);
-    CHECK(g2_19.dt_first_syl_retention_pct >= 90.0,
-          "G2 (-38 dBFS, SER=-19 dB) first-syllable energy retention must be >= 90%% (got %.1f%%)",
-          g2_19.dt_first_syl_retention_pct);
+    CHECK(g2_19.dt_first_syl_retention_pct >= 90.0 && g2_19.diverge_resets == 0U,
+          "G2 (-38 dBFS, SER=-19 dB) first-syl >= 90%% & 0 diverge (got %.1f%%, div=%u)",
+          g2_19.dt_first_syl_retention_pct, g2_19.diverge_resets);
 
     CHECK(g2_20.dt_corr >= 0.80, "G2 (-38 dBFS, SER=-20 dB stress) corr must be >= 0.80 (got %.3f)", g2_20.dt_corr);
     CHECK(g2_20.dt_open_latency_ms >= 0.0 && g2_20.dt_open_latency_ms <= 64.0,
           "G2 (-38 dBFS, SER=-20 dB stress) open latency must be <= 64 ms (got %.1f ms)", g2_20.dt_open_latency_ms);
-    CHECK(g2_20.dt_first_syl_retention_pct >= 90.0,
-          "G2 (-38 dBFS, SER=-20 dB stress) first-syllable retention must be >= 90%% (got %.1f%%)",
-          g2_20.dt_first_syl_retention_pct);
+    CHECK(g2_20.dt_first_syl_retention_pct >= 90.0 && g2_20.diverge_resets == 0U,
+          "G2 (-38 dBFS, SER=-20 dB stress) first-syl >= 90%% & 0 diverge (got %.1f%%, div=%u)",
+          g2_20.dt_first_syl_retention_pct, g2_20.diverge_resets);
 
     /* G3: Normal double-talk at -34 / -30 / -26 dBFS (SER_in = -15 / -11 / -7 dB) */
     const double levels[3]   = { -34.0, -30.0, -26.0 };
@@ -1197,11 +1293,12 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
         gen_human_speech(near, dt_len, levels[k], 155.0 + 10.0 * k, 0xFACE2000U + (uint32_t)k, false, false);
         pipeline_metrics_t m;
         run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &m);
-        printf("[G3 %.0fdBFS SER=%.0fdB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms)\n",
+        printf("[G3 %.0fdBFS SER=%.0fdB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms), div=%u\n",
                levels[k], levels[k] - (-19.0), m.dt_corr, m.dt_open_latency_ms,
-               m.dt_first_syl_retention_pct, m.preduck_triggers, m.preduck_latency_ms);
-        CHECK(m.dt_corr >= min_corr[k],
-              "G3 (%.0f dBFS) corr must be >= %.2f (got %.3f)", levels[k], min_corr[k], m.dt_corr);
+               m.dt_first_syl_retention_pct, m.preduck_triggers, m.preduck_latency_ms, m.diverge_resets);
+        CHECK(m.dt_corr >= min_corr[k] && m.diverge_resets == 0U,
+              "G3 (%.0f dBFS) corr must be >= %.2f & 0 diverge (got %.3f, div=%u)",
+              levels[k], min_corr[k], m.dt_corr, m.diverge_resets);
         CHECK(m.preduck_triggers >= 1U && m.preduck_latency_ms >= 128.0 && m.preduck_latency_ms <= 192.0,
               "G3 (%.0f dBFS) Tier-1 pre-duck must engage in 128..192 ms (got %.1f ms, trig=%u)",
               levels[k], m.preduck_latency_ms, m.preduck_triggers);
@@ -1216,9 +1313,10 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
     }
     pipeline_metrics_t knock;
     run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, near, dt_start, 800U, NULL, -58.0, true, &knock);
-    printf("[G3-KNOCK 50ms] preduck_triggers=%u (must be 0)\n", knock.preduck_triggers);
-    CHECK(knock.preduck_triggers == 0U,
-          "G3 <80 ms desk knock transient must trigger 0 pre-ducks (got %u)", knock.preduck_triggers);
+    printf("[G3-KNOCK 50ms] preduck_triggers=%u (must be 0), div=%u\n", knock.preduck_triggers, knock.diverge_resets);
+    CHECK(knock.preduck_triggers == 0U && knock.diverge_resets == 0U,
+          "G3 <80 ms desk knock transient must trigger 0 pre-ducks & 0 diverge (got pd=%u, div=%u)",
+          knock.preduck_triggers, knock.diverge_resets);
 
     free(tts);
     free(near);
@@ -1319,9 +1417,11 @@ static void test_G5_distant_office_colleague_rejection(void)
         CHECK(sil.gate_open_frames == 0U && sil.uplink_rms_dbfs <= -45.0,
               "G5 colleague %.0f dBFS in silence must have 0%% gate opens and <= -45 dBFS (open=%u, rms=%.2f)",
               coll_levels[k], sil.gate_open_frames, sil.uplink_rms_dbfs);
-        CHECK(play.gate_open_frames == 0U && play.uplink_rms_dbfs <= -45.0 && play.preduck_triggers == 0U,
-              "G5 colleague %.0f dBFS in playback must have 0%% gate opens, <= -45 dBFS, 0 preduck (open=%u, rms=%.2f, pd=%u)",
-              coll_levels[k], play.gate_open_frames, play.uplink_rms_dbfs, play.preduck_triggers);
+        CHECK(play.gate_open_frames == 0U && play.uplink_rms_dbfs <= -45.0 &&
+              play.preduck_triggers == 0U && play.diverge_resets == 0U,
+              "G5 colleague %.0f dBFS in playback must have 0%% gate opens, <= -45 dBFS, 0 preduck, 0 diverge (open=%u, rms=%.2f, pd=%u, div=%u)",
+              coll_levels[k], play.gate_open_frames, play.uplink_rms_dbfs,
+              play.preduck_triggers, play.diverge_resets);
     }
 
     free(tts);
@@ -1356,11 +1456,68 @@ static void test_G6_close_talk_non_clipping(void)
     free(pcm);
 }
 
+static void test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt(void)
+{
+    /*
+     * Adversarial Blocker 1 regression:
+     * Sweep 10 truncation phases across the 280 ms (4480-sample) syllable cycle, explicitly
+     * cutting playback mid-vowel peak (simulating utterance-end or `response.audio.stop` flush),
+     * followed by a 450 ms silent pause and immediate Turn-2 playback + -34 dBFS double-talk.
+     * Every single phase MUST incur 0 false divergence resets (preserving persistent AEC weights
+     * without re-entering cold-start) AND keep Turn-2 immediate double-talk fast (<= 64 ms, r >= 0.88).
+     */
+    const size_t total     = 8U * 16000U; /* 8.0 s */
+    const size_t base_cut  = 4U * 16000U; /* ~4.0 s converged Turn-1 */
+    const size_t pause_len = 7200U;       /* 450 ms (> 304 ms diverge threshold!) */
+    const size_t dt_len    = 2U * 16000U; /* 2.0 s immediate Turn-2 double-talk */
+
+    int16_t *tts  = (int16_t *)calloc(total, sizeof(int16_t));
+    int16_t *near = (int16_t *)calloc(dt_len, sizeof(int16_t));
+    gen_human_speech(near, dt_len, -34.0, 155.0, 0xABCD1234U, false, false);
+
+    uint32_t total_false_div = 0U;
+    double worst_lat = 0.0;
+    double worst_corr = 1.0;
+
+    for (size_t ph = 0; ph < 10U; ph++) {
+        memset(tts, 0, total * sizeof(int16_t));
+        /* Offset Turn-1 length across 10 phases of the 4480-sample syllable (0, 448, ..., 4032) */
+        size_t t1_len = base_cut + ph * 448U;
+        size_t t2_start = t1_len + pause_len;
+        size_t t2_len   = total - t2_start;
+
+        gen_human_speech(tts, t1_len, -20.0, 205.0, 0xCAFE7000U + (uint32_t)ph, true, false);
+        gen_human_speech(tts + t2_start, t2_len, -20.0, 198.0, 0xCAFE8000U + (uint32_t)ph, true, false);
+
+        /* Start -34 dBFS double-talk 96 ms into Turn-2 (would be killed if cold-start re-entered!) */
+        size_t dt_start = t2_start + 1536U;
+        pipeline_metrics_t m;
+        run_full_duplex_sim(1.5, 0.030, 0.056, -19.0, tts, total, near, dt_start, dt_len,
+                            NULL, -58.0, true, &m);
+        total_false_div += m.diverge_resets;
+        if (m.dt_open_latency_ms > worst_lat) worst_lat = m.dt_open_latency_ms;
+        if (m.dt_corr < worst_corr) worst_corr = m.dt_corr;
+
+        CHECK(m.diverge_resets == 0U,
+              "Blocker1 phase=%u (cut=%u) abrupt stop + 450 ms pause must have 0 diverge_resets (got %u)",
+              (unsigned)ph, (unsigned)(t1_len % 4480U), m.diverge_resets);
+        CHECK(m.dt_open_latency_ms >= 0.0 && m.dt_open_latency_ms <= 64.0 && m.dt_corr >= 0.88,
+              "Blocker1 phase=%u Turn-2 immediate DT must open <= 64 ms with r >= 0.88 (got %.1f ms, r=%.3f)",
+              (unsigned)ph, m.dt_open_latency_ms, m.dt_corr);
+    }
+
+    printf("[BLOCKER1-PHASE-SWEEP 10/10] total_diverge_resets=%u, worst_Turn2_DT_lat=%.1f ms, worst_r=%.3f\n",
+           total_false_div, worst_lat, worst_corr);
+    free(tts);
+    free(near);
+}
+
 int main(void)
 {
     test_stage2_m12_combiner();
     test_stage3_silence_coldstart_and_divergence();
     test_stage4_preduck_controller();
+    test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt();
     test_G1_pure_playback_and_legacy_comparison();
     test_G2_G3_double_talk_and_desk_knock();
     test_G4_soft_sentence_tail_anti_S02();
