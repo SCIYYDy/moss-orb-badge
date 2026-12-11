@@ -35,9 +35,9 @@
   - 范围 `0..100`（步进 `10`，`0` 为静音），默认 `70`，持久化于 KV 键 `"aud_vol"`（圆弧拖动期间仅实时调音不写 NVS，松手或离开页面时防抖落盘），在 `orb_ui_init()` 阶段优先加载并下发至 `orb_audio_play_set_volume()`，覆盖全部扬声器输出路径（MOSS 语音、会议、挂画、沙漏及 UI 提示音）。恢复出厂设置时自动清除 `"aud_vol"` 并恢复默认 `70`。
   - **两级无削波响度链路（基于实板 MOSS 下行电平与小腔体喇叭上限标定）**：
     - 实测 MOSS 下行语音电平均值 RMS 约 `-25.1 dBFS`（峰值 `-6.0` 至 `-13.0 dBFS`）；由 Waveshare 官方原理图（`ESP32-S3-Touch-AMOLED-1.75.pdf`）核实硬件链路为：`ES8311`（`AVDD = A3V3 = 3.3 V`，差分满幅约 `1.0–1.8 Vrms`，仅通过 `DAC_REG32` 调节 `-95.5..+32.0 dB`）→ `R26 = R28 = 150 kΩ` → `NS4150B`（`VDD = VCC3V3 = 3.3 V`，BTL 差分增益 `A_VD = 240 kΩ / 150 kΩ = 1.6 V/V = +4.08 dB`，8 Ω 负载不削波正弦上限约 `0.32–0.54 W`）→ `1511` 8 Ω 小腔体喇叭（额定 `0.7–1.0 W`，谐振频率约 `750–950 Hz`）。
-    - **软件前级（Voice EQ + 4:1 DRC + C¹ 软限幅）**：语音流经二阶 Butterworth 高通滤波（`350 Hz, Q=0.7071`，切掉 1511 小喇叭发不出来、只引发腔体嗡嗡声的 `<350 Hz` 低频能量）→ 临场感峰值均衡（`+5.0 dB @ 2500 Hz, Q=0.8`，增强 `1.5–4 kHz` 人声明晰度）→ 快起慢放 `4:1` 语音压缩器（`+16.0 dB` 补偿、`-18 dBFS` 阈值、`-46 dBFS` 底噪门限，将活跃语音 RMS 从 `-25 dBFS` 推升至约 **`-12 dBFS`**）→ 与提示音混音并经 C¹ 平滑软限幅器（`-8.5 dBFS` / `12288` 以下纯线性，以上按 `K + H·d/(H+d)` 渐近压缩并严格封顶于 `-6.02 dBFS` / `16384`），彻底杜绝 ES8311 数字调制器削波。
-    - **ES8311 DAC 曲线**：因 `NS4150B VDD = 3.3 V == ES8311 AVDD = 3.3 V`（`hw_gain = 0 dB`），安装 `{0: -96.0 dB, 10: -22.8 dB, 100: +6.0 dB}` 映射表，使 ES8311 `DAC_REG32` 覆盖 `-22.8 dB`（10%，`0x91`）、`-3.6 dB`（默认 70%，`0xB8`）至 **`+6.0 dB`**（100%，`0xCB`），每 10% 步进精确 `+3.20 dB`；在 100% 时后级 RMS 达约 `-6 dBFS`（连续语音电功率由早先 ~30 mW 提至 ~80–135 mW）、峰值柔和触及 `0.0 dBFS` 满幅，兼顾小腔体喇叭去嗡声与 `MIC3` 线性 AEC 参考质量；`0%` 时硬件静音并保持 PA `GPIO46` 关断，同时 `audio_play_task` 只要播放环/提示音非空就持续按 20 ms 节拍排空并推进 `played_samples`。
-  - **播放抖动缓冲（Jitter Buffer）**：`orb_hal_audio.c` 在每轮语音起播（`audio.started`）预缓冲 `260 ms`（`audio.done` 提前到达时短回复立即起播），播放中若遇真实断流则柔和淡出并重缓冲 `220 ms`（最久等待 `1.5 s` 兜底）；缓冲期间不推进 `played_samples`、喇叭输出静音，保持字幕对齐与硬件 AEC 参考完全精确。
+    - **软件前级（Voice EQ + 4:1 DRC + C¹ 软限幅）**：语音流经 **4 阶 450 Hz Butterworth 高通滤波**（两级级联 2 阶 BW2 biquad，`Q=0.7071`，`-24 dB/oct`，彻底削减 `<450 Hz` 1511 喇叭大冲程非线性失真并为 `90–350 Hz` 低频双讲检测留出 `>20–35 dB` 无回声频窗）→ 临场感峰值均衡（`+3.5 dB @ 2500 Hz, Q=0.8`）→ 快起慢放 `4:1` 语音压缩器（`+13.5 dB` 补偿、`-18 dBFS` 阈值、`-46 dBFS` 底噪门限）→ 与提示音混音并经 C¹ 平滑软限幅器（`-8.5 dBFS` / `12288` 以下纯线性，严格封顶于 `-6.02 dBFS` / `16384`）。
+    - **ES8311 双模式 DAC 曲线**：因 `NS4150B VDD = 3.3 V == ES8311 AVDD = 3.3 V`（`hw_gain = 0 dB`），非双工模式安装 `{0: -96.0, 10: -22.8, 100: +6.0}`（100% 达 `+6.0 dB / 0xCB`）；**MOSS 全双工 AEC 激活期自动切至线性化曲线 `{0: -96.0, 10: -22.8, 70: -3.6, 100: +1.5}`**（70% 维持 `-3.6 dB / 0xB8`，100% 收敛至 `+1.5 dB / 0xC2`，使 1511 喇叭保持 `<2.5%` 线性 THD），退出 AEC 自动切回非双工曲线并重新应用当前音量；同时全双工期间 PA 空闲自动关断延长至 **`3000 ms`**（非双工维持 `200 ms`），消除句间 PA 开关瞬态。
+  - **自适应播放抖动缓冲（Jitter Buffer，`orb_jbuf_ctrl_t`）**：`orb_hal_audio.c` 在每轮语音起播（`audio.started`）预缓冲 `95 ms`（单块 100 ms 即起播），播放中若遇真实断流则柔和淡出并自适应抬升至 `160 ms → 180 ms`（最久等待 `1.5 s` 兜底，下一轮复位 `95 ms`）；缓冲期间不推进 `played_samples`、喇叭输出静音，保持字幕对齐与硬件 AEC 参考完全精确。
   - **调音预览音**：在设置「音量」页拖动圆弧跨档（`≥ 120 ms` 节流）或点按 `-`/`+` 调整至 `> 0` 档位时都会触发短促 `"da"` 预览音（即使「提示音」开关已关，仍播放预览音）。
 
 ---
@@ -246,4 +246,22 @@ MOSS Live 采用**持续上行、服务端判停与打断**的全双工架构：
 - **语音打断仅由服务端 `response.audio.stop` 停播**（本条限定为**语音打断**）：收到 `input.speech.started` 时播放继续，仅在外圈叠加随麦克风音量起伏的细微青绿「在听」光环；若随后收到 `input.speech.stopped` 而无 `response.audio.stop`（拒识），光环 360 ms 平滑淡出、MOSS 继续说完，且该被拒识 `turn` 的尾包 `input.transcript.done`（即便跨越 `SPEAKING → READY` 边界才到达）不会覆盖字幕、`pending_user_text` 或误武装 10 秒看门狗；仅收到 `response.audio.stop` 才立即调用 `orb_audio_play_flush()`、经单一有界 PSRAM 回执队列有序回传 `playback.chunk.completed` 与 `playback.stopped`、切换至听的状态并触发 `orb_feedback`。
 - **点按人脸打断为本地立即停播**：区别于上述语音打断规则，用户在 `SPEAKING` 状态主动点按屏幕人脸属于显式本地中断手势，工作线程立即调用 `orb_audio_play_flush()` 停播，经同一条单一有界回执队列（`ack_q`，无栈上大数组）按序发送已完成分块的 `playback.chunk.completed` 与 `playback.stopped(played_audio_ms)`，切回 `LISTENING` 且持续保持上行麦克风流。
 - **断线代次清理与单一 WebSocket 发送线程**：任意建连/断线终止均经 `ORB_WS_EVT_CLOSED` 通知状态机并递增连接代次 `conn_gen`，立即停播并清空下行暂存环、分块队列、待发回执、字幕与看门狗；ESP32-S3 端 `orb_net_ws.c` 将 PCM 上行与控制回执统一入队，由单一 `orb_ws_tx` 任务串行发送，消除回调与发送路径之间的锁反序。
-- **上行非阻塞调度**：`orb_moss_live.c` 上行环由 16 KB 扩至 **32 KB PSRAM**（1.0 s），取消每轮 4 帧发送上限（扩至 32 帧全量排空），在工作线程每轮下行处理（`drain_downlink_stage` / 有界回执排空 `drain_ack_queue`）**前后各排空一次上行**，轮询间隔由 16 ms 收紧至 10 ms；同时 `svc_live.c` 收窄 `live->mu` 锁域（不持锁执行回调与发送），实测所有 SPEAKING 期间上行丢字节数为 **0 B**。
+- **上行非阻塞调度**：`orb_moss_live.c` 上行环由 16 KB 扩至 **64 KB PSRAM**（2.0 s），取消每轮 4 帧发送上限（扩至 32 帧全量排空），在工作线程每轮下行处理（`drain_downlink_stage` / 有界回执排空 `drain_ack_queue`）**前后各排空一次上行**，轮询间隔由 16 ms 收紧至 10 ms；同时 `svc_live.c` 收窄 `live->mu` 锁域（不持锁执行回调与发送），实测所有 SPEAKING 期间上行丢字节数为 **0 B**。
+
+---
+
+## 8. 1.75C MOSS 全双工六级双讲打断融合架构（v2）
+
+为根治实桌 100% 音量下小喇叭非线性失真、黑盒 `AFE_TYPE_FD` `NLP_AGGR` 吞噬低 SER 双讲人声、无保持 3:1 扩展器自拆 `S02` 与 `B_jaec` 误锁等叠加问题，`enable_aec == true` 路径采用六级解耦融合管线（**`enable_aec == false` 会议/挂画录音继续完全隔离保留原 `AFE_TYPE_VC + WebRTC NS + WebRTC VAD` 路径不变**）：
+
+1. **Stage 1（双工播音线性化与 PA 长保持）**：全双工 AEC 激活期切至 ES8311 线性化曲线（`70% -> -3.6 dB / 0xB8`，`100% -> +1.5 dB / 0xC2`）、下行 DSP 升级为 **4 阶 450 Hz Butterworth HPF** + `2.5 kHz +3.5 dB` Peaking EQ + `+13.5 dB` 4:1 DRC，并将全双工期 PA 空闲关断延长至 `3000 ms`。
+2. **Stage 2（ES7210 模拟前端重平衡与双麦 LTI 同相合成）**：`MIC1/MIC2 = 24.0 dB`、`MIC3_REF = 27.0 dB`、`MIC4 = 0.0 dB`；前 8 个有效 32 ms 块（RMS `> -50 dBFS`）计算零延迟互相关 $\rho_{12}$，`rho_12 >= +0.55` 时启用严格 LTI 均值 `(MIC1+MIC2+1)>>1`，否则自动回退单麦 `MIC1` 并输出警告，同时统计 `clip_m1/m2/m3`（`|x| >= 32700`）。
+3. **Stage 3（直调 `esp_aec.h` 常驻纯线性 FP32 AEC + 双路预 NLP DTD + G.168 CNG）**：
+   - 绕过黑盒 `AFE_TYPE_FD` 与 `aec_nlp_process()`，直接调用 `aec_create_from_config(AEC_MODE_FD_HIGH_PERF, flen=4, SPIRAM)` 与 `aec_linear_process()`，3 × 512-sample 工作缓冲采用 `heap_caps_aligned_alloc(16, ..., MALLOC_CAP_INTERNAL)` 严格 16 字节对齐（3 KB 内部 SRAM）；
+   - 实例跨 WS 重连常驻，仅离开 MOSS（`orb_audio_aec_release()`）、切入非 AEC 录音或发散重置时释放/重建；内置冷启动保护（1500 ms 活跃播音或 `ERLE_lin >= 12 dB` 连续 160 ms 提前退出，期间 `-18 dB` 压制）与发散保护（纯远端 `ERLE_lin < 8 dB` 连续 `> 300 ms` 触发重建并记 `aec_diverge++`）；
+   - `orb_aec_post_t`（`ui/orb_volume.{h,c}`）按 4×128 样本（8 ms）子块运行 **A 路（相干线性残差超额）+ B 路（90–350 Hz 2 阶带通低频基音带）**预 NLP 双讲检测：纯静默豁免直通；双讲 `4 ms` 无损释放至 `1.0f` 并保持 `280 ms`；纯播音收敛态压至 `-12 dB (0.25f)`（冷启动/发散态 `-18 dB / 0.125f`）并混入功率匹配 G.168 一阶粉红 TPDF 舒适噪声（`-60..-56 dBFS`），压低 GCC-PHAT `PNR < 5.2` 避免锁死 `B_jaec`。
+4. **Stage 4（两级播音压低）**：`render_mixed_frame()` 无锁组合 `fminf(s_local_preduck_gain, s_server_duck_gain)`：
+   - **Tier-1 本地相干预压低**：连续 16 子块（128 ms）强双讲约 30 ms 平滑压至 `0.40f (-8.0 dB)`，`650 ms` 无云端确认且本地双讲结束后 180 ms 恢复并计 `dtd_false++`；15 s 内 3 次无确认自动抬高 Tier-1 门限 `+2.0 dB` 持续 30 s；
+   - **Tier-2 云端确认深度压低**：收到 `input.speech.started` 调用 `orb_audio_play_set_duck(true)` 同步确认云端介入并压至 `0.20f (-14.0 dB)`，复用全部 P0-4 恢复路径。
+5. **Stage 5（语句级 `360 ms` 保持恒增益上行电平器）**：彻底废除逐样本 3:1 扩展器，改为 20 ms 真 RMS 施密特门控（`-39.5 dBFS` 2 帧开门 / `-36.0 dBFS` 单帧快开 / `-42.5 dBFS` 关门 / `18` 帧 `360 ms` 恒增益保持 / `+12.5 dB` 线性增益 / `10 ms` 爬升 / `180 ms` 回落 / C¹ 软限幅 `<= 29204`），并接收 `dtd_near_active` 实现双讲零吞字。
+6. **Stage 6（`[MOSS_DIAG:5s]` 观测埋点）**：新增 `clip_m1/m2/m3`、`m12(sum|single,rho)`、`erle_lin`、`dtd(trig/false)`、`preduck/srvduck`、`aec_diverge`。

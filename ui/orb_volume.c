@@ -102,36 +102,45 @@ int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample)
         return orb_volume_boost_voice_sample(sample);
     }
 
-    /* 1. 2nd-order Butterworth HPF @ 350 Hz (fs=16 kHz, Q=0.7071): cuts sub-350 Hz buzz */
-    static const float k_hpf_b0 =  0.9073752f;
-    static const float k_hpf_b1 = -1.8147504f;
-    static const float k_hpf_b2 =  0.9073752f;
-    static const float k_hpf_a1 = -1.8061527f;
-    static const float k_hpf_a2 =  0.8233481f;
+    /*
+     * 1. 4th-order Butterworth HPF @ 450 Hz (two cascaded 2nd-order BW2 biquads,
+     *    fs=16 kHz, Q=0.7071): -24 dB/oct cuts sub-450 Hz 1511 excursion/THD and
+     *    opens a >20-35 dB echo-free 90-350 Hz window for Stage 3 low-band DTD.
+     */
+    static const float k_hpf_b0 =  0.8825112f;
+    static const float k_hpf_b1 = -1.7650224f;
+    static const float k_hpf_b2 =  0.8825112f;
+    static const float k_hpf_a1 = -1.7511708f;
+    static const float k_hpf_a2 =  0.7788740f;
 
-    /* 2. 2nd-order Peaking Presence EQ @ 2500 Hz (+5.0 dB, Q=0.8, fs=16 kHz) */
-    static const float k_pk_b0  =  1.2182438f;
-    static const float k_pk_b1  = -0.7995563f;
-    static const float k_pk_b2  =  0.2209194f;
-    static const float k_pk_a1  = -0.7995563f;
-    static const float k_pk_a2  =  0.4391633f;
+    /* 2. 2nd-order Peaking Presence EQ @ 2500 Hz (+3.5 dB, Q=0.8, fs=16 kHz) */
+    static const float k_pk_b0  =  1.1479612f;
+    static const float k_pk_b1  = -0.7798347f;
+    static const float k_pk_b2  =  0.2557042f;
+    static const float k_pk_a1  = -0.7798347f;
+    static const float k_pk_a2  =  0.4036654f;
 
-    /* 3. Fast-attack (4 ms) / smooth-release (100 ms) 4:1 speech DRC */
+    /* 3. Fast-attack (4 ms) / smooth-release (100 ms) 4:1 speech DRC (+13.5 dB makeup) */
     static const float k_env_att     = 0.9844964f; /* exp(-1 / (0.004 * 16000)) */
     static const float k_env_rel     = 0.9993752f; /* exp(-1 / (0.100 * 16000)) */
     static const float k_drc_thresh  = 4125.0f;    /* -18.0 dBFS peak envelope */
     static const float k_noise_floor = 164.0f;     /* -46.0 dBFS silence gate */
-    static const float k_makeup      = 6.3095734f; /* +16.0 dB */
-    static const float k_inv_makeup  = 0.1584893f; /* 1 / k_makeup */
+    static const float k_makeup      = 4.7315126f; /* +13.5 dB */
 
     float xf = (float)sample;
-    float yh = k_hpf_b0 * xf + dsp->hpf_z1;
-    dsp->hpf_z1 = k_hpf_b1 * xf - k_hpf_a1 * yh + dsp->hpf_z2;
-    dsp->hpf_z2 = k_hpf_b2 * xf - k_hpf_a2 * yh;
+    /* Cascaded HPF stage 1 */
+    float yh1 = k_hpf_b0 * xf + dsp->hpf1_z1;
+    dsp->hpf1_z1 = k_hpf_b1 * xf - k_hpf_a1 * yh1 + dsp->hpf1_z2;
+    dsp->hpf1_z2 = k_hpf_b2 * xf - k_hpf_a2 * yh1;
 
-    float yp = k_pk_b0 * yh + dsp->pk_z1;
-    dsp->pk_z1 = k_pk_b1 * yh - k_pk_a1 * yp + dsp->pk_z2;
-    dsp->pk_z2 = k_pk_b2 * yh - k_pk_a2 * yp;
+    /* Cascaded HPF stage 2 (independent z1/z2 state) */
+    float yh2 = k_hpf_b0 * yh1 + dsp->hpf2_z1;
+    dsp->hpf2_z1 = k_hpf_b1 * yh1 - k_hpf_a1 * yh2 + dsp->hpf2_z2;
+    dsp->hpf2_z2 = k_hpf_b2 * yh1 - k_hpf_a2 * yh2;
+
+    float yp = k_pk_b0 * yh2 + dsp->pk_z1;
+    dsp->pk_z1 = k_pk_b1 * yh2 - k_pk_a1 * yp + dsp->pk_z2;
+    dsp->pk_z2 = k_pk_b2 * yh2 - k_pk_a2 * yp;
 
     float ax = (yp < 0.0f) ? -yp : yp;
     float env = dsp->env;
@@ -149,7 +158,6 @@ int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample)
         /* Smoothly taper makeup toward unity in silence to avoid lifting noise floor */
         float t = env / k_noise_floor;
         gain = 1.0f + (k_makeup - 1.0f) * t;
-        (void)k_inv_makeup;
     } else {
         gain = k_makeup;
     }
@@ -230,12 +238,597 @@ void orb_jbuf_ctrl_on_underrun(orb_jbuf_ctrl_t *jb, uint32_t now_ms)
     jb->enter_ms = now_ms;
 }
 
-/* ---- P1-1: AEC-Safe Post-AFE Uplink Speech Calibration + Soft Limiter ---- */
+/* ---- Stage 2: Dual-Mic LTI Polarity-Checked In-Phase Combiner (16 kHz) ---- */
+
+void orb_m12_combiner_reset(orb_m12_combiner_t *c)
+{
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+}
+
+bool orb_m12_combiner_process(orb_m12_combiner_t *c, const int16_t *mic1, const int16_t *mic2,
+                              int16_t *out, size_t samples, bool *just_decided)
+{
+    if (just_decided) *just_decided = false;
+    if (!mic1 || !out || samples == 0U) return false;
+    if (!c || !mic2) {
+        if (out != mic1) {
+            memcpy(out, mic1, samples * sizeof(int16_t));
+        }
+        return false;
+    }
+
+    if (!c->decided) {
+        static const double k_inv_sq = 1.0 / (32768.0 * 32768.0);
+        double s00 = 0.0, s22 = 0.0, s02 = 0.0;
+        for (size_t i = 0; i < samples; i++) {
+            double v0 = (double)mic1[i];
+            double v2 = (double)mic2[i];
+            s00 += v0 * v0;
+            s22 += v2 * v2;
+            s02 += v0 * v2;
+        }
+        double p0 = (s00 * k_inv_sq) / (double)samples;
+        double p2 = (s22 * k_inv_sq) / (double)samples;
+        if (p0 > (double)ORB_M12_MIN_RMS_PWR || p2 > (double)ORB_M12_MIN_RMS_PWR) {
+            c->sum_00 += s00;
+            c->sum_22 += s22;
+            c->sum_02 += s02;
+            c->valid_blocks++;
+            if (c->valid_blocks >= ORB_M12_CALIB_BLOCKS) {
+                double denom = sqrt(c->sum_00 * c->sum_22);
+                c->rho_12  = (denom > 1e-12) ? (float)(c->sum_02 / denom) : 0.0f;
+                c->use_sum = (c->rho_12 >= ORB_M12_RHO_THRESHOLD);
+                c->decided = true;
+                if (just_decided) *just_decided = true;
+            }
+        }
+    }
+
+    if (c->decided && c->use_sum) {
+        for (size_t i = 0; i < samples; i++) {
+            out[i] = (int16_t)(((int32_t)mic1[i] + (int32_t)mic2[i] + 1) >> 1);
+        }
+        return true;
+    }
+
+    if (out != mic1) {
+        memcpy(out, mic1, samples * sizeof(int16_t));
+    }
+    return false;
+}
+
+/* ---- Stage 3: Dual-Path Pre-NLP Coherent Post-Filter + G.168 Pink TPDF CNG ---- */
+
+static inline uint32_t xorshift32_next(uint32_t *state)
+{
+    uint32_t x = *state;
+    if (x == 0U) x = 0x2468ACE1U;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *state = x;
+    return x;
+}
+
+static inline int16_t clamp_round_i16(float y)
+{
+    if (y >= 32767.0f) return 32767;
+    if (y <= -32768.0f) return -32768;
+    return (int16_t)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
+}
+
+void orb_aec_post_init(orb_aec_post_t *st)
+{
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->p_ref_env   = 1e-10f;
+    st->p_noise     = 1.0e-6f;       /* -60.0 dBFS initial broadband noise floor */
+    st->kappa1      = 0.00630957f;   /* -22.0 dB initial linear residual coupling */
+    st->p_low_noise = 3.9810717e-7f; /* -64.0 dBFS initial low-band noise floor */
+    st->kappa_low   = 1.5848932e-3f; /* -28.0 dB initial low-band far-end leakage */
+    st->cold_start  = true;
+    st->cur_gain    = 1.0f;
+    st->prng_state  = 0x2468ACE1U;
+}
+
+void orb_aec_post_notify_aec_reset(orb_aec_post_t *st)
+{
+    if (!st) return;
+    /* Re-enter cold-start -18 dB clamp while keeping learned ambient noise floor & counters */
+    st->cold_start          = true;
+    st->cold_active_subs    = 0U;
+    st->cold_good_erle_subs = 0U;
+    st->diverge_subs        = 0U;
+    st->diverged            = false;
+    st->prev_dtd_active     = false;
+    st->dtd_hold_subs       = 0U;
+    st->tier1_streak        = 0U;
+    st->kappa1              = 0.00630957f;   /* -22.0 dB */
+    st->kappa_low           = 1.5848932e-3f; /* -28.0 dB */
+    st->bp_z1               = 0.0f;
+    st->bp_z2               = 0.0f;
+    st->lp_z1               = 0.0f;
+    st->lp_z2               = 0.0f;
+    st->cur_gain            = ORB_AEC_POST_FAR_FLOOR_COLD;
+}
+
+void orb_aec_post_process_512(orb_aec_post_t *st,
+                              const int16_t *mic_512,
+                              const int16_t *ref_512,
+                              const int16_t *lin_512,
+                              int16_t *out_512,
+                              bool playback_active,
+                              float tier1_thresh_boost_db,
+                              orb_aec_post_info_t *out_info)
+{
+    if (!lin_512 || !out_512) return;
+    if (!st || !mic_512 || !ref_512) {
+        if (out_512 != lin_512) {
+            memcpy(out_512, lin_512, ORB_AEC_POST_BLOCK_SAMPLES * sizeof(int16_t));
+        }
+        if (out_info) memset(out_info, 0, sizeof(*out_info));
+        return;
+    }
+
+    /*
+     * 90-350 Hz low-band bandpass filter (BW2 HPF @ 90 Hz + BW2 LPF @ 350 Hz, fs=16 kHz):
+     *   - Exact 0 dB passband across male/female vocal F0 (120-260 Hz)
+     *   - -12 dB/oct upper stopband cleanly rejects 600-3000 Hz loudspeaker F1/F2 formants
+     */
+    static const float k_hp90_b0 =  0.9753184f;
+    static const float k_hp90_b1 = -1.9506368f;
+    static const float k_hp90_b2 =  0.9753184f;
+    static const float k_hp90_a1 = -1.9500275f;
+    static const float k_hp90_a2 =  0.9512461f;
+
+    static const float k_lp350_b0 =  0.00429879f;
+    static const float k_lp350_b1 =  0.00859759f;
+    static const float k_lp350_b2 =  0.00429879f;
+    static const float k_lp350_a1 = -1.8061533f;
+    static const float k_lp350_a2 =  0.8233485f;
+
+    static const float k_inv_32768    = 1.0f / 32768.0f;
+    static const float k_inv_128      = 1.0f / (float)ORB_AEC_POST_SUBBLOCK_SAMPLES;
+    static const float k_ref_silent   = 6.3095734e-6f; /* -52.0 dBFS */
+    static const float k_ref_noise_tr = 3.1622777e-6f; /* -55.0 dBFS */
+    static const float k_ref_far_min  = 6.3095734e-5f; /* -42.0 dBFS */
+    static const float k_ref_div_min  = 1.5848932e-4f; /* -38.0 dBFS */
+    static const float k_noise_min    = 1.5848932e-7f; /* -68.0 dBFS */
+    static const float k_noise_max    = 1.0e-5f;       /* -50.0 dBFS */
+    static const float k_lnoise_min   = 3.9810717e-8f; /* -74.0 dBFS */
+    static const float k_lnoise_max   = 6.3095734e-6f; /* -52.0 dBFS */
+    static const float k_k1_min       = 7.9432823e-4f; /* -31.0 dB */
+    static const float k_k1_max       = 1.9952623e-2f; /* -17.0 dB */
+    static const float k_klow_min     = 1.5848932e-5f; /* -48.0 dB */
+    static const float k_klow_max     = 6.3095734e-3f; /* -22.0 dB */
+    static const float k_cng_min_norm = 0.001f;        /* -60.0 dBFS */
+    static const float k_cng_max_norm = 0.0015848932f; /* -56.0 dBFS */
+
+    /* Subblock-rate (8 ms) IIR smoothing factors: 1 - exp(-8 / tau_ms) */
+    static const float k_a_noise_dn   = 0.0951626f; /* tau = 80 ms */
+    static const float k_a_noise_up   = 0.0039920f; /* tau = 2000 ms */
+    static const float k_a_k1_up      = 0.1535183f; /* tau = 48 ms */
+    static const float k_a_k1_dn      = 0.0246901f; /* tau = 320 ms */
+    static const float k_a_klow_up    = 0.1175031f; /* tau = 64 ms */
+    static const float k_a_klow_dn    = 0.0246901f; /* tau = 320 ms */
+
+    /* Per-sample gain smoothing @ 16 kHz */
+    static const float k_gain_fast_step = (1.0f - ORB_AEC_POST_FAR_FLOOR_COLD) / 64.0f;  /* 4 ms */
+    static const float k_gain_sil_step  = (1.0f - ORB_AEC_POST_FAR_FLOOR_COLD) / 256.0f; /* 16 ms */
+    static const float k_gain_rel_coeff = 0.99960945f; /* exp(-1 / (0.160 * 16000)) = 160 ms (post-DT) */
+    static const float k_gain_ons_coeff = 0.96923323f; /* exp(-1 / (0.002 * 16000)) = 2 ms (play onset / div) */
+
+    orb_aec_post_info_t info;
+    memset(&info, 0, sizeof(info));
+    info.snr_near_db = -96.0f;
+    info.snr_low_db  = -96.0f;
+
+    float erle_db_sum = 0.0f;
+    uint32_t erle_db_cnt = 0U;
+
+    for (size_t sb = 0; sb < ORB_AEC_POST_SUBBLOCKS; sb++) {
+        const size_t base = sb * ORB_AEC_POST_SUBBLOCK_SAMPLES;
+        const int16_t *mic_s = mic_512 + base;
+        const int16_t *ref_s = ref_512 + base;
+        const int16_t *lin_s = lin_512 + base;
+        int16_t       *out_s = out_512 + base;
+
+        /* Pass 1: subblock powers + mic-lin correlation + 90-350 Hz low-band BPF energy */
+        float sum_mic = 0.0f;
+        float sum_ref = 0.0f;
+        float sum_lin = 0.0f;
+        float sum_ml  = 0.0f;
+        float sum_low = 0.0f;
+        float z1 = st->bp_z1;
+        float z2 = st->bp_z2;
+        float l1 = st->lp_z1;
+        float l2 = st->lp_z2;
+
+        for (size_t i = 0; i < ORB_AEC_POST_SUBBLOCK_SAMPLES; i++) {
+            float fm = (float)mic_s[i] * k_inv_32768;
+            float fr = (float)ref_s[i] * k_inv_32768;
+            float fl = (float)lin_s[i] * k_inv_32768;
+            sum_mic += fm * fm;
+            sum_ref += fr * fr;
+            sum_lin += fl * fl;
+            sum_ml  += fm * fl;
+
+            float y_hp = k_hp90_b0 * fl + z1;
+            z1 = k_hp90_b1 * fl - k_hp90_a1 * y_hp + z2;
+            z2 = k_hp90_b2 * fl - k_hp90_a2 * y_hp;
+
+            float y_bp = k_lp350_b0 * y_hp + l1;
+            l1 = k_lp350_b1 * y_hp - k_lp350_a1 * y_bp + l2;
+            l2 = k_lp350_b2 * y_hp - k_lp350_a2 * y_bp;
+            sum_low += y_bp * y_bp;
+        }
+        st->bp_z1 = z1;
+        st->bp_z2 = z2;
+        st->lp_z1 = l1;
+        st->lp_z2 = l2;
+
+        float p_mic = sum_mic * k_inv_128;
+        float p_ref = sum_ref * k_inv_128;
+        float p_lin = sum_lin * k_inv_128;
+        float p_low = sum_low * k_inv_128;
+        if (p_mic < 1e-10f) p_mic = 1e-10f;
+        if (p_ref < 1e-10f) p_ref = 1e-10f;
+        if (p_lin < 1e-10f) p_lin = 1e-10f;
+        if (p_low < 1e-10f) p_low = 1e-10f;
+        float rho_ml = (sum_ml * k_inv_128) / (sqrtf(p_mic * p_lin) + 1e-10f);
+
+        /* 4-subblock (32 ms) reference peak-hold envelope */
+        st->ref_pwr_hist[st->ref_hist_idx] = p_ref;
+        st->ref_hist_idx = (uint8_t)((st->ref_hist_idx + 1U) & 3U);
+        float ref_max = st->ref_pwr_hist[0];
+        if (st->ref_pwr_hist[1] > ref_max) ref_max = st->ref_pwr_hist[1];
+        if (st->ref_pwr_hist[2] > ref_max) ref_max = st->ref_pwr_hist[2];
+        if (st->ref_pwr_hist[3] > ref_max) ref_max = st->ref_pwr_hist[3];
+        float ref_dec = 0.92f * st->p_ref_env;
+        st->p_ref_env = (ref_max > ref_dec) ? ref_max : ref_dec;
+        if (st->p_ref_env < 1e-10f) st->p_ref_env = 1e-10f;
+
+        bool ref_silent = (st->p_ref_env < k_ref_silent);
+
+        /* Ambient floor tracking in playback silence (P_ref_env < -55 dBFS) */
+        if (st->p_ref_env < k_ref_noise_tr) {
+            if (p_lin < st->p_noise) {
+                st->p_noise += k_a_noise_dn * (p_lin - st->p_noise);
+            } else if (p_lin < 3.1622777e-5f) { /* < -45 dBFS: ambient only, ignore near speech */
+                st->p_noise += k_a_noise_up * (p_lin - st->p_noise);
+            }
+            if (st->p_noise < k_noise_min) st->p_noise = k_noise_min;
+            if (st->p_noise > k_noise_max) st->p_noise = k_noise_max;
+
+            if (p_low < st->p_low_noise) {
+                st->p_low_noise += k_a_noise_dn * (p_low - st->p_low_noise);
+            } else if (p_low < 1.0e-5f) { /* < -50 dBFS */
+                st->p_low_noise += k_a_noise_up * (p_low - st->p_low_noise);
+            }
+            if (st->p_low_noise < k_lnoise_min) st->p_low_noise = k_lnoise_min;
+            if (st->p_low_noise > k_lnoise_max) st->p_low_noise = k_lnoise_max;
+        }
+
+        /* Path A & Path B excess SNRs */
+        float p_res_hat = st->p_noise + st->kappa1 * st->p_ref_env +
+                          ORB_AEC_POST_KAPPA2 * st->p_ref_env * st->p_ref_env;
+        float p_low_hat = st->p_low_noise + st->kappa_low * st->p_ref_env;
+
+        float snr_near_db = 10.0f * log10f(p_lin / (p_res_hat + 1e-9f));
+        float snr_low_db  = 10.0f * log10f(p_low / (p_low_hat + 1e-9f));
+        float p_lin_db    = 10.0f * log10f(p_lin);
+        float p_low_db    = 10.0f * log10f(p_low);
+
+        if (snr_near_db > info.snr_near_db) info.snr_near_db = snr_near_db;
+        if (snr_low_db > info.snr_low_db)   info.snr_low_db  = snr_low_db;
+
+        float erle_ratio = p_mic / (p_lin + 1e-10f);
+        float erle_db    = 10.0f * log10f(erle_ratio > 1e-6f ? erle_ratio : 1e-6f);
+
+        /* Cold-start exit monitor (1500 ms active far-end OR ERLE >= 12 dB for 160 ms) */
+        if (st->p_ref_env > k_ref_far_min) {
+            erle_db_sum += erle_db;
+            erle_db_cnt++;
+            if (st->cold_start) {
+                st->cold_active_subs++;
+                if (erle_ratio >= 15.848932f) { /* +12.0 dB */
+                    st->cold_good_erle_subs++;
+                } else {
+                    st->cold_good_erle_subs = 0U;
+                }
+                if (st->cold_active_subs >= ORB_AEC_POST_COLD_SUBS ||
+                    st->cold_good_erle_subs >= ORB_AEC_POST_COLD_ERLE_SUBS) {
+                    st->cold_start = false;
+                }
+            }
+        }
+
+        /* Dual-path pre-NLP DTD evaluation */
+        bool path_a = (snr_near_db >= 6.0f) && (p_lin_db >= -41.0f);
+        bool path_b = (snr_low_db >= 8.0f) && (p_low_db >= -46.0f) &&
+                      (p_lin_db >= -43.0f) && (snr_near_db >= 3.5f);
+
+        /*
+         * During cold-start (until linear AEC achieves ERLE >= 12 dB for 160 ms or
+         * 1500 ms active far-end elapses), gate DTD so unconverged initial playback echo
+         * cannot self-open DTD or poison kappa1/kappa_low adaptation.
+         */
+        if (st->cold_start) {
+            path_a = false;
+            path_b = false;
+        }
+
+        bool dt_hit = (!ref_silent) && (path_a || path_b);
+
+        /* Divergence protection (>300 ms ERLE < 8 dB / P_lin > 0.5*P_mic on pure far-end) */
+        if (!st->cold_start && st->p_ref_env > k_ref_div_min) {
+            bool far_unconv = (!dt_hit && st->dtd_hold_subs == 0U) &&
+                              (erle_ratio < 6.3095734f || p_lin > 0.5f * p_mic);
+            bool blowup     = (p_lin > 1.25f * p_mic);
+            bool echo_leak  = (erle_ratio < 6.3095734f && rho_ml > 0.75f && p_low < 0.12f * p_lin);
+            if (far_unconv || blowup || echo_leak) {
+                if (st->diverge_subs < 1000U) st->diverge_subs++;
+                if (st->diverge_subs >= ORB_AEC_POST_DIVERGE_SUBS) {
+                    if (!st->diverged) {
+                        st->diverged = true;
+                        st->diverge_count++;
+                    }
+                    info.diverged = true;
+                    dt_hit = false;
+                    st->dtd_hold_subs = 0U;
+                }
+            } else {
+                st->diverge_subs = 0U;
+            }
+        } else if (ref_silent) {
+            st->diverge_subs = 0U;
+        }
+
+        /* DTD hold state (280 ms = 35 subblocks) */
+        bool was_held = (st->dtd_hold_subs > 0U);
+        if (dt_hit) {
+            if (!was_held) {
+                st->dtd_trigger_count++;
+            }
+            st->dtd_hold_subs = ORB_AEC_POST_DTD_HOLD_SUBS;
+            info.dtd_subblock_hits++;
+        } else if (st->dtd_hold_subs > 0U) {
+            st->dtd_hold_subs--;
+        }
+        bool dtd_now = dt_hit || was_held;
+        if (dtd_now) {
+            info.dtd_near_active = true;
+        } else if (!ref_silent) {
+            info.far_only_active = true;
+        }
+
+        /* Adapt kappa1 & kappa_low ONLY on confirmed pure far-end playback subblocks */
+        if (st->p_ref_env > k_ref_far_min && erle_ratio >= 12.6f && !dtd_now && !st->diverged) {
+            float k1_obs = (1.35f * p_lin) / st->p_ref_env;
+            if (k1_obs < k_k1_min) k1_obs = k_k1_min;
+            if (k1_obs > k_k1_max) k1_obs = k_k1_max;
+            float a1 = (k1_obs > st->kappa1) ? k_a_k1_up : k_a_k1_dn;
+            st->kappa1 += a1 * (k1_obs - st->kappa1);
+            if (st->kappa1 < k_k1_min) st->kappa1 = k_k1_min;
+            if (st->kappa1 > k_k1_max) st->kappa1 = k_k1_max;
+
+            float klow_obs = (1.50f * p_low) / st->p_ref_env;
+            if (klow_obs < k_klow_min) klow_obs = k_klow_min;
+            if (klow_obs > k_klow_max) klow_obs = k_klow_max;
+            float al = (klow_obs > st->kappa_low) ? k_a_klow_up : k_a_klow_dn;
+            st->kappa_low += al * (klow_obs - st->kappa_low);
+            if (st->kappa_low < k_klow_min) st->kappa_low = k_klow_min;
+            if (st->kappa_low > k_klow_max) st->kappa_low = k_klow_max;
+        }
+
+        /* Tier-1 local pre-duck streak: 16 consecutive 8 ms subblocks (128 ms) of strong DT */
+        if (playback_active && !ref_silent && !st->diverged) {
+            bool t1_a = (snr_near_db >= (8.5f + tier1_thresh_boost_db)) && (p_lin_db >= -37.0f);
+            bool t1_b = (snr_low_db >= (9.5f + tier1_thresh_boost_db)) &&
+                        (snr_near_db >= (5.0f + tier1_thresh_boost_db)) &&
+                        (p_lin_db >= -38.5f);
+            if (st->cold_start) {
+                t1_a = false;
+                t1_b = false;
+            }
+            if (t1_a || t1_b) {
+                if (st->tier1_streak < 1000U) st->tier1_streak++;
+            } else {
+                st->tier1_streak = 0U;
+            }
+        } else {
+            st->tier1_streak = 0U;
+        }
+        if (st->tier1_streak >= ORB_AEC_POST_TIER1_SUBS) {
+            info.tier1_preduck_req = true;
+        }
+
+        /* Target scalar gain + G.168 pink TPDF CNG */
+        float g_floor = (st->cold_start || st->diverged)
+                        ? ORB_AEC_POST_FAR_FLOOR_COLD
+                        : ORB_AEC_POST_FAR_FLOOR_NORM;
+        /* During initial unconverged cold-start (ERLE < 8 dB), deepen floor to -24 dB
+         * so raw -19 dBFS echo never exceeds -39.5 dBFS and falsely latches uplink gate. */
+        if (st->cold_start && erle_ratio < 6.3095734f) {
+            g_floor = 0.0625f; /* -24.0 dB */
+        }
+        float g_target  = 1.0f;
+        bool  fast_open = false;
+        bool  apply_cng = true;
+
+        if (ref_silent) {
+            g_target  = 1.0f;
+            apply_cng = false;
+            st->prev_dtd_active = false;
+        } else if (dtd_now) {
+            g_target  = 1.0f;
+            fast_open = true;
+            st->prev_dtd_active = true;
+        } else if (st->cold_start || st->diverged || snr_near_db <= 3.0f || p_lin_db < -43.0f) {
+            g_target = g_floor;
+        } else if (snr_near_db >= 6.0f) {
+            g_target = 1.0f;
+        } else {
+            float frac = (snr_near_db - 3.0f) / 3.0f;
+            g_target = g_floor * powf(1.0f / g_floor, frac);
+        }
+
+        /* Unbiased RMS estimate from downward-biased 8 ms minimum tracker, clamped to [-60, -56] dBFS */
+        float n_rms = sqrtf(st->p_noise) * 1.25f;
+        if (n_rms < k_cng_min_norm) n_rms = k_cng_min_norm;
+        if (n_rms > k_cng_max_norm) n_rms = k_cng_max_norm;
+        float cng_sigma = n_rms * 32768.0f;
+
+        float g = st->cur_gain;
+        float pink = st->pink_z1;
+        uint32_t rng = st->prng_state;
+        float rel_coeff = (st->prev_dtd_active && !st->diverged) ? k_gain_rel_coeff : k_gain_ons_coeff;
+
+        for (size_t i = 0; i < ORB_AEC_POST_SUBBLOCK_SAMPLES; i++) {
+            if (g_target > g) {
+                g += fast_open ? k_gain_fast_step : k_gain_sil_step;
+                if (g > g_target) g = g_target;
+            } else if (g_target < g) {
+                g = g_target + rel_coeff * (g - g_target);
+                if (g < g_target) g = g_target;
+            }
+
+            if (!apply_cng && g >= 0.9995f) {
+                out_s[i] = lin_s[i];
+            } else {
+                float y = g * (float)lin_s[i];
+                if (apply_cng && g < 0.9999f) {
+                    /* Unit-variance TPDF white noise -> 1st-order pink (unit variance) */
+                    float u1 = ((float)(int32_t)xorshift32_next(&rng)) * (1.0f / 2147483648.0f);
+                    float u2 = ((float)(int32_t)xorshift32_next(&rng)) * (1.0f / 2147483648.0f);
+                    float tpdf = (u1 + u2) * 1.22474487f;
+                    pink = 0.35f * pink + 0.93674970f * tpdf;
+                    float cng_w = sqrtf(1.0f - g * g);
+                    y += cng_w * pink * cng_sigma;
+                }
+                out_s[i] = clamp_round_i16(y);
+            }
+        }
+
+        st->cur_gain   = g;
+        st->pink_z1    = pink;
+        st->prng_state = rng;
+    }
+
+    info.cold_start  = st->cold_start;
+    info.cur_gain    = st->cur_gain;
+    info.erle_lin_db = (erle_db_cnt > 0U) ? (erle_db_sum / (float)erle_db_cnt) : 0.0f;
+    if (out_info) {
+        *out_info = info;
+    }
+}
+
+/* ---- Stage 4: Two-Tier Playback Ducking Controller ---- */
+
+void orb_preduck_ctrl_reset(orb_preduck_ctrl_t *ctrl)
+{
+    if (!ctrl) return;
+    memset(ctrl, 0, sizeof(*ctrl));
+}
+
+float orb_preduck_ctrl_get_boost_db(orb_preduck_ctrl_t *ctrl, uint32_t now_ms)
+{
+    if (!ctrl || !ctrl->boost_active) return 0.0f;
+    if ((int32_t)(now_ms - ctrl->boost_until_ms) >= 0) {
+        ctrl->boost_active = false;
+        return 0.0f;
+    }
+    return ORB_PREDUCK_BOOST_DB;
+}
+
+float orb_preduck_ctrl_step(orb_preduck_ctrl_t *ctrl,
+                            bool playback_active,
+                            bool tier1_req,
+                            bool dtd_near_active,
+                            uint32_t now_ms,
+                            bool *out_triggered,
+                            bool *out_false_expired)
+{
+    if (out_triggered)     *out_triggered     = false;
+    if (out_false_expired) *out_false_expired = false;
+    if (!ctrl) return 1.0f;
+
+    /* Expire +2 dB boost if 30 s window elapsed */
+    (void)orb_preduck_ctrl_get_boost_db(ctrl, now_ms);
+
+    if (!playback_active) {
+        ctrl->local_active     = false;
+        ctrl->server_confirmed = false;
+        return 1.0f;
+    }
+
+    if (ctrl->server_confirmed) {
+        /* Cloud Tier-2 (-14 dB) owns ducking for this utterance */
+        ctrl->local_active = false;
+        return 1.0f;
+    }
+
+    if (!ctrl->local_active) {
+        if (tier1_req) {
+            ctrl->local_active = true;
+            ctrl->start_ms     = now_ms;
+            ctrl->trigger_count++;
+            if (out_triggered) *out_triggered = true;
+            return ORB_PREDUCK_LOCAL_GAIN;
+        }
+        return 1.0f;
+    }
+
+    uint32_t elapsed = now_ms - ctrl->start_ms;
+    if ((elapsed >= ORB_PREDUCK_TIMEOUT_MS && !dtd_near_active) ||
+        elapsed >= ORB_PREDUCK_HARD_CAP_MS) {
+        ctrl->local_active = false;
+        ctrl->false_count++;
+        if (out_false_expired) *out_false_expired = true;
+
+        /* Record unconfirmed expiration in 3-slot ring; 3 within 15 s -> +2 dB for 30 s */
+        if (ctrl->unconfirmed_count < ORB_PREDUCK_FALSE_LIMIT) {
+            ctrl->unconfirmed_ts[ctrl->unconfirmed_count++] = now_ms;
+        } else {
+            ctrl->unconfirmed_ts[0] = ctrl->unconfirmed_ts[1];
+            ctrl->unconfirmed_ts[1] = ctrl->unconfirmed_ts[2];
+            ctrl->unconfirmed_ts[2] = now_ms;
+        }
+        if (ctrl->unconfirmed_count >= ORB_PREDUCK_FALSE_LIMIT &&
+            (now_ms - ctrl->unconfirmed_ts[0]) <= ORB_PREDUCK_FALSE_WINDOW_MS) {
+            ctrl->boost_active   = true;
+            ctrl->boost_until_ms = now_ms + ORB_PREDUCK_BOOST_DUR_MS;
+            ctrl->unconfirmed_count = 0U;
+        }
+        return 1.0f;
+    }
+
+    return ORB_PREDUCK_LOCAL_GAIN;
+}
+
+void orb_preduck_ctrl_on_server_confirm(orb_preduck_ctrl_t *ctrl)
+{
+    if (!ctrl) return;
+    ctrl->server_confirmed  = true;
+    ctrl->local_active      = false;
+    ctrl->unconfirmed_count = 0U;
+}
+
+void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl)
+{
+    if (!ctrl) return;
+    ctrl->local_active     = false;
+    ctrl->server_confirmed = false;
+}
+
+/* ---- Stage 5: Statement-Level 360 ms Hold Constant-Gain Uplink Leveler ---- */
 
 void orb_uplink_dsp_reset(orb_uplink_dsp_t *dsp)
 {
     if (!dsp) return;
-    dsp->env = 0.0f;
+    memset(dsp, 0, sizeof(*dsp));
+    dsp->cur_gain = 1.0f;
 }
 
 int16_t orb_uplink_soft_limit_i16(int32_t sample)
@@ -257,57 +850,104 @@ int16_t orb_uplink_soft_limit_i16(int32_t sample)
     return (int16_t)(sign * (int32_t)compressed);
 }
 
-int16_t orb_uplink_dsp_process_sample(orb_uplink_dsp_t *dsp, int16_t sample, bool *out_limited)
+static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t n,
+                                        bool dtd_near_active)
 {
-    /* Fast attack (4 ms) / smooth release (120 ms) peak envelope @ 16 kHz */
-    static const float k_att      = 0.9844964f;        /* exp(-1 / (0.004 * 16000)) */
-    static const float k_rel      = 0.9994793f;        /* exp(-1 / (0.120 * 16000)) */
-    static const float k_floor_lo = ORB_UPLINK_GATE_LO; /* -42.0 dBFS: keep floor, echo & far-field at 0 dB */
-    static const float k_floor_hi = ORB_UPLINK_GATE_HI; /* -36.0 dBFS: full +12.0 dB near-field calibration */
+    /* 10 ms linear attack (160 samples @ 16 kHz); 180 ms smooth exponential release */
+    static const float k_att_step = (ORB_UPLINK_ACTIVE_GAIN_LIN - 1.0f) / 160.0f;
+    static const float k_rel_coef = 0.9996528f; /* exp(-1 / (0.180 * 16000)) */
 
-    float xf = (float)sample;
-    float ax = (xf < 0.0f) ? -xf : xf;
-    float env = ax;
-    if (dsp) {
-        env = dsp->env;
-        env = (ax > env) ? (k_att * env + (1.0f - k_att) * ax)
-                         : (k_rel * env + (1.0f - k_rel) * ax);
-        dsp->env = env;
+    if (dsp->cur_gain < 1.0f) {
+        dsp->cur_gain = 1.0f;
     }
 
-    float gain;
-    if (env <= k_floor_lo) {
-        gain = 1.0f;
-    } else if (env >= k_floor_hi) {
-        gain = ORB_UPLINK_GAIN_LINEAR;
+    double sq = 0.0;
+    for (size_t i = 0; i < n; i++) {
+        double v = (double)pcm[i] / 32768.0;
+        sq += v * v;
+    }
+    float rms_db = (sq > 0.0) ? (float)(10.0 * log10(sq / (double)n)) : -100.0f;
+
+    /* Statement-level Schmitt gate with 360 ms (18 x 20 ms) constant-gain hangover.
+     * In double-talk (dtd_near_active), bypass the 2-frame (40 ms) confirmation delay for
+     * real near-end speech (>= -38.5 dBFS) while refusing far-field colleagues (<= -45 dBFS). */
+    if ((dtd_near_active && rms_db >= -38.5f) ||
+        rms_db >= ORB_UPLINK_FAST_OPEN_DBFS) {
+        dsp->gate_open      = true;
+        dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+        dsp->confirm_frames = 0U;
+    } else if (dsp->gate_open) {
+        if (rms_db >= ORB_UPLINK_CLOSE_RMS_DBFS) {
+            dsp->hold_frames = ORB_UPLINK_HOLD_FRAMES;
+        } else if (dsp->hold_frames > 0U) {
+            dsp->hold_frames--;
+        } else {
+            dsp->gate_open = false;
+        }
+        dsp->confirm_frames = 0U;
     } else {
-        float t = (env - k_floor_lo) / (k_floor_hi - k_floor_lo);
-        gain = 1.0f + (ORB_UPLINK_GAIN_LINEAR - 1.0f) * t;
+        if (rms_db >= ORB_UPLINK_OPEN_RMS_DBFS) {
+            dsp->confirm_frames++;
+            if (dsp->confirm_frames >= ORB_UPLINK_OPEN_CONFIRM) {
+                dsp->gate_open      = true;
+                dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+                dsp->confirm_frames = 0U;
+            }
+        } else {
+            dsp->confirm_frames = 0U;
+        }
     }
 
-    float scaled = xf * gain;
-    if (scaled > 200000.0f)  scaled = 200000.0f;
-    if (scaled < -200000.0f) scaled = -200000.0f;
-    int32_t q = (int32_t)((scaled >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f));
-    int32_t mag = (q < 0) ? -q : q;
-    if (out_limited) {
-        *out_limited = (mag > ORB_UPLINK_LIMITER_KNEE);
+    float target = dsp->gate_open ? ORB_UPLINK_ACTIVE_GAIN_LIN : 1.0f;
+    float g = dsp->cur_gain;
+    uint32_t lim_cnt = 0U;
+
+    for (size_t i = 0; i < n; i++) {
+        if (target > g) {
+            g += k_att_step;
+            if (g > target) g = target;
+        } else if (target < g) {
+            g = target + k_rel_coef * (g - target);
+            if (g < 1.0001f) g = 1.0f;
+        }
+
+        float scaled = (float)pcm[i] * g;
+        if (scaled > 200000.0f)  scaled = 200000.0f;
+        if (scaled < -200000.0f) scaled = -200000.0f;
+        int32_t q = (int32_t)((scaled >= 0.0f) ? (scaled + 0.5f) : (scaled - 0.5f));
+        int32_t mag = (q < 0) ? -q : q;
+        if (mag > ORB_UPLINK_LIMITER_KNEE) {
+            lim_cnt++;
+        }
+        pcm[i] = orb_uplink_soft_limit_i16(q);
     }
-    return orb_uplink_soft_limit_i16(q);
+
+    dsp->cur_gain = g;
+    return lim_cnt;
 }
 
-void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
-                                  uint32_t *out_limited)
+void orb_uplink_dsp_process_frame_ex(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
+                                     bool dtd_near_active, uint32_t *out_limited)
 {
     uint32_t lim_cnt = 0U;
-    if (pcm) {
-        for (size_t i = 0; i < samples; i++) {
-            bool lim = false;
-            pcm[i] = orb_uplink_dsp_process_sample(dsp, pcm[i], &lim);
-            if (lim) lim_cnt++;
+    if (dsp && pcm && samples > 0U) {
+        size_t off = 0U;
+        while (off < samples) {
+            size_t chunk = samples - off;
+            if (chunk > ORB_AUDIO_FRAME_SAMPLES) {
+                chunk = ORB_AUDIO_FRAME_SAMPLES;
+            }
+            lim_cnt += uplink_process_subframe(dsp, pcm + off, chunk, dtd_near_active);
+            off += chunk;
         }
     }
     if (out_limited) {
         *out_limited = lim_cnt;
     }
+}
+
+void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
+                                  uint32_t *out_limited)
+{
+    orb_uplink_dsp_process_frame_ex(dsp, pcm, samples, false, out_limited);
 }

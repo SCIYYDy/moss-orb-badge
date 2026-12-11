@@ -203,14 +203,15 @@ static void test_voice_eq_drc_and_buzz_rejection(void)
 {
     orb_voice_dsp_t dsp;
 
-    /* 1. Frequency shaping at low linear level (-30 dBFS = 1000 amp):
-     *    350 Hz HPF attenuates 150 Hz cavity buzz while +5 dB @ 2.5 kHz boosts presence. */
+    /* 1. Frequency shaping at low linear level (-30 dBFS = 600 amp):
+     *    4th-order 450 Hz HPF strongly attenuates 150 Hz cavity buzz (>35 dB) while
+     *    +3.5 dB @ 2.5 kHz boosts presence. */
     double rms_150  = measure_tone_rms(&dsp, 150.0,  600.0, 3200);
     double rms_2500 = measure_tone_rms(&dsp, 2500.0, 600.0, 3200);
     double ratio_db = 20.0 * log10((rms_2500 + 1e-6) / (rms_150 + 1e-6));
-    CHECK(ratio_db > 14.0, "2.5 kHz presence must be >14 dB stronger than 150 Hz low-freq buzz");
+    CHECK(ratio_db > 32.0, "4th-order 450 Hz HPF + 2.5 kHz presence must give >32 dB rejection at 150 Hz");
 
-    /* 2. Synthetic MOSS-like speech (~-25 dBFS active RMS) lifted toward -12 dBFS with zero clip */
+    /* 2. Synthetic MOSS-like speech (~-25 dBFS active RMS) lifted cleanly with +13.5 dB DRC, zero clip */
     orb_voice_dsp_reset(&dsp);
     double in_sq = 0.0, out_sq = 0.0;
     int active_n = 0;
@@ -237,8 +238,8 @@ static void test_voice_eq_drc_and_buzz_rejection(void)
     double in_db  = 20.0 * log10(sqrt(in_sq / active_n) / 32768.0);
     double out_db = 20.0 * log10(sqrt(out_sq / active_n) / 32768.0);
     CHECK(in_db > -27.0 && in_db < -22.0, "synthetic speech input around -25 dBFS");
-    CHECK(out_db > -13.5 && out_db < -9.5, "EQ+DRC lifts speech active RMS toward -12 dBFS");
-    CHECK(out_pk > 14000 && out_pk < ORB_VOLUME_LIMITER_CEILING,
+    CHECK(out_db > -16.5 && out_db < -10.5, "4th-order HPF + +13.5 dB DRC lifts speech cleanly without overdriving");
+    CHECK(out_pk > 10000 && out_pk < ORB_VOLUME_LIMITER_CEILING,
           "peaks stay strictly below -6.02 dBFS soft-limiter ceiling");
 
     /* 3. Silence / low floor noise (-60 dBFS) must NOT be amplified into loud hiss */
@@ -305,41 +306,42 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
         prev = y;
     }
 
-    /* 2. Typical near-field post-AFE speech (-35 dBFS sine) lifted by +12 dB into -26..-20 dBFS, zero limiting */
+    /* 2. Typical near-field speech (-35 dBFS sine > -36 dBFS fast open) lifted by +12.5 dB, zero limiting */
     orb_uplink_dsp_t dsp;
     orb_uplink_dsp_reset(&dsp);
-    int16_t speech[3200]; /* 200 ms */
+    int16_t speech[3200]; /* 200 ms = 10 x 20 ms frames */
     double in_sq = 0.0, out_sq = 0.0;
     for (int i = 0; i < 3200; i++) {
-        /* Amplitude 823 -> RMS 582.0 -> -35.0 dBFS (peak env ~700 > ORB_UPLINK_GATE_HI=520) */
+        /* Amplitude 823 -> RMS 582.0 -> -35.0 dBFS (> -36.0 dBFS single-frame fast open) */
         double s = 823.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
         speech[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
-        if (i >= 800) in_sq += (double)speech[i] * (double)speech[i];
+        if (i >= 320) in_sq += (double)speech[i] * (double)speech[i];
     }
     uint32_t lim_cnt = 0;
     orb_uplink_dsp_process_frame(&dsp, speech, 3200, &lim_cnt);
-    for (int i = 800; i < 3200; i++) out_sq += (double)speech[i] * (double)speech[i];
-    double in_db  = 20.0 * log10(sqrt(in_sq / 2400.0) / 32768.0);
-    double out_db = 20.0 * log10(sqrt(out_sq / 2400.0) / 32768.0);
+    for (int i = 320; i < 3200; i++) out_sq += (double)speech[i] * (double)speech[i];
+    double in_db  = 20.0 * log10(sqrt(in_sq / 2880.0) / 32768.0);
+    double out_db = 20.0 * log10(sqrt(out_sq / 2880.0) / 32768.0);
     CHECK(in_db > -36.0 && in_db < -34.0, "input near-field speech around -35 dBFS");
-    CHECK(out_db > -24.0 && out_db < -22.0, "post-AFE +12 dB lifts -35 dBFS speech to ~-23 dBFS");
+    CHECK(out_db > -23.0 && out_db < -22.0, "statement-level +12.5 dB lifts -35 dBFS speech to ~-22.5 dBFS");
     CHECK(lim_cnt == 0, "normal speech stays strictly below soft-limiter knee (zero distortion)");
 
-    /* 3. Residual AEC echo & distant office talk (-46 dBFS, peak 220 < 260) stay at unity (0 dB) */
+    /* 3. Residual AEC echo & distant office talk (-45 dBFS < -39.5 dBFS) stay at unity (0 dB) */
     orb_uplink_dsp_reset(&dsp);
     int16_t echo_buf[3200];
     double echo_in_sq = 0.0, echo_out_sq = 0.0;
     for (int i = 0; i < 3200; i++) {
-        /* Amplitude 220 -> RMS 155.6 -> -46.5 dBFS (below -42 dBFS gate) */
-        double s = 220.0 * sin(2.0 * 3.14159265358979323846 * 600.0 * (double)i / 16000.0);
+        /* Amplitude 260 -> RMS 183.8 -> -45.0 dBFS (strictly below -39.5 dBFS open gate) */
+        double s = 260.0 * sin(2.0 * 3.14159265358979323846 * 600.0 * (double)i / 16000.0);
         echo_buf[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
-        if (i >= 800) echo_in_sq += (double)echo_buf[i] * (double)echo_buf[i];
+        if (i >= 320) echo_in_sq += (double)echo_buf[i] * (double)echo_buf[i];
     }
     orb_uplink_dsp_process_frame(&dsp, echo_buf, 3200, &lim_cnt);
-    for (int i = 800; i < 3200; i++) echo_out_sq += (double)echo_buf[i] * (double)echo_buf[i];
-    double echo_out_db = 20.0 * log10(sqrt(echo_out_sq / 2400.0) / 32768.0);
-    CHECK(echo_out_sq <= echo_in_sq * 1.05, "residual echo / far-field chatter stays at unity (0 dB)");
-    CHECK(echo_out_db < -45.5, "residual echo stays strictly < -45 dBFS (never boosted into B_jaec)");
+    for (int i = 320; i < 3200; i++) echo_out_sq += (double)echo_buf[i] * (double)echo_buf[i];
+    double echo_out_db = 20.0 * log10(sqrt(echo_out_sq / 2880.0) / 32768.0);
+    CHECK(!dsp.gate_open, "distant colleague (-45 dBFS) must NEVER open statement gate");
+    CHECK(echo_out_sq <= echo_in_sq * 1.01, "residual echo / far-field chatter stays at unity (0 dB)");
+    CHECK(echo_out_db <= -44.9, "residual echo stays strictly <= -45 dBFS");
     CHECK(lim_cnt == 0, "residual echo never hits limiter");
 
     /* 4. Quiet silence / noise floor (-60 dBFS) stays at unity (no hiss amplification) */
@@ -347,29 +349,67 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
     int16_t floor_buf[1600];
     double floor_in_sq = 0.0, floor_out_sq = 0.0;
     for (int i = 0; i < 1600; i++) {
-        floor_buf[i] = (int16_t)(((i * 37) % 61) - 30); /* peak 30 < 260 (-42 dBFS) */
+        floor_buf[i] = (int16_t)(((i * 37) % 61) - 30);
         floor_in_sq += (double)floor_buf[i] * (double)floor_buf[i];
     }
     orb_uplink_dsp_process_frame(&dsp, floor_buf, 1600, &lim_cnt);
     for (int i = 0; i < 1600; i++) floor_out_sq += (double)floor_buf[i] * (double)floor_buf[i];
-    CHECK(floor_out_sq <= floor_in_sq * 1.1, "quiet noise floor stays at unity (0 dB gain)");
+    CHECK(floor_out_sq <= floor_in_sq * 1.05, "quiet noise floor stays at unity (0 dB gain)");
     CHECK(lim_cnt == 0, "quiet noise floor never hits limiter");
 
-    /* 5. Transition zone (-38.5 dBFS sine, peak ~540 -> env ~440) applies partial smooth gain */
+    /* 5. Soft speech (-38.0 dBFS) requires 2 consecutive frames (40 ms) to open, then holds +12.5 dB for 360 ms */
     orb_uplink_dsp_reset(&dsp);
-    int16_t mid_buf[3200];
-    double mid_in_sq = 0.0, mid_out_sq = 0.0;
-    for (int i = 0; i < 3200; i++) {
-        double s = 460.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
-        mid_buf[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
-        if (i >= 800) mid_in_sq += (double)mid_buf[i] * (double)mid_buf[i];
+    int16_t frame[320];
+    for (int i = 0; i < 320; i++) {
+        /* Amplitude 583 -> RMS 412.2 -> -38.0 dBFS (in [-39.5, -36.0) 2-frame confirm band) */
+        double s = 583.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
     }
-    orb_uplink_dsp_process_frame(&dsp, mid_buf, 3200, &lim_cnt);
-    for (int i = 800; i < 3200; i++) mid_out_sq += (double)mid_buf[i] * (double)mid_buf[i];
-    double mid_gain_db = 10.0 * log10(mid_out_sq / mid_in_sq);
-    CHECK(mid_gain_db > 1.5 && mid_gain_db < 10.5, "gate transition zone applies smooth partial gain");
+    orb_uplink_dsp_process_frame(&dsp, frame, 320, &lim_cnt);
+    CHECK(!dsp.gate_open && dsp.confirm_frames == 1U, "1st soft -38 dBFS frame increments confirm to 1");
+    for (int i = 0; i < 320; i++) {
+        double s = 583.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+    }
+    orb_uplink_dsp_process_frame(&dsp, frame, 320, &lim_cnt);
+    CHECK(dsp.gate_open && dsp.hold_frames == ORB_UPLINK_HOLD_FRAMES,
+          "2nd soft -38 dBFS frame opens gate with 360 ms (18-frame) hold");
+    CHECK(fabsf(dsp.cur_gain - ORB_UPLINK_ACTIVE_GAIN_LIN) < 1e-4f,
+          "10 ms attack reaches exact +12.5 dB constant gain within 20 ms frame");
 
-    /* 6. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
+    /* 18 quiet frames (360 ms) keep exact constant +12.5 dB (0.0 dB fluctuation) */
+    for (unsigned f = 0; f < ORB_UPLINK_HOLD_FRAMES; f++) {
+        memset(frame, 0, sizeof(frame));
+        orb_uplink_dsp_process_frame(&dsp, frame, 320, &lim_cnt);
+        CHECK(dsp.gate_open && fabsf(dsp.cur_gain - ORB_UPLINK_ACTIVE_GAIN_LIN) < 1e-4f,
+              "360 ms hold keeps exact constant +12.5 dB without dipping");
+    }
+    /* 19th quiet frame (380 ms) closes gate and smoothly releases toward unity */
+    memset(frame, 0, sizeof(frame));
+    orb_uplink_dsp_process_frame(&dsp, frame, 320, &lim_cnt);
+    CHECK(!dsp.gate_open && dsp.cur_gain < ORB_UPLINK_ACTIVE_GAIN_LIN,
+          "gate closes after 360 ms hold and begins 180 ms smooth release");
+
+    /* 6. DTD hint immediately opens gate on frame 1 at -38 dBFS (double-talk zero-clip onset,
+     * bypassing the 2-frame / 40 ms confirmation), while refusing -45 dBFS far-field colleagues. */
+    orb_uplink_dsp_reset(&dsp);
+    for (int i = 0; i < 320; i++) {
+        double s = 260.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+    }
+    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, &lim_cnt);
+    CHECK(!dsp.gate_open && fabsf(dsp.cur_gain - 1.0f) < 1e-4f,
+          "dtd_near_active=true still refuses -45 dBFS far-field colleague");
+
+    for (int i = 0; i < 320; i++) {
+        double s = 583.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+    }
+    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, &lim_cnt);
+    CHECK(dsp.gate_open && fabsf(dsp.cur_gain - ORB_UPLINK_ACTIVE_GAIN_LIN) < 1e-4f,
+          "dtd_near_active=true immediately opens gate on frame 1 at -38 dBFS");
+
+    /* 7. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
     orb_uplink_dsp_reset(&dsp);
     int16_t loud[1600];
     for (int i = 0; i < 1600; i++) {

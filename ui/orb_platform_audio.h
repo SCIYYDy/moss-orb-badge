@@ -107,8 +107,11 @@ bool orb_audio_is_ready(void);
  */
 bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, void *user_ctx);
 
-/** Stop microphone streaming and release capture/AFE active state. */
+/** Stop microphone streaming and release capture/AFE active state (keeps persistent AEC cached for MOSS reconnects). */
 void orb_audio_mic_stop(void);
+
+/** Release any cached persistent linear AEC instance (call when leaving MOSS or reclaiming PSRAM). */
+void orb_audio_aec_release(void);
 
 /** Returns true if microphone streaming is currently active. */
 bool orb_audio_mic_is_running(void);
@@ -195,28 +198,50 @@ typedef struct {
 void orb_audio_play_set_stream_active(bool active);
 
 /**
- * @brief Smoothly duck or restore playback stream gain (e.g. -14 dB during local barge-in
- *        VAD detection while awaiting server response.audio.stop / input.completed).
+ * @brief Smoothly duck or restore playback stream gain (Tier-2 server-confirmed -14.0 dB
+ *        on cloud `input.speech.started`, independently composed via `min()` with Tier-1
+ *        local -8.0 dB pre-duck).
  *
  * Applies a click-free fade to the voice stream BEFORE the DAC (preserving hardware MIC3
- * AEC reference matching and real-time played_samples / subtitle alignment). UI SFX cues
- * remain unducked. Auto-cleared on orb_audio_play_flush() or stream end.
+ * AEC reference matching and real-time played_samples / subtitle alignment). Calling with
+ * `duck == true` also notifies HAL of cloud speech confirmation (clearing local Tier-1
+ * unconfirmed false-trigger streaks). UI SFX cues remain unducked. Auto-cleared on
+ * orb_audio_play_flush() or stream end.
  */
 void orb_audio_play_set_duck(bool duck);
 
-/** Returns true when playback stream ducking is currently requested. */
+/**
+ * @brief Smoothly apply or release Tier-1 local coherent pre-duck (-8.0 dB / 0.40x, ~30 ms
+ *        fade-down, 180 ms fade-up), independently composed with server Tier-2 duck via `min()`.
+ */
+void orb_audio_play_set_local_preduck(bool active);
+
+/** Returns true when playback stream ducking (Tier-1 local or Tier-2 server) is active. */
 bool orb_audio_play_is_ducked(void);
 
 /** Snapshot playback buffer/underrun/loudness telemetry (optionally resetting window counters). */
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset);
 
-/** Post-AFE uplink capture level telemetry (pre-gain vs post-gain + soft limiter). */
+/** Post-AEC uplink capture level & full-duplex barge-in telemetry. */
 typedef struct {
-    float    pre_rms_dbfs;    /**< Post-AFE pre-gain RMS in dBFS (-96.0 when silent) */
-    uint16_t pre_peak;        /**< Post-AFE pre-gain peak |sample| (0..32767) */
+    float    pre_rms_dbfs;    /**< Post-AEC pre-gain RMS in dBFS (-96.0 when silent) */
+    uint16_t pre_peak;        /**< Post-AEC pre-gain peak |sample| (0..32767) */
     float    post_rms_dbfs;   /**< Post-gain/limiter uplink RMS in dBFS (-96.0 when silent) */
     uint16_t post_peak;       /**< Post-gain/limiter peak |sample| (bounded < -1 dBFS) */
     uint32_t limited_samples; /**< Samples compressed by the uplink soft limiter */
+    /* Stage 2/3/4/6 full-duplex diagnostics */
+    uint32_t clip_m1;         /**< Raw TDM MIC1 |x| >= 32700 clipping samples in window */
+    uint32_t clip_m2;         /**< Raw TDM MIC2 |x| >= 32700 clipping samples in window */
+    uint32_t clip_m3;         /**< Raw TDM MIC3_REF |x| >= 32700 clipping samples in window */
+    bool     m12_decided;     /**< True once dual-mic polarity self-check finished */
+    bool     m12_sum_enabled; /**< True when LTI (MIC1+MIC2+1)>>1 sum is active */
+    float    m12_rho;         /**< Measured zero-lag MIC1/MIC2 correlation rho_12 */
+    float    erle_lin_db;     /**< Mean instantaneous linear ERLE (dB) on far-end blocks in window */
+    uint32_t dtd_triggers;    /**< Pre-NLP dual-path DTD trigger count in window */
+    uint32_t dtd_false;       /**< Unconfirmed Tier-1 pre-duck false-trigger count in window */
+    uint32_t preduck_count;   /**< Tier-1 local -8 dB pre-duck activations in window */
+    uint32_t srvduck_count;   /**< Tier-2 server -14 dB duck activations in window */
+    uint32_t aec_diverge;     /**< Linear AEC divergence & recovery count in window */
 } orb_audio_mic_stats_t;
 
 /** Snapshot post-AFE uplink level telemetry (optionally resetting window counters). */

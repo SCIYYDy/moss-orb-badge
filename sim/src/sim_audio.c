@@ -1333,16 +1333,27 @@ void orb_audio_play_set_stream_active(bool active)
     (void)active;
 }
 
-static bool s_sim_ducked = false;
+static bool s_sim_ducked       = false;
+static bool s_sim_local_preduck = false;
+
+void orb_audio_aec_release(void)
+{
+    /* No-op on simulator */
+}
 
 void orb_audio_play_set_duck(bool duck)
 {
     s_sim_ducked = duck;
 }
 
+void orb_audio_play_set_local_preduck(bool active)
+{
+    s_sim_local_preduck = active;
+}
+
 bool orb_audio_play_is_ducked(void)
 {
-    return s_sim_ducked;
+    return s_sim_ducked || s_sim_local_preduck;
 }
 
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)

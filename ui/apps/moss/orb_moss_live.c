@@ -3155,8 +3155,9 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
 
     uint32_t sent_tot = ws->sent_audio + ws->sent_control;
     uint32_t avg_tx = sent_tot ? (ws->total_tx_ms / sent_tot) : 0u;
+    const char *m12_mode = ms->m12_decided ? (ms->m12_sum_enabled ? "sum" : "single") : "pend";
 
-    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | mic_pre=%.1fdBFS(pk=%u) mic_post=%.1fdBFS(pk=%u lim=%u) | ul_drop=%lluB ul_gap=%ums vad_spk=%u/%u duck=%u/%u/%u/%u ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u sdrop=%u fail=%u)",
+    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | mic_pre=%.1fdBFS(pk=%u) mic_post=%.1fdBFS(pk=%u lim=%u) | clip=%u/%u/%u m12=%s(rho=%.2f) erle_lin=%.1fdB dtd=%u/%u preduck=%u srvduck=%u aec_diverge=%u | ul_drop=%lluB ul_gap=%ums vad_spk=%u/%u duck=%u/%u/%u/%u ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u sdrop=%u fail=%u)",
               tag ? tag : "5s", rssi, wifi_ps,
               (unsigned)rx_chunks,
               (unsigned)hist[0], (unsigned)hist[1], (unsigned)hist[2],
@@ -3167,6 +3168,11 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
               (unsigned)ps->pcm_peak, ps->pcm_rms_dbfs, (unsigned)ps->es8311_reg32, (unsigned)ps->vol_pct,
               ms->pre_rms_dbfs, (unsigned)ms->pre_peak,
               ms->post_rms_dbfs, (unsigned)ms->post_peak, (unsigned)ms->limited_samples,
+              (unsigned)ms->clip_m1, (unsigned)ms->clip_m2, (unsigned)ms->clip_m3,
+              m12_mode, (double)ms->m12_rho, (double)ms->erle_lin_db,
+              (unsigned)ms->dtd_triggers, (unsigned)ms->dtd_false,
+              (unsigned)ms->preduck_count, (unsigned)ms->srvduck_count,
+              (unsigned)ms->aec_diverge,
               (unsigned long long)ul_drop, (unsigned)ul_gap,
               (unsigned)vad_spk_hits, (unsigned)vad_spk_frames,
               (unsigned)dk_trig, (unsigned)dk_rej, (unsigned)dk_to, (unsigned)dk_stop,
@@ -3194,6 +3200,12 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
         orb_audio_mic_stop();
         s_ml.mic_started = false;
     }
+#if defined(ESP_PLATFORM) || !defined(ORB_MOSS_LIVE_TESTING)
+    if (push_idle || s_ml.shutdown_req) {
+        /* Leaving MOSS: release persistent linear AEC PSRAM; session restarts keep it warm */
+        orb_audio_aec_release();
+    }
+#endif
     if (s_ml.rt_ps_held) {
         orb_net_set_realtime_ps(false);
         s_ml.rt_ps_held = false;

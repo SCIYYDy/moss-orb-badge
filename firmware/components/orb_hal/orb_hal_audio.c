@@ -9,6 +9,7 @@
 #include "driver/i2s_tdm.h"
 #include "es7210_adc.h"
 #include "es8311_codec.h"
+#include "esp_aec.h"
 #include "esp_afe_config.h"
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
@@ -22,6 +23,7 @@
 #include "freertos/task.h"
 
 #include <math.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,13 +53,14 @@ static const char *TAG = "orb_hal_audio";
 #define ORB_ES7210_SLOT_MIC2         2U
 #define ORB_ES7210_SLOT_UNUSED       3U
 
-#define ORB_ES7210_MIC_GAIN_DB       21.0f /* MIC1 & MIC2 PGA: avoids 100% vol echo clipping, +6 dB double-talk headroom */
-#define ORB_ES7210_REF_GAIN_DB       27.0f /* MIC3 speaker loopback PGA: lifts ref to -12 dBFS (pk~20k, zero clip) */
+#define ORB_ES7210_MIC_GAIN_DB       24.0f /* MIC1 & MIC2 PGA: +3 dB SNR with Stage-1 +1.5 dB duplex DAC (~8.7 dB clip headroom) */
+#define ORB_ES7210_REF_GAIN_DB       27.0f /* MIC3 speaker loopback PGA: RMS ~-16.5 dBFS, pk ~12k, zero clip */
 #define ORB_ES7210_UNUSED_GAIN_DB    0.0f  /* MIC4 unused / NC */
 
 /*
- * Single-mic + hardware speaker loopback ("MR"): ESP-SR AFE_TYPE_FD / AFE_TYPE_VC
- * only support 1 microphone channel (passing "MMR" wastes CPU/RAM and ignores MIC2).
+ * Non-AEC capture (Meeting / Frame) keeps AFE_TYPE_VC + WebRTC NS/VAD on single-mic "MR".
+ * Full-duplex AEC capture (MOSS Live) bypasses AFE_TYPE_FD black-box NLP and calls
+ * `esp_aec.h` `aec_linear_process()` directly with polarity-checked LTI (MIC1+MIC2+1)>>1.
  */
 #ifndef ORB_AUDIO_AFE_DUAL_MIC
 #define ORB_AUDIO_AFE_DUAL_MIC       0
@@ -75,11 +78,20 @@ static const char *TAG = "orb_hal_audio";
 #define ORB_PLAY_RING_SAMPLES        65536U /* 128 KB in PSRAM = ~4.096 s @ 16 kHz mono s16le */
 #define ORB_SFX_BUF_SAMPLES          4096U  /* 8 KB in PSRAM   = 256 ms UI cue @ 16 kHz */
 #define ORB_PA_IDLE_TAIL_MS          200U
-#define ORB_PA_IDLE_FRAMES           (ORB_PA_IDLE_TAIL_MS / ORB_AUDIO_FRAME_MS) /* 10 x 20ms */
+#define ORB_AUDIO_PA_IDLE_DUPLEX_MS  3000U  /* Extended PA hold during full-duplex AEC sessions */
+#define ORB_PA_IDLE_FRAMES           (ORB_PA_IDLE_TAIL_MS / ORB_AUDIO_FRAME_MS)        /* 10 x 20ms */
+#define ORB_PA_IDLE_DUPLEX_FRAMES    (ORB_AUDIO_PA_IDLE_DUPLEX_MS / ORB_AUDIO_FRAME_MS) /* 150 x 20ms */
 #define ORB_JBUF_MAX_WAIT_MS         1500U  /* Safety cap so stalled partial audio never hangs */
 #define ORB_I2S_DMA_DESC_NUM         4U
 #define ORB_I2S_DMA_FRAME_NUM        160U   /* 10 ms/desc -> 40 ms DMA ring (~10.2 KB internal DMA) */
 #define ORB_REFRAME_FIFO_SAMPLES     2048U  /* PSRAM accumulator to emit exact 320-sample (20 ms) frames */
+#define ORB_AEC_SPSC_SLOTS           8U     /* 8 x 32 ms = 256 ms PSRAM SPSC queue for direct linear AEC */
+
+typedef struct {
+    int16_t  pcm[ORB_AEC_POST_BLOCK_SAMPLES];
+    uint16_t samples;
+    bool     dtd_near_active;
+} orb_aec_spsc_item_t;
 
 #define EVT_FEED_DONE_BIT            (1U << 0)
 #define EVT_FETCH_DONE_BIT           (1U << 1)
@@ -105,10 +117,12 @@ static int16_t          *s_play_ring       = NULL; /* PSRAM: 128 KB */
 static size_t            s_play_head       = 0;
 static size_t            s_play_tail       = 0;
 static size_t            s_play_count      = 0;
+static atomic_size_t     s_play_count_atom = 0;
 static uint64_t          s_played_samples  = 0;
 static float             s_play_rms        = 0.0f;
 static uint8_t           s_volume          = 70;
-static bool              s_pa_enabled      = false;
+static volatile bool     s_pa_enabled      = false;
+static bool              s_vol_curve_duplex = false;
 
 /* Streaming playback telemetry & adaptive jitter buffer state (protected by s_play_mtx) */
 static bool              s_stream_active       = false;
@@ -128,11 +142,14 @@ static int16_t          *s_sfx_buf         = NULL; /* PSRAM: 8 KB */
 static size_t            s_sfx_pos         = 0;
 static size_t            s_sfx_len         = 0;
 static orb_voice_dsp_t   s_voice_dsp;
-static bool              s_duck_target     = false;
+static _Atomic float     s_local_preduck_gain = 1.0f;
+static _Atomic float     s_server_duck_gain   = 1.0f;
 static float             s_duck_gain       = 1.0f;
+static portMUX_TYPE      s_duck_spinlock   = portMUX_INITIALIZER_UNLOCKED;
+static orb_preduck_ctrl_t s_preduck_ctrl   = {0};
 static TaskHandle_t      s_play_task       = NULL;
 
-/* Microphone / AFE capture state */
+/* Microphone / AFE / Direct Linear AEC capture state */
 static SemaphoreHandle_t        s_mic_mtx        = NULL;
 static EventGroupHandle_t       s_mic_events     = NULL;
 static volatile bool            s_mic_running    = false;
@@ -146,10 +163,35 @@ static uint32_t                 s_mic_stat_frames = 0;
 static uint16_t                 s_mic_pre_peak   = 0;
 static uint16_t                 s_mic_post_peak  = 0;
 static uint32_t                 s_mic_limited_cnt = 0;
-static bool                     s_afe_aec_active = false;
+
+/* Stage 2/3/4/6 full-duplex diagnostics (window counters reset on get_stats(reset=true)) */
+static atomic_uint              s_stat_clip_m1     = 0;
+static atomic_uint              s_stat_clip_m2     = 0;
+static atomic_uint              s_stat_clip_m3     = 0;
+static atomic_uint              s_stat_dtd_trig    = 0;
+static atomic_uint              s_stat_dtd_false   = 0;
+static atomic_uint              s_stat_preduck_cnt = 0;
+static atomic_uint              s_stat_srvduck_cnt = 0;
+static atomic_uint              s_stat_aec_diverge = 0;
+static double                   s_stat_erle_lin_sum = 0.0;
+static uint32_t                 s_stat_erle_lin_cnt = 0;
+
+static volatile bool            s_afe_aec_active = false;
 static bool                     s_afe_vad_active = false;
+static bool                     s_direct_aec_mode = false;
 static const esp_afe_sr_iface_t *s_afe_handle    = NULL;
 static esp_afe_sr_data_t        *s_afe_data      = NULL;
+
+/* Persistent direct esp_aec.h FP32 linear AEC + dual-mic combiner + post-filter + SPSC */
+static aec_handle_t            *s_aec_inst       = NULL;
+static int                      s_aec_chunksize  = ORB_AEC_POST_BLOCK_SAMPLES;
+static orb_m12_combiner_t       s_m12_comb       = {0};
+static orb_aec_post_t           s_aec_post       = {0};
+static orb_aec_spsc_item_t     *s_aec_spsc       = NULL; /* PSRAM: 8 x ~1 KB */
+static atomic_uint              s_aec_spsc_head  = 0;
+static atomic_uint              s_aec_spsc_tail  = 0;
+static SemaphoreHandle_t        s_aec_spsc_sem   = NULL;
+
 static TaskHandle_t             s_cli_task       = NULL;
 static orb_hal_cli_cb_t         s_cli_cb         = NULL;
 static StaticTask_t             s_afe_feed_tcb;
@@ -274,10 +316,18 @@ static bool render_mixed_frame(int16_t *out_320)
         s_stat_min_buf_ms = pre_ms;
     }
 
-    /* Smooth click-free ducking gain ramp (-14.0 dB = 0.20x): 40 ms fade-down, 180 ms fade-up */
-    static const float k_duck_min      = 0.20f;
-    static const float k_duck_down_step = (1.0f - 0.20f) / 640.0f;  /* 40 ms @ 16 kHz */
-    static const float k_duck_up_step   = (1.0f - 0.20f) / 2880.0f; /* 180 ms @ 16 kHz */
+    /*
+     * Stage 4 two-tier playback ducking: independently combine Tier-1 local pre-duck
+     * (-8.0 dB / 0.40x) and Tier-2 server duck (-14.0 dB / 0.20x) via fminf() without
+     * lock contention between Core 1 audio and Core 0 network threads.
+     *   - Downward slope: 0.00125/sample -> 1.0->0.40 in 30 ms, 1.0->0.20 in 40 ms
+     *   - Upward slope:   0.60/2880/sample -> 0.40->1.0 in 180 ms
+     */
+    float g_loc = atomic_load_explicit(&s_local_preduck_gain, memory_order_relaxed);
+    float g_srv = atomic_load_explicit(&s_server_duck_gain, memory_order_relaxed);
+    float duck_target = (g_loc < g_srv) ? g_loc : g_srv;
+    static const float k_duck_down_step = (1.0f - ORB_PREDUCK_LOCAL_GAIN) / 480.0f;  /* 30 ms to -8 dB */
+    static const float k_duck_up_step   = (1.0f - ORB_PREDUCK_LOCAL_GAIN) / 2880.0f; /* 180 ms restore */
 
     bool allow_stream = !s_jbuf.buffering;
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
@@ -286,14 +336,12 @@ static bool render_mixed_frame(int16_t *out_320)
         int32_t s_stream = 0;
         int32_t s_sfx    = 0;
 
-        if (s_duck_target) {
-            if (s_duck_gain > k_duck_min) {
-                s_duck_gain -= k_duck_down_step;
-                if (s_duck_gain < k_duck_min) s_duck_gain = k_duck_min;
-            }
-        } else if (s_duck_gain < 1.0f) {
+        if (s_duck_gain > duck_target) {
+            s_duck_gain -= k_duck_down_step;
+            if (s_duck_gain < duck_target) s_duck_gain = duck_target;
+        } else if (s_duck_gain < duck_target) {
             s_duck_gain += k_duck_up_step;
-            if (s_duck_gain > 1.0f) s_duck_gain = 1.0f;
+            if (s_duck_gain > duck_target) s_duck_gain = duck_target;
         }
 
         if (has_stream) {
@@ -372,6 +420,7 @@ static bool render_mixed_frame(int16_t *out_320)
         s_stat_rms_sq_sum += (double)rms * (double)rms;
         s_stat_rms_frames++;
     }
+    atomic_store_explicit(&s_play_count_atom, s_play_count, memory_order_relaxed);
     xSemaphoreGive(s_play_mtx);
 
     s_play_rms = rms;
@@ -452,7 +501,8 @@ static void audio_play_task(void *arg)
                 vTaskDelay(pdMS_TO_TICKS(ORB_AUDIO_FRAME_MS));
             }
             idle_frames++;
-            if (idle_frames >= ORB_PA_IDLE_FRAMES) {
+            uint32_t idle_limit = s_afe_aec_active ? ORB_PA_IDLE_DUPLEX_FRAMES : ORB_PA_IDLE_FRAMES;
+            if (idle_frames >= idle_limit) {
                 pa_set(false);
                 idle_frames = 0;
                 s_play_rms = 0.0f;
@@ -572,6 +622,40 @@ static esp_err_t init_i2s_duplex_tdm(void)
     return s_i2s_data_if ? ESP_OK : ESP_FAIL;
 }
 
+static void apply_speaker_vol_curve(bool duplex)
+{
+    if (!s_spk_dev) return;
+
+    /*
+     * Stage 1 dual ES8311 DAC volume curves (hw_gain = 0 dB since NS4150B VDD = 3.3 V ==
+     * ES8311 AVDD = 3.3 V; pre-DAC voice DSP keeps soft-limiter ceiling < -6.02 dBFS):
+     *   - Non-duplex (!duplex): vol=0 -> -96.0 dB, vol=10 -> -22.8 dB, vol=100 -> +6.0 dB (0xCB)
+     *   - Full-duplex AEC (duplex): vol=0 -> -96.0 dB, vol=10 -> -22.8 dB,
+     *     vol=70 -> -3.6 dB (0xB8), vol=100 -> +1.5 dB (0xC2)
+     *     Keeps 3.3V NS4150B + 1511 micro-speaker in <2.5% linear THD zone for high linear ERLE.
+     */
+    static const esp_codec_dev_vol_map_t k_vol_map_normal[3] = {
+        { .vol = 0,   .db_value = -96.0f },
+        { .vol = 10,  .db_value = -22.8f },
+        { .vol = 100, .db_value =   6.0f },
+    };
+    static const esp_codec_dev_vol_map_t k_vol_map_duplex[4] = {
+        { .vol = 0,   .db_value = -96.0f },
+        { .vol = 10,  .db_value = -22.8f },
+        { .vol = 70,  .db_value =  -3.6f },
+        { .vol = 100, .db_value =   1.5f },
+    };
+
+    esp_codec_dev_vol_curve_t curve = {
+        .vol_map = (esp_codec_dev_vol_map_t *)(duplex ? k_vol_map_duplex : k_vol_map_normal),
+        .count   = duplex ? 4 : 3,
+    };
+    (void)esp_codec_dev_set_vol_curve(s_spk_dev, &curve);
+    s_vol_curve_duplex = duplex;
+    esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
+    esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
+}
+
 static esp_err_t init_codecs(void)
 {
     i2c_master_bus_handle_t i2c_bus = bsp_i2c_get_handle();
@@ -683,30 +767,6 @@ static esp_err_t init_codecs(void)
     }
 
     if (s_spk_dev) {
-        /*
-         * Clip-free high-loudness ES8311 DAC volume curve (hw_gain = 0 dB since
-         * NS4150B VDD = VCC3V3 = 3.3 V == ES8311 AVDD = 3.3 V):
-         * Pre-DAC voice stream runs through Voice EQ (350 Hz HPF + 2.5 kHz +5 dB)
-         * + 4:1 speech DRC (~-12 dBFS active RMS) + C1 soft limiter strictly < -6.02 dBFS
-         * (16384), so ES8311 DAC digital gain safely reaches +6.0 dB (REG32 = 0xCB)
-         * at vol=100% with zero digital DAC clipping:
-         *   vol=0   -> -96.0 dB (hardware mute + PA off)
-         *   vol=10  -> -22.8 dB (DAC reg 0x91: gentle quiet level)
-         *   vol=70  ->  -3.6 dB (DAC reg 0xB8: crisp desktop default)
-         *   vol=100 ->  +6.0 dB (DAC reg 0xCB: max clean speaker ceiling)
-         * Even 3.20 dB per 10% step across 10..100 without clipping.
-         */
-        static const esp_codec_dev_vol_map_t k_es8311_vol_map[3] = {
-            { .vol = 0,   .db_value = -96.0f },
-            { .vol = 10,  .db_value = -22.8f },
-            { .vol = 100, .db_value =   6.0f },
-        };
-        esp_codec_dev_vol_curve_t curve = {
-            .vol_map = (esp_codec_dev_vol_map_t *)k_es8311_vol_map,
-            .count   = 3,
-        };
-        (void)esp_codec_dev_set_vol_curve(s_spk_dev, &curve);
-
         esp_codec_dev_sample_info_t tx_fs = {
             .bits_per_sample = ORB_AUDIO_BITS_PER_SAMPLE,
             .channel         = 1,
@@ -715,8 +775,7 @@ static esp_err_t init_codecs(void)
             .mclk_multiple   = 256,
         };
         if (esp_codec_dev_open(s_spk_dev, &tx_fs) == ESP_CODEC_DEV_OK) {
-            esp_codec_dev_set_out_vol(s_spk_dev, s_volume);
-            esp_codec_dev_set_out_mute(s_spk_dev, s_volume == 0);
+            apply_speaker_vol_curve(false);
         } else {
             ESP_LOGW(TAG, "ES8311 open failed");
         }
@@ -776,12 +835,14 @@ esp_err_t orb_hal_audio_init(void)
     s_play_wake_sem = xSemaphoreCreateBinary();
     s_mic_mtx       = xSemaphoreCreateMutex();
     s_mic_events    = xEventGroupCreate();
+    s_aec_spsc_sem  = xSemaphoreCreateBinary();
 
     s_play_ring = (int16_t *)psram_calloc(ORB_PLAY_RING_SAMPLES, sizeof(int16_t));
     s_sfx_buf   = (int16_t *)psram_calloc(ORB_SFX_BUF_SAMPLES, sizeof(int16_t));
+    s_aec_spsc  = (orb_aec_spsc_item_t *)psram_calloc(ORB_AEC_SPSC_SLOTS, sizeof(orb_aec_spsc_item_t));
 
     if (!s_play_mtx || !s_play_wake_sem || !s_mic_mtx || !s_mic_events ||
-        !s_play_ring || !s_sfx_buf) {
+        !s_aec_spsc_sem || !s_play_ring || !s_sfx_buf || !s_aec_spsc) {
         ESP_LOGE(TAG, "Audio buffer/primitive allocation failed");
         return ESP_ERR_NO_MEM;
     }
@@ -865,11 +926,50 @@ esp_err_t orb_hal_audio_read_mic(void *dst, size_t bytes, size_t *bytes_read)
     return ESP_OK;
 }
 
-/* ---- ESP-SR AFE Feed & Fetch Tasks ---- */
+/* ---- Direct Linear AEC + ESP-SR AFE Feed & Fetch Tasks ---- */
 
-static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech, bool aec_active)
+static bool aec_ensure_instance(bool force_recreate)
 {
-    /* Measure post-AFE pre-gain RMS & peak before digital speech calibration */
+    if (force_recreate && s_aec_inst) {
+        aec_destroy(s_aec_inst);
+        s_aec_inst = NULL;
+    }
+    if (s_aec_inst) {
+        return true;
+    }
+
+    aec_config_t aec_cfg = {
+        .mic_num       = 1,
+        .ref_num       = 1,
+        .out_num       = 1,
+        .filter_length = 4,                        /* 4 x 512 = 128 ms FP32 PBFDAF */
+        .sample_rate   = ORB_AUDIO_SAMPLE_RATE,    /* 16000 Hz */
+        .caps          = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT,
+        .mode          = AEC_MODE_FD_HIGH_PERF,    /* FP32 + double-talk step freeze + PA restart */
+        .nlp_level     = AEC_NLP_LEVEL_NORMAL,     /* Placeholder only: NEVER call aec_nlp_process() */
+    };
+    s_aec_inst = aec_create_from_config(&aec_cfg);
+    if (!s_aec_inst) {
+        ESP_LOGE(TAG, "aec_create_from_config(FD_HIGH_PERF, flen=4) failed");
+        return false;
+    }
+    s_aec_chunksize = aec_get_chunksize(s_aec_inst);
+    if (s_aec_chunksize <= 0 || s_aec_chunksize > (int)ORB_AEC_POST_BLOCK_SAMPLES) {
+        s_aec_chunksize = (int)ORB_AEC_POST_BLOCK_SAMPLES;
+    }
+    if (force_recreate) {
+        orb_aec_post_notify_aec_reset(&s_aec_post);
+    } else {
+        orb_m12_combiner_reset(&s_m12_comb);
+        orb_aec_post_init(&s_aec_post);
+    }
+    return true;
+}
+
+static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech,
+                                   bool dtd_near_active, bool aec_active)
+{
+    /* Measure post-AEC pre-gain RMS & peak before statement-level uplink calibration */
     float pre_rms = compute_rms_i16(pcm_320, ORB_AUDIO_FRAME_SAMPLES);
     uint16_t pre_pk = 0U;
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
@@ -878,9 +978,10 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech, bool aec_a
         if ((uint16_t)a > pre_pk) pre_pk = (uint16_t)a;
     }
 
-    /* P1-1: AEC-safe post-AFE noise-gated (+12 dB above -36 dBFS, 0 dB below -42 dBFS) + -1 dBFS limiter */
+    /* Stage 5: Statement-level 360 ms hold constant-gain (+12.5 dB) leveler + -1 dBFS C1 soft limiter */
     uint32_t limited = 0U;
-    orb_uplink_dsp_process_frame(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES, &limited);
+    orb_uplink_dsp_process_frame_ex(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES,
+                                    dtd_near_active, &limited);
 
     float post_rms = compute_rms_i16(pcm_320, ORB_AUDIO_FRAME_SAMPLES);
     uint16_t post_pk = 0U;
@@ -953,9 +1054,265 @@ static void log_audio_stack_hwm(const char *reason)
              raw_hwm, (unsigned)ORB_MIC_RAW_STACK_BYTES);
 }
 
+static __attribute__((noinline)) void aec_direct_feed_loop(void)
+{
+    const size_t chunk = (size_t)s_aec_chunksize;
+    const size_t chunk_bytes = chunk * sizeof(int16_t);
+    const size_t tdm_samples = chunk * ORB_ES7210_TDM_SLOTS;
+
+    /* 16-byte aligned internal SRAM buffers (3 KB total) required by ESP32-S3 PIE SIMD */
+    int16_t *mic_512 = (int16_t *)heap_caps_aligned_alloc(
+        16, chunk_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    int16_t *ref_512 = (int16_t *)heap_caps_aligned_alloc(
+        16, chunk_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    int16_t *lin_512 = (int16_t *)heap_caps_aligned_alloc(
+        16, chunk_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+
+    int16_t *tdm_buf  = (int16_t *)psram_calloc(tdm_samples, sizeof(int16_t));
+    int16_t *mic1_tmp = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+    int16_t *mic2_tmp = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+
+    if (!mic_512 || !ref_512 || !lin_512 || !tdm_buf || !mic1_tmp || !mic2_tmp ||
+        (((uintptr_t)mic_512 | (uintptr_t)ref_512 | (uintptr_t)lin_512) & 15U) != 0U) {
+        ESP_LOGE(TAG, "aec_direct_feed_loop: aligned SRAM / PSRAM buffer alloc failed");
+        heap_caps_free(mic_512);
+        heap_caps_free(ref_512);
+        heap_caps_free(lin_512);
+        free(tdm_buf);
+        free(mic1_tmp);
+        free(mic2_tmp);
+        return;
+    }
+
+    ESP_LOGI(TAG,
+             "Direct FP32 linear AEC feed running (chunk=%u, FD_HIGH_PERF flen=4, no black-box NLP, 16B-aligned INT=%u B, stack=%u B PSRAM)",
+             (unsigned)chunk, (unsigned)(3U * chunk_bytes), (unsigned)ORB_AFE_FEED_STACK_BYTES);
+
+    uint32_t feed_chunks = 0U;
+    while (s_mic_running) {
+        if (!s_mic_dev || !s_aec_inst) {
+            vTaskDelay(pdMS_TO_TICKS(ORB_AUDIO_FRAME_MS));
+            continue;
+        }
+        int ret = esp_codec_dev_read(s_mic_dev, tdm_buf, (int)(tdm_samples * sizeof(int16_t)));
+        if (ret != ESP_CODEC_DEV_OK) {
+            vTaskDelay(pdMS_TO_TICKS(5));
+            continue;
+        }
+
+        uint32_t c1 = 0U, c2 = 0U, c3 = 0U;
+        for (size_t i = 0; i < chunk; i++) {
+            const int16_t *slot = &tdm_buf[i * ORB_ES7210_TDM_SLOTS];
+            int16_t s0 = slot[ORB_ES7210_SLOT_MIC1];
+            int16_t rf = slot[ORB_ES7210_SLOT_REF];
+            int16_t s2 = slot[ORB_ES7210_SLOT_MIC2];
+            mic1_tmp[i] = s0;
+            mic2_tmp[i] = s2;
+            ref_512[i]  = rf;
+            if (s0 >= 32700 || s0 <= -32700) c1++;
+            if (s2 >= 32700 || s2 <= -32700) c2++;
+            if (rf >= 32700 || rf <= -32700) c3++;
+        }
+        if (c1) atomic_fetch_add_explicit(&s_stat_clip_m1, c1, memory_order_relaxed);
+        if (c2) atomic_fetch_add_explicit(&s_stat_clip_m2, c2, memory_order_relaxed);
+        if (c3) atomic_fetch_add_explicit(&s_stat_clip_m3, c3, memory_order_relaxed);
+
+        /* Stage 2: Polarity-checked LTI dual-mic sum (or single MIC1 fallback) */
+        bool m12_just_decided = false;
+        (void)orb_m12_combiner_process(&s_m12_comb, mic1_tmp, mic2_tmp, mic_512, chunk, &m12_just_decided);
+        if (m12_just_decided) {
+            if (s_m12_comb.use_sum) {
+                ESP_LOGI(TAG, "Dual-mic LTI sum ENABLED (rho12=%.3f >= %.2f)",
+                         (double)s_m12_comb.rho_12, (double)ORB_M12_RHO_THRESHOLD);
+            } else {
+                ESP_LOGW(TAG, "Dual-mic polarity check rho12=%.3f < %.2f; falling back to single MIC1",
+                         (double)s_m12_comb.rho_12, (double)ORB_M12_RHO_THRESHOLD);
+            }
+        }
+
+        if (s_erle_meas_active) {
+            for (size_t i = 0; i < chunk; i++) {
+                double dm = (double)mic_512[i] / 32768.0;
+                double dr = (double)ref_512[i] / 32768.0;
+                s_erle_mic1_sq += dm * dm;
+                s_erle_ref_sq  += dr * dr;
+                int32_t am = mic_512[i] < 0 ? -(int32_t)mic_512[i] : (int32_t)mic_512[i];
+                int32_t ar = ref_512[i] < 0 ? -(int32_t)ref_512[i] : (int32_t)ref_512[i];
+                if (am > 32767) am = 32767;
+                if (ar > 32767) ar = 32767;
+                if ((uint16_t)am > s_erle_mic1_pk) s_erle_mic1_pk = (uint16_t)am;
+                if ((uint16_t)ar > s_erle_ref_pk)  s_erle_ref_pk  = (uint16_t)ar;
+            }
+            s_erle_feed_n += (uint32_t)chunk;
+        }
+
+        /* Stage 3a: Pure linear FP32 AEC ONLY (NEVER call aec_nlp_process!) */
+        aec_linear_process(s_aec_inst, mic_512, ref_512, lin_512);
+
+        /* Stage 3b: Dual-path pre-NLP DTD + coherent post-filter + G.168 pink TPDF CNG */
+        bool playback_active = s_pa_enabled &&
+                               (atomic_load_explicit(&s_play_count_atom, memory_order_relaxed) > 0U);
+        uint32_t now_ms = orb_platform_uptime_ms();
+        taskENTER_CRITICAL(&s_duck_spinlock);
+        float boost_db = orb_preduck_ctrl_get_boost_db(&s_preduck_ctrl, now_ms);
+        taskEXIT_CRITICAL(&s_duck_spinlock);
+
+        uint32_t prev_dtd_cnt = s_aec_post.dtd_trigger_count;
+        orb_aec_post_info_t post_info;
+        orb_aec_post_process_512(&s_aec_post, mic_512, ref_512, lin_512, lin_512,
+                                 playback_active, boost_db, &post_info);
+        uint32_t dtd_delta = s_aec_post.dtd_trigger_count - prev_dtd_cnt;
+        if (dtd_delta > 0U) {
+            atomic_fetch_add_explicit(&s_stat_dtd_trig, dtd_delta, memory_order_relaxed);
+        }
+
+        /* Stage 4: Tier-1 local coherent pre-duck (-8.0 dB / 0.40x) */
+        bool pd_trig = false;
+        bool pd_false = false;
+        taskENTER_CRITICAL(&s_duck_spinlock);
+        float local_gain = orb_preduck_ctrl_step(&s_preduck_ctrl,
+                                                 playback_active,
+                                                 post_info.tier1_preduck_req,
+                                                 post_info.dtd_near_active,
+                                                 now_ms,
+                                                 &pd_trig,
+                                                 &pd_false);
+        taskEXIT_CRITICAL(&s_duck_spinlock);
+        atomic_store_explicit(&s_local_preduck_gain, local_gain, memory_order_relaxed);
+
+        if (pd_trig) {
+            atomic_fetch_add_explicit(&s_stat_preduck_cnt, 1U, memory_order_relaxed);
+        }
+        if (pd_false) {
+            atomic_fetch_add_explicit(&s_stat_dtd_false, 1U, memory_order_relaxed);
+        }
+
+        if (post_info.far_only_active && post_info.erle_lin_db > 0.0f) {
+            xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
+            s_stat_erle_lin_sum += (double)post_info.erle_lin_db;
+            s_stat_erle_lin_cnt++;
+            xSemaphoreGive(s_mic_mtx);
+        }
+
+        /* Divergence recovery at safe point (sole owner of s_aec_inst) */
+        if (post_info.diverged) {
+            atomic_fetch_add_explicit(&s_stat_aec_diverge, 1U, memory_order_relaxed);
+            ESP_LOGW(TAG, "Linear AEC divergence detected (erle=%.1f dB) -> recreating s_aec_inst",
+                     (double)post_info.erle_lin_db);
+            (void)aec_ensure_instance(true);
+        }
+
+        /* Push processed 512-sample block + dtd_near_active to PSRAM SPSC queue */
+        if (s_mic_running && s_aec_spsc) {
+            unsigned tail = atomic_load_explicit(&s_aec_spsc_tail, memory_order_relaxed);
+            unsigned next = (tail + 1U) % ORB_AEC_SPSC_SLOTS;
+            unsigned head = atomic_load_explicit(&s_aec_spsc_head, memory_order_acquire);
+            if (next == head) {
+                /* Drop oldest slot rather than blocking I2S RX */
+                atomic_store_explicit(&s_aec_spsc_head, (head + 1U) % ORB_AEC_SPSC_SLOTS,
+                                      memory_order_release);
+            }
+            orb_aec_spsc_item_t *slot_out = &s_aec_spsc[tail];
+            memcpy(slot_out->pcm, lin_512, chunk_bytes);
+            slot_out->samples         = (uint16_t)chunk;
+            slot_out->dtd_near_active = post_info.dtd_near_active;
+            atomic_store_explicit(&s_aec_spsc_tail, next, memory_order_release);
+            if (s_aec_spsc_sem) {
+                xSemaphoreGive(s_aec_spsc_sem);
+            }
+        }
+
+        feed_chunks++;
+        /* Log stack HWM after ~2 s (64 x 32 ms) and every ~15 s (469 x 32 ms) */
+        if (feed_chunks == 64U || (feed_chunks % 469U) == 0U) {
+            log_audio_stack_hwm(feed_chunks == 64U ? "2s" : "15s");
+        }
+    }
+
+    log_audio_stack_hwm("stop");
+    heap_caps_free(mic_512);
+    heap_caps_free(ref_512);
+    heap_caps_free(lin_512);
+    free(tdm_buf);
+    free(mic1_tmp);
+    free(mic2_tmp);
+}
+
+static __attribute__((noinline)) void aec_direct_fetch_loop(void)
+{
+    int16_t *fifo     = (int16_t *)psram_calloc(ORB_REFRAME_FIFO_SAMPLES, sizeof(int16_t));
+    uint8_t *fifo_dtd = (uint8_t *)psram_calloc(ORB_REFRAME_FIFO_SAMPLES, sizeof(uint8_t));
+    if (!fifo || !fifo_dtd) {
+        ESP_LOGE(TAG, "aec_direct_fetch_loop: PSRAM FIFO alloc failed");
+        free(fifo);
+        free(fifo_dtd);
+        return;
+    }
+
+    size_t fifo_len = 0U;
+    while (s_mic_running) {
+        if (s_aec_spsc_sem) {
+            (void)xSemaphoreTake(s_aec_spsc_sem, pdMS_TO_TICKS(50));
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+
+        while (s_mic_running && s_aec_spsc) {
+            unsigned head = atomic_load_explicit(&s_aec_spsc_head, memory_order_relaxed);
+            unsigned tail = atomic_load_explicit(&s_aec_spsc_tail, memory_order_acquire);
+            if (head == tail) break;
+
+            const orb_aec_spsc_item_t *it = &s_aec_spsc[head];
+            size_t got = (size_t)it->samples;
+            if (got > ORB_AEC_POST_BLOCK_SAMPLES) got = ORB_AEC_POST_BLOCK_SAMPLES;
+            uint8_t dtd_flag = it->dtd_near_active ? 1U : 0U;
+
+            size_t offset = 0U;
+            while (offset < got) {
+                size_t space = ORB_REFRAME_FIFO_SAMPLES - fifo_len;
+                size_t copy  = (got - offset) < space ? (got - offset) : space;
+                memcpy(&fifo[fifo_len], &it->pcm[offset], copy * sizeof(int16_t));
+                memset(&fifo_dtd[fifo_len], dtd_flag, copy);
+                fifo_len += copy;
+                offset   += copy;
+
+                while (fifo_len >= ORB_AUDIO_FRAME_SAMPLES) {
+                    bool frame_dtd = false;
+                    for (size_t k = 0; k < ORB_AUDIO_FRAME_SAMPLES; k++) {
+                        if (fifo_dtd[k]) {
+                            frame_dtd = true;
+                            break;
+                        }
+                    }
+                    deliver_mic_frame_20ms(fifo, s_afe_vad_active && frame_dtd, frame_dtd, true);
+                    fifo_len -= ORB_AUDIO_FRAME_SAMPLES;
+                    if (fifo_len > 0U) {
+                        memmove(fifo, &fifo[ORB_AUDIO_FRAME_SAMPLES], fifo_len * sizeof(int16_t));
+                        memmove(fifo_dtd, &fifo_dtd[ORB_AUDIO_FRAME_SAMPLES], fifo_len);
+                    }
+                }
+            }
+
+            atomic_store_explicit(&s_aec_spsc_head, (head + 1U) % ORB_AEC_SPSC_SLOTS,
+                                  memory_order_release);
+        }
+    }
+
+    free(fifo);
+    free(fifo_dtd);
+}
+
 static void afe_feed_task(void *arg)
 {
     (void)arg;
+    if (s_direct_aec_mode) {
+        aec_direct_feed_loop();
+        s_afe_feed_task = NULL;
+        xEventGroupSetBits(s_mic_events, EVT_FEED_DONE_BIT);
+        vTaskDelete(NULL);
+        return;
+    }
+
     int chunksize = s_afe_handle->get_feed_chunksize(s_afe_data);
     int afe_ch    = s_afe_handle->get_feed_channel_num(s_afe_data);
     if (chunksize <= 0) chunksize = 256;
@@ -1044,6 +1401,14 @@ static void afe_feed_task(void *arg)
 static void afe_fetch_task(void *arg)
 {
     (void)arg;
+    if (s_direct_aec_mode) {
+        aec_direct_fetch_loop();
+        s_afe_fetch_task = NULL;
+        xEventGroupSetBits(s_mic_events, EVT_FETCH_DONE_BIT);
+        vTaskDelete(NULL);
+        return;
+    }
+
     int16_t *fifo = (int16_t *)psram_calloc(ORB_REFRAME_FIFO_SAMPLES, sizeof(int16_t));
     if (!fifo) {
         ESP_LOGE(TAG, "afe_fetch_task: PSRAM FIFO alloc failed");
@@ -1074,7 +1439,7 @@ static void afe_fetch_task(void *arg)
             offset   += copy;
 
             while (fifo_len >= ORB_AUDIO_FRAME_SAMPLES) {
-                deliver_mic_frame_20ms(fifo, vad_speech, s_afe_aec_active);
+                deliver_mic_frame_20ms(fifo, vad_speech, false, s_afe_aec_active);
                 fifo_len -= ORB_AUDIO_FRAME_SAMPLES;
                 if (fifo_len > 0) {
                     memmove(fifo, &fifo[ORB_AUDIO_FRAME_SAMPLES], fifo_len * sizeof(int16_t));
@@ -1118,7 +1483,7 @@ static void raw_mic_task(void *arg)
         for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
             mono_buf[i] = tdm_buf[i * ORB_ES7210_TDM_SLOTS + ORB_ES7210_SLOT_MIC1];
         }
-        deliver_mic_frame_20ms(mono_buf, false, false);
+        deliver_mic_frame_20ms(mono_buf, false, false, false);
     }
 
     free(tdm_buf);
@@ -1156,88 +1521,71 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
     const orb_audio_mic_cfg_t *c = cfg ? cfg : &def;
 
     xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
-    s_mic_cb          = cb;
-    s_mic_cb_ctx      = user_ctx;
-    s_mic_rms         = 0.0f;
+    s_mic_cb            = cb;
+    s_mic_cb_ctx        = user_ctx;
+    s_mic_rms           = 0.0f;
     orb_uplink_dsp_reset(&s_uplink_dsp);
-    s_mic_pre_sq_sum  = 0.0;
-    s_mic_post_sq_sum = 0.0;
-    s_mic_stat_frames = 0;
-    s_mic_pre_peak    = 0;
-    s_mic_post_peak   = 0;
-    s_mic_limited_cnt = 0;
-    s_afe_aec_active  = false;
-    s_afe_vad_active  = false;
-    s_mic_running     = true;
+    s_mic_pre_sq_sum    = 0.0;
+    s_mic_post_sq_sum   = 0.0;
+    s_mic_stat_frames   = 0;
+    s_mic_pre_peak      = 0;
+    s_mic_post_peak     = 0;
+    s_mic_limited_cnt   = 0;
+    s_stat_erle_lin_sum = 0.0;
+    s_stat_erle_lin_cnt = 0;
+    s_afe_aec_active    = false;
+    s_afe_vad_active    = false;
+    s_direct_aec_mode   = false;
+    s_mic_running       = true;
     xSemaphoreGive(s_mic_mtx);
+
+    atomic_store_explicit(&s_stat_clip_m1, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_clip_m2, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_clip_m3, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_dtd_trig, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_dtd_false, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_preduck_cnt, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_srvduck_cnt, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_aec_diverge, 0U, memory_order_relaxed);
 
     xEventGroupClearBits(s_mic_events, EVT_FEED_DONE_BIT | EVT_FETCH_DONE_BIT | EVT_RAW_DONE_BIT);
 
-    bool use_afe = c->enable_aec || c->enable_ns || c->enable_vad;
-    if (use_afe) {
+    if (c->enable_aec) {
+        /*
+         * Stage 3 full-duplex path (MOSS Live): bypass AFE_TYPE_FD black-box NLP and call
+         * persistent direct `esp_aec.h` FP32 `aec_linear_process` + `orb_aec_post_t` +
+         * dual-mic LTI combiner + Stage 1 duplex ES8311 DAC curve (+1.5 dB @ 100%).
+         */
         size_t int_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         size_t ps_before  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+        bool reused = (s_aec_inst != NULL);
 
-        /*
-         * Full-duplex AEC sessions (MOSS Live) use AFE_TYPE_FD + AEC_MODE_FD_HIGH_PERF
-         * (flen=4, NLP_AGGR, NS off): real-board verified 32.3 dB Turn-2 ERLE across
-         * PA pauses (vs 11.1 dB on legacy AFE_TYPE_VC/VOIP), -56.3 dBFS residual echo,
-         * r=+0.85..0.90 double-talk voice fidelity, 36.8% Core 1 CPU, and 6.1 KB free
-         * feed stack. Non-AEC capture (Meeting / Frame) retains AFE_TYPE_VC + WebRTC NS.
-         */
-        afe_type_t afe_type = c->enable_aec ? AFE_TYPE_FD : AFE_TYPE_VC;
-        afe_config_t *afe_cfg = afe_config_init(
-            ORB_AFE_INPUT_FORMAT, NULL, afe_type, AFE_MODE_LOW_COST);
-        if (afe_cfg) {
-            afe_cfg->aec_init               = c->enable_aec;
-            afe_cfg->aec_mode               = c->enable_aec ? AEC_MODE_FD_HIGH_PERF : AEC_MODE_VOIP_LOW_COST;
-            afe_cfg->aec_filter_length      = 4;
-            afe_cfg->aec_nlp_level          = AEC_NLP_LEVEL_AGGR;
-#if ORB_AUDIO_AFE_DUAL_MIC
-            afe_cfg->se_init                = true;
-#else
-            afe_cfg->se_init                = false;
-#endif
-            afe_cfg->ns_init                = c->enable_aec ? false : c->enable_ns;
-            afe_cfg->ns_model_name          = NULL; /* WebRTC NS */
-            afe_cfg->afe_ns_mode            = AFE_NS_MODE_WEBRTC;
-            afe_cfg->vad_init               = c->enable_vad;
-            afe_cfg->vad_mode               = VAD_MODE_2;
-            afe_cfg->vad_model_name         = NULL; /* WebRTC VAD */
-            afe_cfg->wakenet_init           = false;
-            afe_cfg->agc_init               = false;
-            afe_cfg->memory_alloc_mode      = AFE_MEMORY_ALLOC_MORE_PSRAM;
-            afe_cfg->afe_perferred_core     = 1;
-            afe_cfg->afe_perferred_priority = 5;
-            afe_cfg->afe_ringbuf_size       = 50;
-            afe_cfg->fixed_first_channel    = false;
-
-            afe_cfg = afe_config_check(afe_cfg);
-            s_afe_handle = esp_afe_handle_from_config(afe_cfg);
-            if (s_afe_handle) {
-                s_afe_data = s_afe_handle->create_from_config(afe_cfg);
-            }
-            afe_config_free(afe_cfg);
-        }
-
-        if (s_afe_handle && s_afe_data) {
+        if (aec_ensure_instance(false)) {
             size_t int_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
             size_t ps_after  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
-            s_afe_aec_active = c->enable_aec;
-            s_afe_vad_active = c->enable_vad;
+
+            atomic_store_explicit(&s_aec_spsc_head, 0U, memory_order_relaxed);
+            atomic_store_explicit(&s_aec_spsc_tail, 0U, memory_order_relaxed);
+            if (s_aec_spsc_sem) {
+                (void)xSemaphoreTake(s_aec_spsc_sem, 0);
+            }
+            taskENTER_CRITICAL(&s_duck_spinlock);
+            orb_preduck_ctrl_reset(&s_preduck_ctrl);
+            taskEXIT_CRITICAL(&s_duck_spinlock);
+            atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+
+            s_direct_aec_mode = true;
+            s_afe_aec_active  = true;
+            s_afe_vad_active  = c->enable_vad;
+            apply_speaker_vol_curve(true);
+
             ESP_LOGI(TAG,
-                     "ESP-SR AFE created (fmt=%s, feed=%d, fetch=%d, int_ram=-%u KB, psram=-%u KB)",
-                     ORB_AFE_INPUT_FORMAT,
-                     s_afe_handle->get_feed_chunksize(s_afe_data),
-                     s_afe_handle->get_fetch_chunksize(s_afe_data),
+                     "Direct FP32 linear AEC %s (mode=FD_HIGH_PERF, flen=4, chunk=%d, duplex_vol=ON, int_ram=-%u KB, psram=-%u KB)",
+                     reused ? "reused" : "created",
+                     s_aec_chunksize,
                      (unsigned)((int_before > int_after ? int_before - int_after : 0) / 1024),
                      (unsigned)((ps_before > ps_after ? ps_before - ps_after : 0) / 1024));
 
-            /*
-             * afe_feed_task only touches I2S RX + PSRAM + ESP-SR feed (no flash/NVS ops),
-             * so its stack can safely reside in PSRAM with an internal StaticTask_t TCB.
-             * afe_fetch_task invokes upper-layer callbacks and stays on an internal stack.
-             */
             s_afe_feed_stack = (StackType_t *)heap_caps_malloc(
                 ORB_AFE_FEED_STACK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (s_afe_feed_stack) {
@@ -1253,10 +1601,94 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
                                     ORB_AFE_FETCH_STACK_BYTES, NULL, 7, &s_afe_fetch_task, 1);
             return true;
         }
+        ESP_LOGW(TAG, "Direct linear AEC init failed; falling back to raw MIC1 capture");
+    } else {
+        /*
+         * Non-AEC capture (Meeting / Frame): reclaim any cached MOSS linear AEC PSRAM and
+         * keep the 100% isolated legacy AFE_TYPE_VC + WebRTC NS + WebRTC VAD path unchanged.
+         */
+        if (s_aec_inst) {
+            aec_destroy(s_aec_inst);
+            s_aec_inst = NULL;
+            orb_m12_combiner_reset(&s_m12_comb);
+            orb_aec_post_init(&s_aec_post);
+        }
+        if (s_vol_curve_duplex) {
+            apply_speaker_vol_curve(false);
+        }
 
-        ESP_LOGW(TAG, "ESP-SR AFE create failed; falling back to raw MIC1 capture");
-        s_afe_handle = NULL;
-        s_afe_data   = NULL;
+        bool use_afe = c->enable_ns || c->enable_vad;
+        if (use_afe) {
+            size_t int_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+            size_t ps_before  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+
+            afe_config_t *afe_cfg = afe_config_init(
+                ORB_AFE_INPUT_FORMAT, NULL, AFE_TYPE_VC, AFE_MODE_LOW_COST);
+            if (afe_cfg) {
+                afe_cfg->aec_init               = false;
+                afe_cfg->aec_mode               = AEC_MODE_VOIP_LOW_COST;
+                afe_cfg->aec_filter_length      = 4;
+                afe_cfg->aec_nlp_level          = AEC_NLP_LEVEL_AGGR;
+#if ORB_AUDIO_AFE_DUAL_MIC
+                afe_cfg->se_init                = true;
+#else
+                afe_cfg->se_init                = false;
+#endif
+                afe_cfg->ns_init                = c->enable_ns;
+                afe_cfg->ns_model_name          = NULL; /* WebRTC NS */
+                afe_cfg->afe_ns_mode            = AFE_NS_MODE_WEBRTC;
+                afe_cfg->vad_init               = c->enable_vad;
+                afe_cfg->vad_mode               = VAD_MODE_2;
+                afe_cfg->vad_model_name         = NULL; /* WebRTC VAD */
+                afe_cfg->wakenet_init           = false;
+                afe_cfg->agc_init               = false;
+                afe_cfg->memory_alloc_mode      = AFE_MEMORY_ALLOC_MORE_PSRAM;
+                afe_cfg->afe_perferred_core     = 1;
+                afe_cfg->afe_perferred_priority = 5;
+                afe_cfg->afe_ringbuf_size       = 50;
+                afe_cfg->fixed_first_channel    = false;
+
+                afe_cfg = afe_config_check(afe_cfg);
+                s_afe_handle = esp_afe_handle_from_config(afe_cfg);
+                if (s_afe_handle) {
+                    s_afe_data = s_afe_handle->create_from_config(afe_cfg);
+                }
+                afe_config_free(afe_cfg);
+            }
+
+            if (s_afe_handle && s_afe_data) {
+                size_t int_after = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+                size_t ps_after  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+                s_afe_aec_active = false;
+                s_afe_vad_active = c->enable_vad;
+                ESP_LOGI(TAG,
+                         "ESP-SR AFE_VC created (fmt=%s, feed=%d, fetch=%d, int_ram=-%u KB, psram=-%u KB)",
+                         ORB_AFE_INPUT_FORMAT,
+                         s_afe_handle->get_feed_chunksize(s_afe_data),
+                         s_afe_handle->get_fetch_chunksize(s_afe_data),
+                         (unsigned)((int_before > int_after ? int_before - int_after : 0) / 1024),
+                         (unsigned)((ps_before > ps_after ? ps_before - ps_after : 0) / 1024));
+
+                s_afe_feed_stack = (StackType_t *)heap_caps_malloc(
+                    ORB_AFE_FEED_STACK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (s_afe_feed_stack) {
+                    s_afe_feed_task = xTaskCreateStaticPinnedToCore(
+                        afe_feed_task, "orb_afe_feed",
+                        ORB_AFE_FEED_STACK_BYTES / sizeof(StackType_t),
+                        NULL, 6, s_afe_feed_stack, &s_afe_feed_tcb, 1);
+                } else {
+                    xTaskCreatePinnedToCore(afe_feed_task, "orb_afe_feed",
+                                            ORB_AFE_FEED_STACK_BYTES, NULL, 6, &s_afe_feed_task, 1);
+                }
+                xTaskCreatePinnedToCore(afe_fetch_task, "orb_afe_fetch",
+                                        ORB_AFE_FETCH_STACK_BYTES, NULL, 7, &s_afe_fetch_task, 1);
+                return true;
+            }
+
+            ESP_LOGW(TAG, "ESP-SR AFE create failed; falling back to raw MIC1 capture");
+            s_afe_handle = NULL;
+            s_afe_data   = NULL;
+        }
     }
 
     xTaskCreatePinnedToCore(raw_mic_task, "orb_mic_raw",
@@ -1266,11 +1698,12 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
 
 void orb_audio_mic_stop(void)
 {
-    if (!s_mic_running && !s_afe_data) {
+    if (!s_mic_running && !s_afe_data && !s_direct_aec_mode) {
         return;
     }
 
-    bool had_afe = (s_afe_data != NULL);
+    bool had_pipeline = (s_afe_data != NULL || s_direct_aec_mode);
+    bool was_direct   = s_direct_aec_mode;
 
     xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
     s_mic_running = false;
@@ -1279,7 +1712,11 @@ void orb_audio_mic_stop(void)
     s_mic_rms     = 0.0f;
     xSemaphoreGive(s_mic_mtx);
 
-    if (had_afe) {
+    if (was_direct && s_aec_spsc_sem) {
+        xSemaphoreGive(s_aec_spsc_sem);
+    }
+
+    if (had_pipeline) {
         xEventGroupWaitBits(s_mic_events,
                             EVT_FEED_DONE_BIT | EVT_FETCH_DONE_BIT,
                             pdTRUE, pdTRUE, pdMS_TO_TICKS(1000));
@@ -1289,17 +1726,41 @@ void orb_audio_mic_stop(void)
             heap_caps_free(s_afe_feed_stack);
             s_afe_feed_stack = NULL;
         }
-        if (s_afe_handle && s_afe_data) {
+        if (!was_direct && s_afe_handle && s_afe_data) {
             s_afe_handle->destroy(s_afe_data);
         }
-        s_afe_handle     = NULL;
-        s_afe_data       = NULL;
-        s_afe_aec_active = false;
-        s_afe_vad_active = false;
+        s_afe_handle      = NULL;
+        s_afe_data        = NULL;
+        s_direct_aec_mode = false;
+        s_afe_aec_active  = false;
+        s_afe_vad_active  = false;
     } else {
         xEventGroupWaitBits(s_mic_events,
                             EVT_RAW_DONE_BIT,
                             pdTRUE, pdTRUE, pdMS_TO_TICKS(500));
+    }
+
+    /* Reset local pre-duck and restore non-duplex speaker curve on exit from AEC */
+    taskENTER_CRITICAL(&s_duck_spinlock);
+    orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
+    taskEXIT_CRITICAL(&s_duck_spinlock);
+    atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+    if (s_vol_curve_duplex) {
+        apply_speaker_vol_curve(false);
+    }
+}
+
+void orb_audio_aec_release(void)
+{
+    if (s_mic_running) {
+        orb_audio_mic_stop();
+    }
+    if (s_aec_inst) {
+        aec_destroy(s_aec_inst);
+        s_aec_inst = NULL;
+        orb_m12_combiner_reset(&s_m12_comb);
+        orb_aec_post_init(&s_aec_post);
+        ESP_LOGI(TAG, "Persistent linear AEC instance released");
     }
 }
 
@@ -1337,6 +1798,7 @@ size_t orb_audio_play_write(const int16_t *pcm, size_t samples, uint32_t timeout
             }
             s_play_tail  = (s_play_tail + to_copy) % ORB_PLAY_RING_SAMPLES;
             s_play_count += to_copy;
+            atomic_store_explicit(&s_play_count_atom, s_play_count, memory_order_relaxed);
             written      += to_copy;
             xSemaphoreGive(s_play_mtx);
 
@@ -1362,15 +1824,20 @@ uint64_t orb_audio_play_flush(void)
     s_play_head        = 0;
     s_play_tail        = 0;
     s_play_count       = 0;
+    atomic_store_explicit(&s_play_count_atom, 0U, memory_order_relaxed);
     s_stream_active    = false;
     s_stream_had_audio = false;
     orb_jbuf_ctrl_stop(&s_jbuf);
     s_in_underrun      = false;
-    s_duck_target      = false;
+    atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+    atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
     s_duck_gain        = 1.0f;
     orb_voice_dsp_reset(&s_voice_dsp);
     uint64_t snapshot  = s_played_samples;
     xSemaphoreGive(s_play_mtx);
+    taskENTER_CRITICAL(&s_duck_spinlock);
+    orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
+    taskEXIT_CRITICAL(&s_duck_spinlock);
     s_play_rms = 0.0f;
     return snapshot;
 }
@@ -1453,17 +1920,22 @@ void orb_audio_play_set_stream_active(bool active)
         s_stream_had_audio = false;
         s_in_underrun      = false;
         orb_jbuf_ctrl_start_turn(&s_jbuf, orb_platform_uptime_ms());
-        s_duck_target      = false;
+        atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+        atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
         s_duck_gain        = 1.0f;
         orb_voice_dsp_reset(&s_voice_dsp);
     } else {
         orb_jbuf_ctrl_stop(&s_jbuf);
         s_stream_had_audio = false;
         s_in_underrun      = false;
-        s_duck_target      = false;
+        atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+        atomic_store_explicit(&s_server_duck_gain, 1.0f, memory_order_relaxed);
         wake = (s_play_count > 0);
     }
     xSemaphoreGive(s_play_mtx);
+    taskENTER_CRITICAL(&s_duck_spinlock);
+    orb_preduck_ctrl_on_playback_stop(&s_preduck_ctrl);
+    taskEXIT_CRITICAL(&s_duck_spinlock);
     if (wake && s_play_wake_sem) {
         xSemaphoreGive(s_play_wake_sem);
     }
@@ -1471,19 +1943,30 @@ void orb_audio_play_set_stream_active(bool active)
 
 void orb_audio_play_set_duck(bool duck)
 {
-    if (!s_play_mtx) return;
-    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
-    s_duck_target = duck;
-    xSemaphoreGive(s_play_mtx);
+    atomic_store_explicit(&s_server_duck_gain,
+                          duck ? ORB_PREDUCK_SERVER_GAIN : 1.0f,
+                          memory_order_relaxed);
+    if (duck) {
+        taskENTER_CRITICAL(&s_duck_spinlock);
+        orb_preduck_ctrl_on_server_confirm(&s_preduck_ctrl);
+        taskEXIT_CRITICAL(&s_duck_spinlock);
+        atomic_store_explicit(&s_local_preduck_gain, 1.0f, memory_order_relaxed);
+        atomic_fetch_add_explicit(&s_stat_srvduck_cnt, 1U, memory_order_relaxed);
+    }
+}
+
+void orb_audio_play_set_local_preduck(bool active)
+{
+    atomic_store_explicit(&s_local_preduck_gain,
+                          active ? ORB_PREDUCK_LOCAL_GAIN : 1.0f,
+                          memory_order_relaxed);
 }
 
 bool orb_audio_play_is_ducked(void)
 {
-    if (!s_play_mtx) return false;
-    xSemaphoreTake(s_play_mtx, portMAX_DELAY);
-    bool d = s_duck_target;
-    xSemaphoreGive(s_play_mtx);
-    return d;
+    float g_loc = atomic_load_explicit(&s_local_preduck_gain, memory_order_relaxed);
+    float g_srv = atomic_load_explicit(&s_server_duck_gain, memory_order_relaxed);
+    return (g_loc < 0.99f) || (g_srv < 0.99f);
 }
 
 void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
@@ -1542,15 +2025,43 @@ void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
         out->pre_rms_dbfs  = (pre_rms > 1e-5)  ? (float)(20.0 * log10(pre_rms))  : -96.0f;
         out->post_rms_dbfs = (post_rms > 1e-5) ? (float)(20.0 * log10(post_rms)) : -96.0f;
     }
+    out->m12_decided     = s_m12_comb.decided;
+    out->m12_sum_enabled = s_m12_comb.use_sum;
+    out->m12_rho         = s_m12_comb.rho_12;
+    if (s_stat_erle_lin_cnt > 0U) {
+        out->erle_lin_db = (float)(s_stat_erle_lin_sum / (double)s_stat_erle_lin_cnt);
+    }
     if (reset) {
-        s_mic_pre_sq_sum  = 0.0;
-        s_mic_post_sq_sum = 0.0;
-        s_mic_stat_frames = 0;
-        s_mic_pre_peak    = 0;
-        s_mic_post_peak   = 0;
-        s_mic_limited_cnt = 0;
+        s_mic_pre_sq_sum    = 0.0;
+        s_mic_post_sq_sum   = 0.0;
+        s_mic_stat_frames   = 0;
+        s_mic_pre_peak      = 0;
+        s_mic_post_peak     = 0;
+        s_mic_limited_cnt   = 0;
+        s_stat_erle_lin_sum = 0.0;
+        s_stat_erle_lin_cnt = 0;
     }
     xSemaphoreGive(s_mic_mtx);
+
+    if (reset) {
+        out->clip_m1       = atomic_exchange_explicit(&s_stat_clip_m1, 0U, memory_order_relaxed);
+        out->clip_m2       = atomic_exchange_explicit(&s_stat_clip_m2, 0U, memory_order_relaxed);
+        out->clip_m3       = atomic_exchange_explicit(&s_stat_clip_m3, 0U, memory_order_relaxed);
+        out->dtd_triggers  = atomic_exchange_explicit(&s_stat_dtd_trig, 0U, memory_order_relaxed);
+        out->dtd_false     = atomic_exchange_explicit(&s_stat_dtd_false, 0U, memory_order_relaxed);
+        out->preduck_count = atomic_exchange_explicit(&s_stat_preduck_cnt, 0U, memory_order_relaxed);
+        out->srvduck_count = atomic_exchange_explicit(&s_stat_srvduck_cnt, 0U, memory_order_relaxed);
+        out->aec_diverge   = atomic_exchange_explicit(&s_stat_aec_diverge, 0U, memory_order_relaxed);
+    } else {
+        out->clip_m1       = atomic_load_explicit(&s_stat_clip_m1, memory_order_relaxed);
+        out->clip_m2       = atomic_load_explicit(&s_stat_clip_m2, memory_order_relaxed);
+        out->clip_m3       = atomic_load_explicit(&s_stat_clip_m3, memory_order_relaxed);
+        out->dtd_triggers  = atomic_load_explicit(&s_stat_dtd_trig, memory_order_relaxed);
+        out->dtd_false     = atomic_load_explicit(&s_stat_dtd_false, memory_order_relaxed);
+        out->preduck_count = atomic_load_explicit(&s_stat_preduck_cnt, memory_order_relaxed);
+        out->srvduck_count = atomic_load_explicit(&s_stat_srvduck_cnt, memory_order_relaxed);
+        out->aec_diverge   = atomic_load_explicit(&s_stat_aec_diverge, memory_order_relaxed);
+    }
 }
 
 void orb_hal_audio_force_pa_off(void)
@@ -1559,6 +2070,7 @@ void orb_hal_audio_force_pa_off(void)
         s_play_head  = 0;
         s_play_tail  = 0;
         s_play_count = 0;
+        atomic_store_explicit(&s_play_count_atom, 0U, memory_order_relaxed);
         s_sfx_pos    = s_sfx_len;
         s_play_rms   = 0.0f;
         xSemaphoreGive(s_play_mtx);
