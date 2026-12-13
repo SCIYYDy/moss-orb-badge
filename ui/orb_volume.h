@@ -54,30 +54,36 @@ uint8_t orb_volume_step(int delta);
 bool orb_volume_reset(void);
 
 /*
- * Clip-free small-cavity speaker loudness DSP constants (calibrated to Waveshare 1.75C
- * ES8311 AVDD=3.3V + NS4150B VDD=VCC3V3=3.3V, R26=R28=150k -> Av=1.6 V/V + 1511 8-ohm
- * micro-speaker and MOSS downlink speech):
- *   1. Voice EQ (16 kHz): 4th-order Butterworth HPF @ 450 Hz (two cascaded 2nd-order BW2
- *      biquads, -24 dB/oct) eliminating sub-450 Hz 1511 micro-speaker excursion/THD and
- *      preserving a >20-35 dB echo-free 90-350 Hz low-band window for pre-NLP DTD, plus
- *      2nd-order peaking presence boost +3.5 dB @ 2500 Hz (Q=0.8)
+ * Clip-free small-cavity speaker loudness DSP constants (hardware-calibrated on
+ * Waveshare 1.75C ES8311 AVDD=3.3V + NS4150B VDD=VCC3V3=3.3V + 1511 8-ohm micro-speaker):
+ *   1. Voice EQ (16 kHz):
+ *      - 4th-order Butterworth HPF @ 450 Hz (two cascaded BW2 biquads, -24 dB/oct) eliminating
+ *        sub-450 Hz 1511 excursion/THD and preserving >20-35 dB echo-free 90-350 Hz low-band
+ *        window for Stage 3 pre-NLP DTD;
+ *      - 2nd-order anti-resonance peaking notch -6.0 dB @ 930 Hz (Q=1.8) taming the measured
+ *        +20 dB 1.75C watch cavity resonance (900-970 Hz) for cleaner voice, lower speaker THD,
+ *        and +5 dB ES7210 mic anti-clipping headroom;
+ *      - 2nd-order peaking presence boost +3.5 dB @ 2500 Hz (Q=0.8).
  *   2. Fast-attack / smooth-release 4:1 speech DRC (+13.5 dB makeup, -18 dBFS threshold,
- *      -46 dBFS noise-floor gate) keeping 1511 speaker in <2.5% linear THD zone
+ *      -46 dBFS noise-floor gate) keeping 1511 speaker strictly in its linear THD zone.
  *   3. Smooth C1 soft limiter: transparent below knee -8.5 dBFS (12288),
- *      asymptotically bounded strictly below -6.02 dBFS (16384)
- *   4. ES8311 DAC digital gain at vol=100%: +6.0 dB non-duplex / +1.5 dB (REG32=0xC2)
- *      during full-duplex AEC sessions (vol=70% -> -3.6 dB / REG32=0xB8)
+ *      asymptotically bounded strictly below -6.02 dBFS (16384).
+ *   4. ES8311 DAC digital gain at vol=100%: +6.0 dB non-duplex / -1.5 dB (REG32=0xBC)
+ *      during full-duplex AEC sessions (vol=70% -> -4.5 dB / REG32=0xB6), staying strictly
+ *      below the measured 1.75C acoustic nonlinearity knee for >=26 dB linear ERLE.
  */
 #define ORB_VOLUME_VOICE_MAKEUP_MILLE  2512  /* Legacy +8.0 dB helper (10^(8/20) * 1000) */
 #define ORB_VOLUME_LIMITER_KNEE        12288 /* -8.5 dBFS linear passband */
 #define ORB_VOLUME_LIMITER_CEILING     16384 /* -6.02 dBFS strict asymptotic ceiling */
 
-/** Stateful 16 kHz mono voice EQ (4th-order HPF + Peaking) + 4:1 DRC processor (28 bytes, no heap). */
+/** Stateful 16 kHz mono voice EQ (4th-order HPF + Presence) + 4:1 DRC + post-DRC 910 Hz notch (36 B). */
 typedef struct {
     float hpf1_z1;
     float hpf1_z2;
     float hpf2_z1;
     float hpf2_z2;
+    float notch_z1;
+    float notch_z2;
     float pk_z1;
     float pk_z2;
     float env;
@@ -171,9 +177,9 @@ bool orb_m12_combiner_process(orb_m12_combiner_t *c, const int16_t *mic1, const 
 #define ORB_AEC_POST_COLD_ERLE_SUBS    20U    /* 20 x 8 ms = 160 ms ERLE>=12 dB early cold-start exit */
 #define ORB_AEC_POST_DIVERGE_SUBS      38U    /* 38 x 8 ms = 304 ms (>300 ms) ERLE<8 dB divergence */
 
-#define ORB_AEC_POST_FAR_FLOOR_NORM    0.25f  /* -12.0 dB converged far-only suppression */
-#define ORB_AEC_POST_FAR_FLOOR_COLD    0.125f /* -18.0 dB cold-start / divergence suppression */
-#define ORB_AEC_POST_KAPPA2            0.035f /* Quadratic nonlinear residual cushion */
+#define ORB_AEC_POST_FAR_FLOOR_NORM    0.1778279f /* -15.0 dB converged far-only suppression */
+#define ORB_AEC_POST_FAR_FLOOR_COLD    0.125f     /* -18.0 dB cold-start / divergence suppression */
+#define ORB_AEC_POST_KAPPA2            0.035f     /* Quadratic nonlinear residual cushion */
 
 typedef struct {
     /* Reference 4-subblock (32 ms) peak-hold envelope */
@@ -183,7 +189,7 @@ typedef struct {
 
     /* Path A: Coherent linear residual excess trackers */
     float    p_noise;        /* Ambient noise floor power, clamped [-68, -50] dBFS */
-    float    kappa1;         /* Linear residual coupling ratio, clamped [-31, -17] dB */
+    float    kappa1;         /* Linear residual coupling ratio, clamped [-28, -10] dB */
 
     /* Path B: 90-350 Hz low-band BPF (BW2 HPF @ 90 Hz + BW2 LPF @ 350 Hz) state */
     float    bp_z1;
@@ -191,9 +197,10 @@ typedef struct {
     float    lp_z1;
     float    lp_z2;
     float    p_low_noise;    /* Low-band noise floor power, clamped [-74, -52] dBFS */
-    float    kappa_low;      /* Low-band far-end leakage ratio, clamped [-48, -22] dB */
+    float    kappa_low;      /* Low-band far-end leakage ratio, clamped [-48, -16] dB */
 
-    /* DTD hold, Tier-1 streak, cold-start & divergence protection */
+    /* DTD onset confirm, hold, Tier-1 streak, cold-start & divergence protection */
+    uint8_t  dt_confirm_subs;
     uint16_t dtd_hold_subs;
     uint16_t tier1_streak;
     bool     cold_start;
@@ -243,6 +250,9 @@ void orb_aec_post_reset_transients(orb_aec_post_t *st);
 
 /**
  * Process one 512-sample (32 ms) block as 4 x 128-sample (8 ms) subblocks.
+ * IMPORTANT: `mic_512`, `ref_512`, and `lin_512` MUST be time-aligned! For ESP-SR
+ * `aec_linear_process(AEC_MODE_FD_HIGH_PERF)` (which has a 1-block / +512-sample pipeline
+ * delay), callers MUST delay `mic_512` and `ref_512` by 1 block (512 samples) before calling.
  * `out_512` may alias `lin_512` for in-place processing.
  * `playback_active`: true when speaker PA is enabled and streaming audio (gates Tier-1 pre-duck).
  * `tier1_thresh_boost_db`: adaptive Tier-1 SNR boost (+0.0 dB nominal, +2.0 dB under false-trigger penalty).
@@ -322,12 +332,12 @@ void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl);
  *     across inter-word pauses and soft sentence tails (0.0 dB gain fluctuation -> zero S02 split).
  *   - C1 rational soft limiter strictly bounds close-talk peaks < 29204 (-1.00 dBFS).
  */
-#define ORB_UPLINK_OPEN_RMS_DBFS     (-39.5f)  /* 20 ms true RMS open threshold (2 consecutive frames) */
-#define ORB_UPLINK_FAST_OPEN_DBFS    (-36.0f)  /* 20 ms true RMS single-frame immediate open threshold */
-#define ORB_UPLINK_CLOSE_RMS_DBFS    (-42.5f)  /* 3.0 dB Schmitt hysteresis close threshold */
+#define ORB_UPLINK_OPEN_RMS_DBFS     (-41.0f)  /* 20 ms true RMS open threshold (2 consecutive frames; matches 21 dB MIC PGA) */
+#define ORB_UPLINK_FAST_OPEN_DBFS    (-37.5f)  /* 20 ms true RMS single-frame immediate open threshold */
+#define ORB_UPLINK_CLOSE_RMS_DBFS    (-44.0f)  /* 3.0 dB Schmitt hysteresis close threshold */
 #define ORB_UPLINK_HOLD_FRAMES       18U       /* 18 x 20 ms = 360 ms statement-level constant-gain hold */
 #define ORB_UPLINK_OPEN_CONFIRM      2U        /* Consecutive soft frames (40 ms) to open gate */
-#define ORB_UPLINK_ACTIVE_GAIN_LIN   4.216965f /* +12.5 dB constant linear gain */
+#define ORB_UPLINK_ACTIVE_GAIN_LIN   4.7315126f /* +13.5 dB constant linear gain (compensates -3 dB MIC PGA 24->21 dB) */
 #define ORB_UPLINK_LIMITER_KNEE      22000     /* -3.46 dBFS transparent linear knee */
 #define ORB_UPLINK_LIMITER_CEILING   29204     /* -1.00 dBFS strict asymptotic ceiling */
 

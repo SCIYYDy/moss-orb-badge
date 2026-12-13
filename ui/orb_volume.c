@@ -127,6 +127,16 @@ int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample)
     static const float k_noise_floor = 164.0f;     /* -46.0 dBFS silence gate */
     static const float k_makeup      = 4.7315126f; /* +13.5 dB */
 
+    /* 4. Post-DRC 2nd-order Anti-Resonance Peaking Notch @ 910 Hz (-8.0 dB, Q=1.5, fs=16 kHz)
+     *    Placed AFTER DRC so the 4:1 compressor does not boost non-resonant 500-700 Hz bands
+     *    to compensate. Tames the Waveshare 1.75C +20 dB watch cavity resonance (800-1050 Hz),
+     *    cuts 1511 excursion THD, and recovers +6 dB ES7210 mic clip headroom. */
+    static const float k_nt_b0 =  0.9061203f;
+    static const float k_nt_b1 = -1.5814089f;
+    static const float k_nt_b2 =  0.7819314f;
+    static const float k_nt_a1 = -1.5814089f;
+    static const float k_nt_a2 =  0.6880517f;
+
     float xf = (float)sample;
     /* Cascaded HPF stage 1 */
     float yh1 = k_hpf_b0 * xf + dsp->hpf1_z1;
@@ -162,7 +172,12 @@ int32_t orb_voice_dsp_process(orb_voice_dsp_t *dsp, int16_t sample)
         gain = k_makeup;
     }
 
-    float y = yp * gain;
+    float yd = yp * gain;
+    /* Post-DRC 910 Hz cavity anti-resonance notch (-8.0 dB, Q=1.5) */
+    float y = k_nt_b0 * yd + dsp->notch_z1;
+    dsp->notch_z1 = k_nt_b1 * yd - k_nt_a1 * y + dsp->notch_z2;
+    dsp->notch_z2 = k_nt_b2 * yd - k_nt_a2 * y;
+
     if (y > 200000.0f)  y = 200000.0f;
     if (y < -200000.0f) y = -200000.0f;
     return (int32_t)((y >= 0.0f) ? (y + 0.5f) : (y - 0.5f));
@@ -324,9 +339,9 @@ void orb_aec_post_init(orb_aec_post_t *st)
     memset(st, 0, sizeof(*st));
     st->p_ref_env   = 1e-10f;
     st->p_noise     = 1.0e-6f;       /* -60.0 dBFS initial broadband noise floor */
-    st->kappa1      = 0.00630957f;   /* -22.0 dB initial linear residual coupling */
+    st->kappa1      = 0.0158489f;    /* -18.0 dB conservative initial linear residual coupling */
     st->p_low_noise = 3.9810717e-7f; /* -64.0 dBFS initial low-band noise floor */
-    st->kappa_low   = 1.5848932e-3f; /* -28.0 dB initial low-band far-end leakage */
+    st->kappa_low   = 0.0039811f;    /* -24.0 dB conservative initial low-band far-end leakage */
     st->cold_start  = true;
     st->cur_gain    = 1.0f;
     st->prng_state  = 0x2468ACE1U;
@@ -346,10 +361,11 @@ void orb_aec_post_notify_aec_reset(orb_aec_post_t *st)
     st->diverge_subs        = 0U;
     st->diverged            = false;
     st->prev_dtd_active     = false;
+    st->dt_confirm_subs     = 0U;
     st->dtd_hold_subs       = 0U;
     st->tier1_streak        = 0U;
-    st->kappa1              = 0.00630957f;   /* -22.0 dB */
-    st->kappa_low           = 1.5848932e-3f; /* -28.0 dB */
+    st->kappa1              = 0.0158489f;    /* -18.0 dB */
+    st->kappa_low           = 0.0039811f;    /* -24.0 dB */
     st->bp_z1               = 0.0f;
     st->bp_z2               = 0.0f;
     st->lp_z1               = 0.0f;
@@ -369,6 +385,7 @@ void orb_aec_post_reset_transients(orb_aec_post_t *st)
     st->bp_z2           = 0.0f;
     st->lp_z1           = 0.0f;
     st->lp_z2           = 0.0f;
+    st->dt_confirm_subs = 0U;
     st->dtd_hold_subs   = 0U;
     st->tier1_streak    = 0U;
     st->diverge_subs    = 0U;
@@ -422,10 +439,10 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
     static const float k_noise_max    = 1.0e-5f;       /* -50.0 dBFS */
     static const float k_lnoise_min   = 3.9810717e-8f; /* -74.0 dBFS */
     static const float k_lnoise_max   = 6.3095734e-6f; /* -52.0 dBFS */
-    static const float k_k1_min       = 7.9432823e-4f; /* -31.0 dB */
-    static const float k_k1_max       = 1.9952623e-2f; /* -17.0 dB */
+    static const float k_k1_min       = 1.5848932e-3f; /* -28.0 dB (prevents over-optimistic dip on non-resonant syllables) */
+    static const float k_k1_max       = 1.0000000e-1f; /* -10.0 dB (handles reflective desk coupling without pinning) */
     static const float k_klow_min     = 1.5848932e-5f; /* -48.0 dB */
-    static const float k_klow_max     = 6.3095734e-3f; /* -22.0 dB */
+    static const float k_klow_max     = 2.5118864e-2f; /* -16.0 dB */
     static const float k_cng_min_norm = 0.0015488166f; /* -56.2 dBFS (~50.7 LSB, inside [-60,-56] dBFS; raw-TTS PNR < 5.0) */
     static const float k_cng_max_norm = 0.0015848932f; /* -56.0 dBFS */
 
@@ -433,9 +450,9 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
     static const float k_a_noise_dn   = 0.0951626f; /* tau = 80 ms */
     static const float k_a_noise_up   = 0.0039920f; /* tau = 2000 ms */
     static const float k_a_k1_up      = 0.1535183f; /* tau = 48 ms */
-    static const float k_a_k1_dn      = 0.0246901f; /* tau = 320 ms */
+    static const float k_a_k1_dn      = 0.0124222f; /* tau = 640 ms (smoothly spans resonant/non-resonant syllables) */
     static const float k_a_klow_up    = 0.1175031f; /* tau = 64 ms */
-    static const float k_a_klow_dn    = 0.0246901f; /* tau = 320 ms */
+    static const float k_a_klow_dn    = 0.0165285f; /* tau = 480 ms */
 
     /* Per-sample gain smoothing @ 16 kHz */
     static const float k_gain_fast_step = (1.0f - ORB_AEC_POST_FAR_FLOOR_COLD) / 64.0f;  /* 4 ms */
@@ -509,7 +526,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
         if (st->ref_pwr_hist[1] > ref_max) ref_max = st->ref_pwr_hist[1];
         if (st->ref_pwr_hist[2] > ref_max) ref_max = st->ref_pwr_hist[2];
         if (st->ref_pwr_hist[3] > ref_max) ref_max = st->ref_pwr_hist[3];
-        float ref_dec = 0.62f * st->p_ref_env;
+        float ref_dec = 0.65f * st->p_ref_env;
         st->p_ref_env = (ref_max > ref_dec) ? ref_max : ref_dec;
         if (st->p_ref_env < 1e-10f) st->p_ref_env = 1e-10f;
 
@@ -568,10 +585,16 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             }
         }
 
-        /* Dual-path pre-NLP DTD evaluation */
-        bool path_a = (snr_near_db >= 6.0f) && (p_lin_db >= -41.0f);
-        bool path_b = (snr_low_db >= 8.0f) && (p_low_db >= -46.0f) &&
-                      (p_lin_db >= -43.0f) && (snr_near_db >= 3.5f);
+        /* Dual-path pre-NLP DTD evaluation (calibrated to real 1.75C desk RIR & cavity resonance):
+         *   - Path A: broadband linear-residual excess (2-subblock confirmed unless loud low-ERLE voice)
+         *   - Path B: echo-free 90-350 Hz vocal fundamental (detects soft -38 dBFS barge-in even during
+         *     loud vol=100% playback because 450 Hz 4th-order HPF + 1511 rolloff gives >25 dB isolation) */
+        bool path_a = (snr_near_db >= 6.5f) && (p_lin_db >= -40.5f);
+        bool path_b = (snr_low_db >= 9.0f) && (p_low_db >= -45.5f) &&
+                      (p_lin_db >= -42.5f) && (snr_near_db >= 1.5f);
+        bool strong_dt = (snr_near_db >= 10.5f && p_lin_db >= -35.0f && erle_ratio < 10.0f) ||
+                         (snr_low_db >= 12.0f && p_low_db >= -43.5f &&
+                          p_lin_db >= -41.5f && snr_near_db >= 2.0f);
 
         /*
          * During cold-start (until linear AEC achieves ERLE >= 12 dB for 160 ms or
@@ -581,9 +604,21 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
         if (st->cold_start) {
             path_a = false;
             path_b = false;
+            strong_dt = false;
         }
 
-        bool dt_hit = (!ref_silent) && (path_a || path_b);
+        /* 2-subblock (16 ms) confirmation rejects single-8ms consonant/reflection spikes while
+         * preserving <=32 ms soft double-talk onset (and instant 8 ms on strong double-talk). */
+        bool raw_dt = (!ref_silent) && (path_a || path_b);
+        bool dt_hit = false;
+        if (raw_dt) {
+            if (st->dt_confirm_subs < 255U) st->dt_confirm_subs++;
+            if (st->dt_confirm_subs >= 2U || st->dtd_hold_subs > 0U || strong_dt) {
+                dt_hit = true;
+            }
+        } else {
+            st->dt_confirm_subs = 0U;
+        }
 
         /*
          * Divergence protection (>300 ms ERLE < 8 dB / P_lin > 0.5*P_mic on pure far-end):
@@ -635,7 +670,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
 
         /* Adapt kappa1 & kappa_low ONLY on confirmed pure far-end playback subblocks */
         if (st->p_ref_env > k_ref_far_min && erle_ratio >= 12.6f && !dtd_now && !st->diverged) {
-            float k1_obs = (1.35f * p_lin) / st->p_ref_env;
+            float k1_obs = (1.585f * p_lin) / st->p_ref_env; /* +2.0 dB crest margin */
             if (k1_obs < k_k1_min) k1_obs = k_k1_min;
             if (k1_obs > k_k1_max) k1_obs = k_k1_max;
             float a1 = (k1_obs > st->kappa1) ? k_a_k1_up : k_a_k1_dn;
@@ -643,7 +678,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             if (st->kappa1 < k_k1_min) st->kappa1 = k_k1_min;
             if (st->kappa1 > k_k1_max) st->kappa1 = k_k1_max;
 
-            float klow_obs = (1.50f * p_low) / st->p_ref_env;
+            float klow_obs = (1.778f * p_low) / st->p_ref_env; /* +2.5 dB low-band margin */
             if (klow_obs < k_klow_min) klow_obs = k_klow_min;
             if (klow_obs > k_klow_max) klow_obs = k_klow_max;
             float al = (klow_obs > st->kappa_low) ? k_a_klow_up : k_a_klow_dn;
@@ -695,13 +730,10 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             g_target  = 1.0f;
             fast_open = true;
             st->prev_dtd_active = true;
-        } else if (st->cold_start || st->diverged || snr_near_db <= 3.0f || p_lin_db < -43.0f) {
-            g_target = g_floor;
-        } else if (snr_near_db >= 6.0f) {
-            g_target = 1.0f;
         } else {
-            float frac = (snr_near_db - 3.0f) / 3.0f;
-            g_target = g_floor * powf(1.0f / g_floor, frac);
+            /* Keep pure far-end locked at g_floor until DTD confirms (16 ms / 8 ms strong DT),
+             * preventing unconfirmed single-8ms echo spikes from leaking through partial gain. */
+            g_target = g_floor;
         }
 
         /* Unbiased RMS estimate from downward-biased 8 ms minimum tracker, clamped to [-60, -56] dBFS */
@@ -906,8 +938,8 @@ static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, siz
 
     /* Statement-level Schmitt gate with 360 ms (18 x 20 ms) constant-gain hangover.
      * In double-talk (dtd_near_active), bypass the 2-frame (40 ms) confirmation delay for
-     * real near-end speech (>= -38.5 dBFS) while refusing far-field colleagues (<= -45 dBFS). */
-    if ((dtd_near_active && rms_db >= -38.5f) ||
+     * real near-end speech (>= -40.0 dBFS) while refusing far-field colleagues (<= -45 dBFS). */
+    if ((dtd_near_active && rms_db >= -40.0f) ||
         rms_db >= ORB_UPLINK_FAST_OPEN_DBFS) {
         dsp->gate_open      = true;
         dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;

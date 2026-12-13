@@ -53,8 +53,8 @@ static const char *TAG = "orb_hal_audio";
 #define ORB_ES7210_SLOT_MIC2         2U
 #define ORB_ES7210_SLOT_UNUSED       3U
 
-#define ORB_ES7210_MIC_GAIN_DB       24.0f /* MIC1 & MIC2 PGA: +3 dB SNR with Stage-1 +1.5 dB duplex DAC (~8.7 dB clip headroom) */
-#define ORB_ES7210_REF_GAIN_DB       27.0f /* MIC3 speaker loopback PGA: RMS ~-16.5 dBFS, pk ~12k, zero clip */
+#define ORB_ES7210_MIC_GAIN_DB       21.0f /* MIC1 & MIC2 PGA: clip-free on 1.75C desk with post-DRC 910 Hz notch & -2.0 dB duplex DAC */
+#define ORB_ES7210_REF_GAIN_DB       30.0f /* MIC3 speaker loopback PGA: RMS ~-20 dBFS, pk ~12k, +8 dB clip headroom */
 #define ORB_ES7210_UNUSED_GAIN_DB    0.0f  /* MIC4 unused / NC */
 
 /*
@@ -433,8 +433,11 @@ static bool render_mixed_frame(int16_t *out_320)
 static void audio_play_task(void *arg)
 {
     (void)arg;
-    int16_t *frame = (int16_t *)psram_calloc(ORB_AUDIO_FRAME_SAMPLES, sizeof(int16_t));
-    if (!frame) {
+    int16_t *frame      = (int16_t *)psram_calloc(ORB_AUDIO_FRAME_SAMPLES, sizeof(int16_t));
+    int16_t *zero_frame = (int16_t *)psram_calloc(ORB_AUDIO_FRAME_SAMPLES, sizeof(int16_t));
+    if (!frame || !zero_frame) {
+        free(frame);
+        free(zero_frame);
         ESP_LOGE(TAG, "Failed to allocate playback frame buffer");
         vTaskSuspend(NULL);
         return;
@@ -482,12 +485,26 @@ static void audio_play_task(void *arg)
                 continue;
             }
             if (!s_pa_enabled) {
-                /* Ramp-in first 32 samples (2 ms) to avoid speaker turn-on pop */
+                /*
+                 * NS4150B has an internal ~160 ms anti-pop turn-on mute delay (t_WU) after
+                 * GPIO46 goes HIGH, while hardware MIC3 AEC reference taps ES8311 BEFORE PA.
+                 * Emit 160 ms (8 x 20 ms) of zero frames while PA wakes up so:
+                 *   1. The first 160 ms of bot speech is not muted/clipped by NS4150B;
+                 *   2. MIC3 REF never goes active while speaker echo is still muted (which
+                 *      otherwise drives linear AEC weights to 0 / destabilizes adaptation).
+                 */
+                pa_set(true);
+                if (s_spk_dev) {
+                    for (int w = 0; w < 8; w++) {
+                        esp_codec_dev_write(s_spk_dev, zero_frame, (int)ORB_AUDIO_FRAME_BYTES);
+                    }
+                } else {
+                    vTaskDelay(pdMS_TO_TICKS(160));
+                }
+                /* Ramp-in first 32 samples (2 ms) to avoid speaker turn-on click */
                 for (size_t i = 0; i < 32 && i < ORB_AUDIO_FRAME_SAMPLES; i++) {
                     frame[i] = (int16_t)(((int32_t)frame[i] * (int32_t)i) / 32);
                 }
-                pa_set(true);
-                vTaskDelay(pdMS_TO_TICKS(5));
             }
             idle_frames = 0;
             if (s_spk_dev) {
@@ -631,11 +648,12 @@ static void apply_speaker_vol_curve(bool duplex)
 
     /*
      * Stage 1 dual ES8311 DAC volume curves (hw_gain = 0 dB since NS4150B VDD = 3.3 V ==
-     * ES8311 AVDD = 3.3 V; pre-DAC voice DSP keeps soft-limiter ceiling < -6.02 dBFS):
+     * ES8311 AVDD = 3.3 V; pre-DAC voice DSP keeps soft-limiter ceiling < -6.02 dBFS and
+     * applies post-DRC -8.0 dB @ 910 Hz anti-resonance notch):
      *   - Non-duplex (!duplex): vol=0 -> -96.0 dB, vol=10 -> -22.8 dB, vol=100 -> +6.0 dB (0xCB)
      *   - Full-duplex AEC (duplex): vol=0 -> -96.0 dB, vol=10 -> -22.8 dB,
-     *     vol=70 -> -3.6 dB (0xB8), vol=100 -> +1.5 dB (0xC2)
-     *     Keeps 3.3V NS4150B + 1511 micro-speaker in <2.5% linear THD zone for high linear ERLE.
+     *     vol=70 -> -5.0 dB (0xB5), vol=100 -> -2.0 dB (0xBB)
+     *     Hardware-calibrated strictly below the 1.75C 1511/NS4150B nonlinearity knee for >=26 dB linear ERLE.
      */
     static const esp_codec_dev_vol_map_t k_vol_map_normal[3] = {
         { .vol = 0,   .db_value = -96.0f },
@@ -645,8 +663,8 @@ static void apply_speaker_vol_curve(bool duplex)
     static const esp_codec_dev_vol_map_t k_vol_map_duplex[4] = {
         { .vol = 0,   .db_value = -96.0f },
         { .vol = 10,  .db_value = -22.8f },
-        { .vol = 70,  .db_value =  -3.6f },
-        { .vol = 100, .db_value =   1.5f },
+        { .vol = 70,  .db_value =  -5.0f },
+        { .vol = 100, .db_value =  -2.0f },
     };
 
     esp_codec_dev_vol_curve_t curve = {
@@ -990,7 +1008,7 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech,
         if ((uint16_t)a > pre_pk) pre_pk = (uint16_t)a;
     }
 
-    /* Stage 5: Statement-level 360 ms hold constant-gain (+12.5 dB) leveler + -1 dBFS C1 soft limiter */
+    /* Stage 5: Statement-level 360 ms hold constant-gain (+13.5 dB) leveler + -1 dBFS C1 soft limiter */
     uint32_t limited = 0U;
     orb_uplink_dsp_process_frame_ex(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES,
                                     dtd_near_active, &limited);
@@ -1080,11 +1098,15 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
     int16_t *lin_512 = (int16_t *)heap_caps_aligned_alloc(
         16, chunk_bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
 
-    int16_t *tdm_buf  = (int16_t *)psram_calloc(tdm_samples, sizeof(int16_t));
-    int16_t *mic1_tmp = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
-    int16_t *mic2_tmp = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+    int16_t *tdm_buf      = (int16_t *)psram_calloc(tdm_samples, sizeof(int16_t));
+    int16_t *mic1_tmp     = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+    int16_t *mic2_tmp     = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+    /* 1-block (+512 sample = 32.00 ms) delay buffers matching esp_aec3_dlfft_process group delay */
+    int16_t *prev_mic_512 = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
+    int16_t *prev_ref_512 = (int16_t *)psram_calloc(chunk, sizeof(int16_t));
 
     if (!mic_512 || !ref_512 || !lin_512 || !tdm_buf || !mic1_tmp || !mic2_tmp ||
+        !prev_mic_512 || !prev_ref_512 ||
         (((uintptr_t)mic_512 | (uintptr_t)ref_512 | (uintptr_t)lin_512) & 15U) != 0U) {
         ESP_LOGE(TAG, "aec_direct_feed_loop: aligned SRAM / PSRAM buffer alloc failed");
         heap_caps_free(mic_512);
@@ -1093,12 +1115,19 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
         free(tdm_buf);
         free(mic1_tmp);
         free(mic2_tmp);
+        free(prev_mic_512);
+        free(prev_ref_512);
         return;
     }
 
     ESP_LOGI(TAG,
              "Direct FP32 linear AEC feed running (chunk=%u, FD_HIGH_PERF flen=4, no black-box NLP, 16B-aligned INT=%u B, stack=%u B PSRAM)",
              (unsigned)chunk, (unsigned)(3U * chunk_bytes), (unsigned)ORB_AFE_FEED_STACK_BYTES);
+
+    /* Drain stale I2S RX DMA frames (40 ms ring) so linear AEC starts on live aligned TDM */
+    for (int d = 0; d < 2; d++) {
+        (void)esp_codec_dev_read(s_mic_dev, tdm_buf, (int)(tdm_samples * sizeof(int16_t)));
+    }
 
     uint32_t feed_chunks = 0U;
     while (s_mic_running) {
@@ -1134,6 +1163,10 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
         (void)orb_m12_combiner_process(&s_m12_comb, mic1_tmp, mic2_tmp, mic_512, chunk, &m12_just_decided);
         if (m12_just_decided) {
             if (s_m12_comb.use_sum) {
+                /* Switching MIC1 -> (MIC1+MIC2)/2 introduces a one-time echo-path step;
+                 * re-arm cold-start (-18 dB clamp for 160 ms of ERLE>=12 dB) so linear AEC
+                 * re-convergence never false-triggers DTD or latches uplink gain. */
+                orb_aec_post_notify_aec_reset(&s_aec_post);
                 ESP_LOGI(TAG, "Dual-mic LTI sum ENABLED (rho12=%.3f >= %.2f)",
                          (double)s_m12_comb.rho_12, (double)ORB_M12_RHO_THRESHOLD);
             } else {
@@ -1158,7 +1191,25 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             s_erle_feed_n += (uint32_t)chunk;
         }
 
-        /* Stage 3a: Pure linear FP32 AEC ONLY (NEVER call aec_nlp_process!) */
+        /*
+         * CRITICAL ESP-SR FD_HIGH_PERF STABILITY GUARD (root cause of session-6e225a14):
+         * During playback silence, ES7210 MIC3 outputs ~-87 dBFS (1-5 LSB) ADC thermal noise
+         * while MIC1 carries -64 dBFS ambient or -35 dBFS user speech (+22..+52 dB above REF).
+         * Feeding non-zero thermal noise on ref_512 causes esp_aec3_dlfft_process to adapt
+         * filter weights W up to +20..+50 dB, exploding lin_512 to -4 dBFS on the next playback
+         * turn. Zero-gating ref_512 below -54 dBFS keeps X(k) == 0 identically during silence so
+         * linear AEC weights remain bit-exact frozen while preserving exact +512-sample continuity.
+         */
+        float cur_ref_rms = compute_rms_i16(ref_512, chunk);
+        if (cur_ref_rms < 0.0020f) { /* < -54.0 dBFS: ES7210 thermal floor only */
+            memset(ref_512, 0, chunk_bytes);
+            cur_ref_rms = 0.0f;
+        }
+
+        /* Stage 3a: Pure linear FP32 AEC ONLY (NEVER call aec_nlp_process!).
+         * NOTE: esp_aec3_dlfft_process (FD_HIGH_PERF) outputs lin_512 delayed by exactly
+         * +1 block (+512 samples = 32.00 ms, verified r=+1.00000 on ESP32-S3), so Stage 3b
+         * receives time-aligned (prev_mic_512, prev_ref_512, lin_512). */
         aec_linear_process(s_aec_inst, mic_512, ref_512, lin_512);
 
         /* Stage 3b: Dual-path pre-NLP DTD + coherent post-filter + G.168 pink TPDF CNG */
@@ -1171,8 +1222,10 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
 
         uint32_t prev_dtd_cnt = s_aec_post.dtd_trigger_count;
         orb_aec_post_info_t post_info;
-        orb_aec_post_process_512(&s_aec_post, mic_512, ref_512, lin_512, lin_512,
+        orb_aec_post_process_512(&s_aec_post, prev_mic_512, prev_ref_512, lin_512, lin_512,
                                  playback_active, boost_db, &post_info);
+        memcpy(prev_mic_512, mic_512, chunk_bytes);
+        memcpy(prev_ref_512, ref_512, chunk_bytes);
         uint32_t dtd_delta = s_aec_post.dtd_trigger_count - prev_dtd_cnt;
         if (dtd_delta > 0U) {
             atomic_fetch_add_explicit(&s_stat_dtd_trig, dtd_delta, memory_order_relaxed);
@@ -1211,6 +1264,8 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             atomic_fetch_add_explicit(&s_stat_aec_diverge, 1U, memory_order_relaxed);
             ESP_LOGW(TAG, "Linear AEC divergence detected (erle=%.1f dB) -> recreating s_aec_inst",
                      (double)post_info.erle_lin_db);
+            memset(prev_mic_512, 0, chunk_bytes);
+            memset(prev_ref_512, 0, chunk_bytes);
             (void)aec_ensure_instance(true);
         }
 
@@ -1249,6 +1304,8 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
     free(tdm_buf);
     free(mic1_tmp);
     free(mic2_tmp);
+    free(prev_mic_512);
+    free(prev_ref_512);
 }
 
 static __attribute__((noinline)) void aec_direct_fetch_loop(void)
@@ -1567,7 +1624,7 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
         /*
          * Stage 3 full-duplex path (MOSS Live): bypass AFE_TYPE_FD black-box NLP and call
          * persistent direct `esp_aec.h` FP32 `aec_linear_process` + `orb_aec_post_t` +
-         * dual-mic LTI combiner + Stage 1 duplex ES8311 DAC curve (+1.5 dB @ 100%).
+         * dual-mic LTI combiner + Stage 1 duplex ES8311 DAC curve (-2.0 dB @ 100%, -5.0 dB @ 70%).
          */
         size_t int_before = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
         size_t ps_before  = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
@@ -2341,6 +2398,8 @@ static void selftest_measure_aec_erle(void)
         vTaskDelay(pdMS_TO_TICKS(800));
         s_erle_meas_active = false;
 
+        orb_audio_mic_stats_t ms;
+        orb_audio_mic_get_stats(&ms, false);
         orb_audio_mic_stop();
         orb_audio_play_flush();
 
@@ -2362,6 +2421,10 @@ static void selftest_measure_aec_erle(void)
                  rms_afe, 20.0f * log10f(rms_afe + 1e-6f), (unsigned)s_erle_afe_pk, erle_db);
         ESP_LOGI(TAG, "  UPLINK(post): %.5f (%.1f dBFS) pk=%u  ==> NET_SUPP = %.2f dB",
                  rms_post, 20.0f * log10f(rms_post + 1e-6f), (unsigned)s_erle_post_pk, net_db);
+        ESP_LOGI(TAG, "  STATS       : lin_erle=%.2f dB, dtd=%u, preduck=%u, div=%u, clip=%u/%u/%u, m12=%d(rho=%.3f)",
+                 (double)ms.erle_lin_db, (unsigned)ms.dtd_triggers, (unsigned)ms.preduck_count,
+                 (unsigned)ms.aec_diverge, (unsigned)ms.clip_m1, (unsigned)ms.clip_m2,
+                 (unsigned)ms.clip_m3, ms.m12_sum_enabled ? 1 : 0, (double)ms.m12_rho);
     }
 
     orb_audio_play_set_volume(orig_vol);

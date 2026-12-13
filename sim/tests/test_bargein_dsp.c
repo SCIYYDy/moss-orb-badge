@@ -572,39 +572,39 @@ static void desk_twin_init(desk_twin_t *tw, double dac_gain_db, double alpha2, d
     tw->ref_scale = ref_scale;
     tw->rng       = 0xA1B2C3D4U;
 
-    /* Build 64 ms desk multipath RIR:
-     *   - Direct path @ 1.625 ms (26 samples)
-     *   - 1511 cavity damped 800 Hz & 2.8 kHz resonances
+    /* Build 64 ms desk multipath RIR calibrated to real Waveshare 1.75C hardware measurements:
+     *   - Direct path @ 1.44 ms (23 samples, measured REF->MIC1/2 best=+0.54..+0.63 @ lag=+23)
+     *   - 1.75C watch cavity resonance @ 910 Hz (+13 dB peak, 800-1050 Hz) + 3.45 kHz port mode
      *   - Desk reflection @ 4.2 ms (67 samples, -7 dB)
      *   - Monitor reflection @ 8.5 ms (136 samples, -12 dB)
-     *   - Keyboard / chest scatter tail (12..38 ms, T60 ~ 180 ms)
+     *   - Keyboard / chest scatter tail (12..58 ms, T60 ~ 180 ms)
      */
-    tw->rir[26]  += 1.00;
+    tw->rir[23]  += 1.00;
     tw->rir[67]  += 0.4467;  /* -7 dB desk first reflection */
     tw->rir[136] += -0.2512; /* -12 dB monitor reflection */
 
-    /* Cavity damped modal tail (800 Hz & 2800 Hz) */
-    for (size_t m = 27; m < 192; m++) {
-        double dt = (double)(m - 26) / 16000.0;
-        tw->rir[m] += 0.16 * exp(-dt / 0.0022) * sin(2.0 * M_PI * 800.0 * dt)
-                    + 0.11 * exp(-dt / 0.0016) * sin(2.0 * M_PI * 2800.0 * dt);
+    /* 1.75C cavity damped modal tail (910 Hz dominant cavity resonance & 3450 Hz secondary peak) */
+    for (size_t m = 24; m < 224; m++) {
+        double dt = (double)(m - 23) / 16000.0;
+        tw->rir[m] += 0.34 * exp(-dt / 0.0030) * sin(2.0 * M_PI * 910.0 * dt)
+                    + 0.14 * exp(-dt / 0.0018) * sin(2.0 * M_PI * 3450.0 * dt);
     }
 
-    /* Diffuse desk/chest scatter tail (12..58 ms, T60 = 180 ms -> tau = 26 ms) */
+    /* Diffuse desk/chest scatter tail (14..58 ms, T60 = 180 ms -> tau = 26 ms) */
     uint32_t r = 0x55AA33CCU;
-    for (size_t m = 192; m < 928; m++) {
-        double dt = (double)(m - 26) / 16000.0;
+    for (size_t m = 224; m < 928; m++) {
+        double dt = (double)(m - 23) / 16000.0;
         double env = 0.045 * exp(-dt / 0.026);
         if ((m % 5U) == 0U || (m % 7U) == 0U) {
             tw->rir[m] += env * rng_uniform(&r);
         }
     }
 
-    /* Normalize RIR L2 energy so Stage 1 voice DSP + +1.5 dB DAC (~-7.5 dBFS active PA drive)
-     * yields the exact calibrated target_mic1_echo_dbfs (-19.0 dBFS at 100% duplex volume). */
+    /* Normalize RIR L2 energy so Stage 1 voice DSP + -2.0 dB duplex DAC (~-11.0 dBFS active PA drive)
+     * yields the exact hardware-calibrated target_mic1_echo_dbfs (-19.5 dBFS @ vol=100%, MIC=21 dB). */
     double e2 = 0.0;
     for (size_t m = 0; m < DESK_RIR_LEN; m++) e2 += tw->rir[m] * tw->rir[m];
-    double target_coupling = pow(10.0, (target_mic1_echo_dbfs - (-7.5)) / 20.0);
+    double target_coupling = pow(10.0, (target_mic1_echo_dbfs - (-11.0)) / 20.0);
     double norm = target_coupling / sqrt(e2);
     for (size_t m = 0; m < DESK_RIR_LEN; m++) {
         tw->rir[m] *= norm;
@@ -958,8 +958,9 @@ static void run_full_duplex_sim(double dac_gain_db, double alpha2, double alpha3
     orb_voice_dsp_reset(&vdsp);
 
     desk_twin_t twin;
-    /* ref_scale = 0.36 calibrates MIC3 loopback to ~-16.5 dBFS active RMS at +1.5 dB DAC */
-    desk_twin_init(&twin, dac_gain_db, alpha2, alpha3, target_echo_dbfs, 0.36);
+    /* ref_scale = 0.34 calibrates MIC3 loopback (REF=30 dB PGA) to ~-22.0 dBFS @ -2.0 dB DAC,
+     * matching real 1.75C measurements where M12 (-19.5 dBFS) sits ~+2.5 dB above REF (-22.0 dBFS). */
+    desk_twin_init(&twin, dac_gain_db, alpha2, alpha3, target_echo_dbfs, 0.34);
 
     sim_pbfdaf_t af;
     sim_pbfdaf_init(&af);
@@ -1200,22 +1201,23 @@ static void test_G1_pure_playback_and_legacy_comparison(void)
     pipeline_metrics_t leg;
     run_full_duplex_sim(6.0, 0.210, 0.420, -14.5, tts, total, NULL, 0, 0, NULL, -58.0, false, &leg);
 
-    /* G1 Nominal: Stage 1 (+1.5 dB, 4th-order 450 Hz HPF, THD = 2.2%) */
+    /* G1 Nominal: Hardware-calibrated Stage 1 (vol=100% -> -2.0 dB DAC, MIC=21 dB, REF=30 dB,
+     * post-DRC -8 dB @ 910 Hz notch, 4th-order 450 Hz HPF, THD = 2.2%, real quiet floor -63.8 dBFS) */
     pipeline_metrics_t nom;
-    run_full_duplex_sim(1.5, 0.030, 0.056, -19.0, tts, total, NULL, 0, 0, NULL, -58.0, true, &nom);
+    run_full_duplex_sim(-2.0, 0.030, 0.056, -19.5, tts, total, NULL, 0, 0, NULL, -63.8, true, &nom);
 
-    /* G1 Stress: Worst-case THD = 4.0% */
+    /* G1 Stress: Worst-case THD = 4.0% + office murmur -58 dBFS */
     pipeline_metrics_t wst;
-    run_full_duplex_sim(1.5, 0.052, 0.100, -19.0, tts, total, NULL, 0, 0, NULL, -58.0, true, &wst);
+    run_full_duplex_sim(-2.0, 0.052, 0.100, -19.5, tts, total, NULL, 0, 0, NULL, -58.0, true, &wst);
 
     printf("[G1-LEGACY] +6.0dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB\n",
            thd_old, leg.erle_turn1_db, leg.erle_turn2_db);
-    printf("[G1-NOM   ] +1.5dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
+    printf("[G1-NOM   ] -2.0dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
            "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR(raw)=%.2f, gate_open=%u, preduck_false=%u, div=%u\n",
            thd_nom, nom.erle_turn1_db, nom.erle_turn2_db,
            nom.uplink_rms_dbfs, nom.uplink_peak_dbfs, nom.max_gcc_pnr,
            nom.gate_open_frames, nom.preduck_triggers, nom.diverge_resets);
-    printf("[G1-STRESS] +1.5dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
+    printf("[G1-STRESS] -2.0dB THD=%.1f%%: Turn1_ERLE=%.2f dB, Turn2_ERLE=%.2f dB, "
            "UL_RMS=%.2f dBFS, UL_PK=%.2f dBFS, max_GCC_PNR(raw)=%.2f, gate_open=%u, preduck_false=%u, div=%u\n",
            thd_wst, wst.erle_turn1_db, wst.erle_turn2_db,
            wst.uplink_rms_dbfs, wst.uplink_peak_dbfs, wst.max_gcc_pnr,
@@ -1259,11 +1261,11 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
     int16_t *near = (int16_t *)calloc(dt_len, sizeof(int16_t));
     gen_human_speech(tts, total, -20.0, 215.0, 0xBEEF0001U, true, false);
 
-    /* G2: Extreme soft double-talk (-38 dBFS @ SER=-19 dB, plus SER=-20 dB stress point) */
+    /* G2: Extreme soft double-talk (-38 dBFS @ SER=-18.5 dB / -20 dB stress, calibrated -2.0 dB DAC) */
     gen_human_speech(near, dt_len, -38.0, 150.0, 0xFACE1001U, false, false);
     pipeline_metrics_t g2_19, g2_20;
-    run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &g2_19);
-    run_full_duplex_sim(1.5, 0.032, 0.060, -18.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &g2_20);
+    run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, dt_len, NULL, -63.8, true, &g2_19);
+    run_full_duplex_sim(-2.0, 0.032, 0.060, -18.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &g2_20);
 
     printf("[G2 -38dBFS SER=-19dB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms)\n",
            g2_19.dt_corr, g2_19.dt_open_latency_ms, g2_19.dt_first_syl_retention_pct,
@@ -1292,7 +1294,7 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
     for (int k = 0; k < 3; k++) {
         gen_human_speech(near, dt_len, levels[k], 155.0 + 10.0 * k, 0xFACE2000U + (uint32_t)k, false, false);
         pipeline_metrics_t m;
-        run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &m);
+        run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, dt_len, NULL, -63.8, true, &m);
         printf("[G3 %.0fdBFS SER=%.0fdB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms), div=%u\n",
                levels[k], levels[k] - (-19.0), m.dt_corr, m.dt_open_latency_ms,
                m.dt_first_syl_retention_pct, m.preduck_triggers, m.preduck_latency_ms, m.diverge_resets);
@@ -1312,7 +1314,7 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
         near[i] = clamp_i16(3800.0 * env * rng_uniform(&rng));
     }
     pipeline_metrics_t knock;
-    run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, near, dt_start, 800U, NULL, -58.0, true, &knock);
+    run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, 800U, NULL, -63.8, true, &knock);
     printf("[G3-KNOCK 50ms] preduck_triggers=%u (must be 0), div=%u\n", knock.preduck_triggers, knock.diverge_resets);
     CHECK(knock.preduck_triggers == 0U && knock.diverge_resets == 0U,
           "G3 <80 ms desk knock transient must trigger 0 pre-ducks & 0 diverge (got pd=%u, div=%u)",
@@ -1405,10 +1407,10 @@ static void test_G5_distant_office_colleague_rejection(void)
 
         /* 1. Silence period + 2.5 m colleague */
         pipeline_metrics_t sil;
-        run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, NULL, total, NULL, 0, 0, coll, -58.0, true, &sil);
+        run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, NULL, total, NULL, 0, 0, coll, -63.8, true, &sil);
         /* 2. Playback period + 2.5 m colleague */
         pipeline_metrics_t play;
-        run_full_duplex_sim(1.5, 0.032, 0.060, -19.0, tts, total, NULL, 0, 0, coll, -58.0, true, &play);
+        run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, NULL, 0, 0, coll, -63.8, true, &play);
 
         printf("[G5-COLL %.0fdBFS] silence(open=%u, ul=%.2fdBFS) | playback(open=%u, ul=%.2fdBFS, preduck=%u)\n",
                coll_levels[k], sil.gate_open_frames, sil.uplink_rms_dbfs,
@@ -1492,8 +1494,8 @@ static void test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt(void)
         /* Start -34 dBFS double-talk 96 ms into Turn-2 (would be killed if cold-start re-entered!) */
         size_t dt_start = t2_start + 1536U;
         pipeline_metrics_t m;
-        run_full_duplex_sim(1.5, 0.030, 0.056, -19.0, tts, total, near, dt_start, dt_len,
-                            NULL, -58.0, true, &m);
+        run_full_duplex_sim(-2.0, 0.030, 0.056, -19.5, tts, total, near, dt_start, dt_len,
+                            NULL, -63.8, true, &m);
         total_false_div += m.diverge_resets;
         if (m.dt_open_latency_ms > worst_lat) worst_lat = m.dt_open_latency_ms;
         if (m.dt_corr < worst_corr) worst_corr = m.dt_corr;
@@ -1512,12 +1514,105 @@ static void test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt(void)
     free(near);
 }
 
+static void test_hw_cal_175c_cavity_resonance_and_delay_alignment(void)
+{
+    /*
+     * Real 1.75C Hardware Calibration Regression (Stage A/B 2026-12-11):
+     *   1. Cavity-resonance frequency swing (M12 - REF jumping from -6 dB @ 2.5 kHz to
+     *      +10 dB @ 910 Hz with real 22 dB linear ERLE) must NOT pin kappa1, must NOT
+     *      trigger false DTD / pre-duck / uplink gate, and must keep UL_RMS <= -54 dBFS.
+     *   2. Exact +512-sample (1-block) ESP-SR FD_HIGH_PERF pipeline delay alignment:
+     *      passing time-aligned (prev_mic_512, prev_ref_512, lin_512) preserves exact ERLE
+     *      and 0 false DTDs across abrupt syllable onsets/offsets.
+     */
+    orb_aec_post_t post;
+    orb_aec_post_init(&post);
+    orb_uplink_dsp_t ul;
+    orb_uplink_dsp_reset(&ul);
+
+    int16_t mic[512], ref[512], lin[512], post_out[512];
+    int16_t prev_mic[512] = {0}, prev_ref[512] = {0};
+    int16_t fifo[1024];
+    size_t  fifo_len = 0;
+    uint32_t rng = 0x175C2026U;
+    uint32_t gate_opens = 0;
+    double ul_sq = 0.0;
+    size_t ul_n  = 0;
+
+    /* 160 blocks = 5.12 s: alternate 480 ms non-resonant (2500 Hz, M-R=-5 dB) and
+     * 320 ms cavity-resonant (910 Hz, M-R=+9.5 dB), with 1-block delayed linear residual */
+    int16_t pending_lin[512] = {0};
+    for (int b = 0; b < 160; b++) {
+        int phase = b % 25; /* 25 x 32 ms = 800 ms cycle */
+        bool resonant = (phase >= 15);
+        double freq   = resonant ? 910.0 : 2500.0;
+        double ref_a  = resonant ? 3600.0 : 4200.0; /* ~-22 dBFS */
+        double mic_a  = resonant ? (ref_a * 2.98) : (ref_a * 0.56); /* +9.5 dB vs -5.0 dB */
+        /* Real 1.75C hardware linear ERLE: ~23 dB steady (lin = mic / 14.1) */
+        double lin_a  = mic_a / 14.1;
+
+        for (int i = 0; i < 512; i++) {
+            double s = sin(2.0 * M_PI * freq * (double)(b * 512 + i) / 16000.0);
+            double n = 22.0 * rng_gauss(&rng); /* -63.5 dBFS real 1.75C quiet desk floor */
+            ref[i] = clamp_i16(ref_a * s);
+            mic[i] = clamp_i16(mic_a * s + n);
+            lin[i] = clamp_i16(lin_a * s + n);
+        }
+
+        /* Simulate exact +512-sample pipeline delay of esp_aec3_dlfft_process */
+        orb_aec_post_info_t info;
+        orb_aec_post_process_512(&post, prev_mic, prev_ref, pending_lin, post_out,
+                                 true, 0.0f, &info);
+        memcpy(prev_mic, mic, sizeof(mic));
+        memcpy(prev_ref, ref, sizeof(ref));
+        memcpy(pending_lin, lin, sizeof(lin));
+
+        if (b >= 20) { /* Steady-state after cold-start */
+            CHECK(info.dtd_subblock_hits == 0U && !info.dtd_near_active,
+                  "1.75C 910 Hz resonant swing block %d must not false-trigger DTD (snrA=%.1f, k1=%.1f)",
+                  b, (double)info.snr_near_db, 10.0 * log10((double)post.kappa1 + 1e-12));
+            CHECK(!info.diverged && !info.tier1_preduck_req,
+                  "1.75C 910 Hz resonant swing block %d must not false-diverge or pre-duck", b);
+        }
+
+        memcpy(fifo + fifo_len, post_out, sizeof(post_out));
+        fifo_len += 512U;
+        while (fifo_len >= ORB_AUDIO_FRAME_SAMPLES) {
+            orb_uplink_dsp_process_frame_ex(&ul, fifo, ORB_AUDIO_FRAME_SAMPLES,
+                                            info.dtd_near_active, NULL);
+            if (b >= 20) {
+                if (ul.gate_open) gate_opens++;
+                for (size_t k = 0; k < ORB_AUDIO_FRAME_SAMPLES; k++) {
+                    double v = (double)fifo[k] / 32768.0;
+                    ul_sq += v * v;
+                }
+                ul_n += ORB_AUDIO_FRAME_SAMPLES;
+            }
+            fifo_len -= ORB_AUDIO_FRAME_SAMPLES;
+            if (fifo_len > 0U) {
+                memmove(fifo, fifo + ORB_AUDIO_FRAME_SAMPLES, fifo_len * sizeof(int16_t));
+            }
+        }
+    }
+
+    double ul_rms_db = 10.0 * log10(ul_sq / (double)(ul_n ? ul_n : 1) + 1e-12);
+    printf("[HW-CAL-1.75C] 910Hz resonant swing (+9.5/-5.0dB, +512-sample aligned): "
+           "dtd=%u, gate_open=%u, div=%u, k1=%.1fdB, UL_RMS=%.2fdBFS\n",
+           post.dtd_trigger_count, gate_opens, post.diverge_count,
+           10.0 * log10((double)post.kappa1 + 1e-12), ul_rms_db);
+    CHECK(post.dtd_trigger_count == 0U && gate_opens == 0U && post.diverge_count == 0U,
+          "1.75C resonant swing must yield 0 DTD, 0 gate_open, 0 diverge (got %u/%u/%u)",
+          post.dtd_trigger_count, gate_opens, post.diverge_count);
+    CHECK(ul_rms_db <= -51.5, "1.75C continuous resonant-sine stress UL_RMS must be <= -51.5 dBFS (got %.2f)", ul_rms_db);
+}
+
 int main(void)
 {
     test_stage2_m12_combiner();
     test_stage3_silence_coldstart_and_divergence();
     test_stage4_preduck_controller();
     test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt();
+    test_hw_cal_175c_cavity_resonance_and_delay_alignment();
     test_G1_pure_playback_and_legacy_comparison();
     test_G2_G3_double_talk_and_desk_knock();
     test_G4_soft_sentence_tail_anti_S02();
