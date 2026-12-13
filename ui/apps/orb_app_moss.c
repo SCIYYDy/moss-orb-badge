@@ -13,7 +13,6 @@
 
 /* Timing constants */
 #define MOSS_TRANSITION_MS            320
-#define MOSS_THINKING_TRANS_MS        300
 #define MOSS_IDLE_RELAX_TRANS_MS      360
 #define MOSS_DIZZY_TRANS_MS           260
 #define MOSS_SLEEP_TRANS_MS           360
@@ -425,14 +424,6 @@ void orb_moss_push_state(orb_moss_state_t state)
 
     orb_moss_face_set_state(s_m.face, state);
 
-    /* Entering THINKING while waiting for model reply -> smoothly show thoughtful gaze */
-    if (state == ORB_MOSS_STATE_THINKING && prev != ORB_MOSS_STATE_THINKING &&
-        !s_m.sleeping && s_m.dizzy_remain_ms == 0) {
-        s_m.emotion   = ORB_MOSS_EMO_THINKING;
-        s_m.intensity = 0.58f;
-        apply_expression(MOSS_THINKING_TRANS_MS);
-    }
-
     if (state == ORB_MOSS_STATE_SPEAKING && prev != ORB_MOSS_STATE_SPEAKING) {
         maybe_show_duplex_guide();
     } else if (state != ORB_MOSS_STATE_SPEAKING && s_m.guide_active) {
@@ -517,6 +508,7 @@ void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progress
     }
 
     s_m.inactivity_ms           = 0;
+    s_m.listening_quiet_ms      = 0;
     s_m.bot_sub.has_run         = true;
     s_m.bot_sub.run_seq         = run_seq;
     s_m.bot_sub.last_run_seq    = run_seq;
@@ -542,6 +534,7 @@ void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_fina
     }
 
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
     set_subtitle(&s_m.bot_sub, text, is_final, SUB_BOT_HOLD_MS, 255, true);
     update_status_hint();
 }
@@ -560,6 +553,7 @@ void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
     }
 
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
     bool changed = (spoken_chars != s_m.bot_sub.spoken_chars);
     s_m.bot_sub.spoken_chars = spoken_chars;
     orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, spoken_chars);

@@ -468,9 +468,9 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
  * (e.g., user "我好难过" -> bot comforting leans SAD/LOVE and suppresses HAPPY).
  */
 static const emo_context_rule_t s_ctx_rules[] = {
-    { ORB_MOSS_EMO_SAD,       0.55f, ORB_MOSS_EMO_SAD,       +0.64f, true  },
-    { ORB_MOSS_EMO_SAD,       0.55f, ORB_MOSS_EMO_LOVE,      +0.48f, false },
-    { ORB_MOSS_EMO_ANGRY,     0.65f, ORB_MOSS_EMO_ANGRY,     +0.28f, true  },
+    { ORB_MOSS_EMO_SAD,       0.38f, ORB_MOSS_EMO_SAD,       +0.64f, true  },
+    { ORB_MOSS_EMO_SAD,       0.38f, ORB_MOSS_EMO_LOVE,      +0.48f, false },
+    { ORB_MOSS_EMO_ANGRY,     0.40f, ORB_MOSS_EMO_ANGRY,     +0.28f, true  },
     { ORB_MOSS_EMO_LOVE,      0.65f, ORB_MOSS_EMO_LOVE,      +0.35f, false },
     { ORB_MOSS_EMO_SLEEPY,    0.65f, ORB_MOSS_EMO_SLEEPY,    +0.35f, false },
     { ORB_MOSS_EMO_HAPPY,     0.75f, ORB_MOSS_EMO_HAPPY,     +0.25f, false },
@@ -498,20 +498,105 @@ static bool ascii_icompare_at(const char *hay, const char *pat, size_t plen)
     return true;
 }
 
-static bool match_pattern_n(const char *text, size_t tlen, const char *pat, orb_moss_match_mode_t mode)
+static bool ends_with_literal_at(const char *text, size_t pos, const char *lit, bool ascii_icase)
 {
+    size_t llen = strlen(lit);
+    if (pos < llen) return false;
+    if (ascii_icase) {
+        if (!ascii_icompare_at(text + pos - llen, lit, llen)) return false;
+        if (pos > llen && is_ascii_alnum((unsigned char)text[pos - llen - 1])) {
+            return false;
+        }
+        return true;
+    }
+    return memcmp(text + pos - llen, lit, llen) == 0;
+}
+
+static bool starts_with_literal(const char *s, const char *lit)
+{
+    size_t llen = strlen(lit);
+    return strncmp(s, lit, llen) == 0;
+}
+
+static bool is_punct_only_pattern(const char *pat)
+{
+    if (!pat || pat[0] == '\0') return false;
+    return strcmp(pat, "?") == 0 || strcmp(pat, "？") == 0 ||
+           strcmp(pat, "!") == 0 || strcmp(pat, "！") == 0 ||
+           strcmp(pat, "?!") == 0 || strcmp(pat, "!?") == 0 ||
+           strcmp(pat, "？！") == 0 || strcmp(pat, "！？") == 0;
+}
+
+static bool has_negation_prefix_at(const char *text, size_t pos, const char *pat)
+{
+    if (!text || !pat || pos == 0 || is_punct_only_pattern(pat)) {
+        return false;
+    }
+
+    /* Patterns that already begin with a Chinese negation word (e.g. "没问题", "不错",
+     * "不好意思", "别难过", "不会吧") are only negated by explicit double-negation prefixes. */
+    static const char *const k_double_neg_zh[] = {
+        "不是", "并非", "不算", "并不",
+    };
+    if (starts_with_literal(pat, "没") || starts_with_literal(pat, "不") ||
+        starts_with_literal(pat, "别") || starts_with_literal(pat, "未") ||
+        starts_with_literal(pat, "非")) {
+        for (size_t k = 0; k < sizeof(k_double_neg_zh) / sizeof(k_double_neg_zh[0]); k++) {
+            if (ends_with_literal_at(text, pos, k_double_neg_zh[k], false)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /* General Chinese negation prefixes immediately preceding a positive cue */
+    static const char *const k_neg_zh[] = {
+        "不太", "不是", "还没", "并不", "不算", "不够", "并非",
+        "没有", "不要", "不再",
+        "不", "没", "未", "别", "非",
+    };
+    for (size_t k = 0; k < sizeof(k_neg_zh) / sizeof(k_neg_zh[0]); k++) {
+        if (ends_with_literal_at(text, pos, k_neg_zh[k], false)) {
+            return true;
+        }
+    }
+
+    /* English negation prefixes ("not ", "no ", "never ") */
+    static const char *const k_neg_en[] = {
+        "not ", "no ", "never ",
+    };
+    for (size_t k = 0; k < sizeof(k_neg_en) / sizeof(k_neg_en[0]); k++) {
+        if (ends_with_literal_at(text, pos, k_neg_en[k], true)) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static bool match_pattern_n(const char *text, size_t tlen, const char *pat,
+                            orb_moss_match_mode_t mode,
+                            bool check_neg, bool *out_negated)
+{
+    if (out_negated) *out_negated = false;
     if (!text || !pat || pat[0] == '\0') return false;
     size_t plen = strlen(pat);
     if (tlen < plen) return false;
 
+    bool saw_negated = false;
     for (size_t i = 0; i <= tlen - plen; i++) {
         if (!ascii_icompare_at(text + i, pat, plen)) continue;
         if (mode == ORB_MOSS_MATCH_WORD) {
             if (i > 0 && is_ascii_alnum((unsigned char)text[i - 1])) continue;
             if (i + plen < tlen && is_ascii_alnum((unsigned char)text[i + plen])) continue;
         }
+        if (check_neg && has_negation_prefix_at(text, i, pat)) {
+            saw_negated = true;
+            continue;
+        }
         return true;
     }
+    if (out_negated) *out_negated = saw_negated;
     return false;
 }
 
@@ -721,17 +806,36 @@ static void eval_emotion_core(const char *bot_text, const char *user_text,
         }
 
         if (r->scope == ORB_MOSS_RULE_BOT || r->scope == ORB_MOSS_RULE_BOTH) {
-            if (match_pattern_n(primary_ptr, primary_len, r->pattern, r->mode)) {
-                bot_scores[r->emotion] += r->weight;
-                if (r->weight < 0.0f) bot_negation_hit = true;
-            }
-            if (is_subclause && match_pattern_n(bot_text, full_len, r->pattern, r->mode)) {
-                full_scores[r->emotion] += r->weight;
-                if (r->weight < 0.0f) bot_negation_hit = true;
+            if (r->weight > 0.0f) {
+                bool neg = false;
+                if (match_pattern_n(primary_ptr, primary_len, r->pattern, r->mode, true, &neg)) {
+                    bot_scores[r->emotion] += r->weight;
+                } else if (neg) {
+                    bot_negation_hit = true;
+                }
+                if (is_subclause) {
+                    bool fneg = false;
+                    if (match_pattern_n(bot_text, full_len, r->pattern, r->mode, true, &fneg)) {
+                        full_scores[r->emotion] += r->weight;
+                    } else if (fneg) {
+                        bot_negation_hit = true;
+                    }
+                }
+            } else {
+                if (match_pattern_n(primary_ptr, primary_len, r->pattern, r->mode, false, NULL)) {
+                    bot_scores[r->emotion] += r->weight;
+                    bot_negation_hit = true;
+                }
+                if (is_subclause &&
+                    match_pattern_n(bot_text, full_len, r->pattern, r->mode, false, NULL)) {
+                    full_scores[r->emotion] += r->weight;
+                    bot_negation_hit = true;
+                }
             }
         }
         if ((r->scope == ORB_MOSS_RULE_USER || r->scope == ORB_MOSS_RULE_BOTH) && user_len > 0) {
-            if (match_pattern_n(user_text, user_len, r->pattern, r->mode)) {
+            if (match_pattern_n(user_text, user_len, r->pattern, r->mode,
+                                r->weight > 0.0f, NULL)) {
                 float scale = (r->scope == ORB_MOSS_RULE_BOTH) ? EMO_USER_BOTH_SCALE : 1.0f;
                 user_scores[r->emotion] += r->weight * scale;
             }
@@ -768,19 +872,22 @@ static void eval_emotion_core(const char *bot_text, const char *user_text,
     bool happy_suppressed = false;
     bool applied_user_ctx = false;
     bool bot_explicit_laugh =
-        match_pattern_n(primary_ptr, primary_len, "哈哈", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern_n(primary_ptr, primary_len, "嘿嘿", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern_n(primary_ptr, primary_len, "嘻嘻", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern_n(primary_ptr, primary_len, "haha", ORB_MOSS_MATCH_WORD) ||
-        match_pattern_n(primary_ptr, primary_len, "hahaha", ORB_MOSS_MATCH_WORD);
+        match_pattern_n(primary_ptr, primary_len, "哈哈", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+        match_pattern_n(primary_ptr, primary_len, "嘿嘿", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+        match_pattern_n(primary_ptr, primary_len, "嘻嘻", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+        match_pattern_n(primary_ptr, primary_len, "haha", ORB_MOSS_MATCH_WORD, true, NULL) ||
+        match_pattern_n(primary_ptr, primary_len, "hahaha", ORB_MOSS_MATCH_WORD, true, NULL);
 
     size_t n_ctx = sizeof(s_ctx_rules) / sizeof(s_ctx_rules[0]);
     for (size_t i = 0; i < n_ctx; i++) {
         const emo_context_rule_t *c = &s_ctx_rules[i];
         if (user_scores[c->user_emo] >= c->user_min_score) {
             if (c->suppress_happy && !happy_suppressed && !bot_explicit_laugh) {
-                bot_scores[ORB_MOSS_EMO_HAPPY] -= 0.85f;
+                bot_scores[ORB_MOSS_EMO_HAPPY] = -1.0f;
                 happy_suppressed = true;
+            }
+            if (c->bot_target == ORB_MOSS_EMO_HAPPY && happy_suppressed) {
+                continue;
             }
             if (!(c->user_emo == ORB_MOSS_EMO_SAD && bot_explicit_laugh)) {
                 bot_scores[c->bot_target] += c->bot_bonus;
@@ -791,14 +898,14 @@ static void eval_emotion_core(const char *bot_text, const char *user_text,
 
     /* When user is distressed (sad), empathetic concern outranks everyday questioning ("怎么了？")
      * unless bot explicitly says strong analytical cues ("让我想想"). */
-    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.55f && !bot_explicit_laugh) {
+    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.38f && !bot_explicit_laugh) {
         if (bot_scores[ORB_MOSS_EMO_THINKING] < 1.10f) {
             bot_scores[ORB_MOSS_EMO_THINKING] *= 0.45f;
         }
-        if (match_pattern_n(bot_text, full_len, "会好", ORB_MOSS_MATCH_SUBSTR) ||
-            match_pattern_n(bot_text, full_len, "加油", ORB_MOSS_MATCH_SUBSTR) ||
-            match_pattern_n(bot_text, full_len, "没事", ORB_MOSS_MATCH_SUBSTR) ||
-            match_pattern_n(bot_text, full_len, "better", ORB_MOSS_MATCH_WORD)) {
+        if (match_pattern_n(bot_text, full_len, "会好", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+            match_pattern_n(bot_text, full_len, "加油", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+            match_pattern_n(bot_text, full_len, "没事", ORB_MOSS_MATCH_SUBSTR, true, NULL) ||
+            match_pattern_n(bot_text, full_len, "better", ORB_MOSS_MATCH_WORD, true, NULL)) {
             bot_scores[ORB_MOSS_EMO_LOVE] += 0.30f;
             applied_user_ctx = true;
         }

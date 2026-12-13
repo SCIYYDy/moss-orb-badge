@@ -18,6 +18,14 @@ void orb_moss_live_test_inject_audio_started(const char *run_id, const char *tur
                                             const char *kind);
 void orb_moss_live_test_inject_transcript(svc_live_role_t role, const char *text,
                                           bool is_final);
+void orb_moss_live_test_inject_output_transcript(const char *run_id, const char *turn_id,
+                                                 const char *text, bool is_final);
+void orb_moss_live_test_inject_response_ended(const char *run_id, const char *turn_id,
+                                              const char *status);
+void orb_moss_live_test_inject_state(svc_live_state_t st);
+void orb_moss_live_test_inject_input_speech(bool started);
+void orb_moss_live_test_inject_input_completed(const char *turn_id, const char *outcome,
+                                               const char *run_id);
 void orb_moss_live_test_inject_emotion(const char *emo_str, float intensity);
 void orb_moss_live_test_inject_audio_stop(const char *run_id, const char *turn_id);
 void orb_moss_live_test_inject_interrupted(const char *run_id, const char *turn_id,
@@ -565,12 +573,16 @@ static void test_midturn_clause_switching_and_anti_stiff(void)
     orb_moss_live_test_reset();
     reset_spies();
 
-    /* 1. User final transcript pushes THINKING state */
+    /* 1. User final transcript pushes THINKING state AND THINKING(0.58) emotion */
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "今天天气怎么样？", true);
     CHECK(s_last_pushed_state == ORB_MOSS_STATE_THINKING);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_THINKING);
+    CHECK(fabsf(s_last_pushed_int - 0.58f) < 1e-3f);
 
     /* 2. Long multi-clause reply: Clause 1 (sunny -> HAPPY) -> Clause 2 (storm alert -> SURPRISED) ->
      *    Clause 3 (caring coat/umbrella -> LOVE), all within ONE single round! */
+    reset_spies();
     s_now_ms = 2000;
     orb_moss_live_test_inject_audio_started("run-mid-1", "10", "speech");
     s_now_ms = 2100;
@@ -648,6 +660,236 @@ static void test_midturn_clause_switching_and_anti_stiff(void)
     CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
 
     printf("[PASS] test_midturn_clause_switching_and_anti_stiff\n");
+}
+
+static void test_empathy_guardrail_and_negation_prefix_regressions(void)
+{
+    printf("=== Testing Blocker 1 (Empathy Guardrails) & Blocker 2 (Negation Prefix) Regressions ===\n");
+
+    /* Blocker 1: Distressed / angry user + polite/helpful bot or plain reply -> NEVER HAPPY */
+    static const struct {
+        const char *user_text;
+        const char *bot_text;
+    } empathy_cases[] = {
+        { "我好难过，今天面试搞砸了", "好的，没问题，我可以帮你复盘一下，放心吧。" },
+        { "呜呜我失恋了",             "你好呀，没问题，放心，一切都会顺利的。" },
+        { "我好伤心",                 "没问题，交给我帮你搞定。" },
+        { "我有点难过",               "事情已经登记在清单里面了。" },
+        { "气死我了，快递又弄丢了！", "好的，我帮你看看单号。" },
+        { "烦死了，这破网络又断了",   "收到，没问题，马上帮你排查。" },
+        { "我真的很生气！",           "事情已经登记在清单里面了。" },
+    };
+
+    for (size_t i = 0; i < sizeof(empathy_cases) / sizeof(empathy_cases[0]); i++) {
+        orb_moss_emo_eval_t ev_full, ev_clause;
+        orb_moss_emotion_eval(empathy_cases[i].bot_text, empathy_cases[i].user_text, &ev_full);
+        orb_moss_emotion_eval_clause(empathy_cases[i].bot_text, empathy_cases[i].user_text,
+                                     ORB_MOSS_EMO_THINKING, (uint32_t)(i * 2U), &ev_clause);
+        if (ev_full.emotion == ORB_MOSS_EMO_HAPPY || ev_clause.emotion == ORB_MOSS_EMO_HAPPY) {
+            fprintf(stderr, "FAIL empathy #%zu: user=\"%s\" bot=\"%s\" full=%s(%.2f,%s) clause=%s(%.2f,%s)\n",
+                    i, empathy_cases[i].user_text, empathy_cases[i].bot_text,
+                    orb_moss_emotion_to_str(ev_full.emotion), (double)ev_full.intensity, ev_full.reason,
+                    orb_moss_emotion_to_str(ev_clause.emotion), (double)ev_clause.intensity, ev_clause.reason);
+            exit(1);
+        }
+    }
+
+    /* Blocker 2: Explicit Chinese/English negation prefixes on everyday positive words -> NEVER HAPPY */
+    static const char *const neg_cases[] = {
+        "还没搞定，也没顺利完成。",
+        "不太好，其实不是挺好，也不太合适。",
+        "不推荐这家店",
+        "这里不欢迎宠物入内。",
+        "不是没问题，问题还挺多。",
+        "This is not great and I would never recommend it.",
+    };
+
+    for (size_t i = 0; i < sizeof(neg_cases) / sizeof(neg_cases[0]); i++) {
+        orb_moss_emo_eval_t ev_full, ev_clause;
+        orb_moss_emotion_eval(neg_cases[i], "", &ev_full);
+        orb_moss_emotion_eval_clause(neg_cases[i], "", ORB_MOSS_EMO_THINKING, (uint32_t)i, &ev_clause);
+        if (ev_full.emotion == ORB_MOSS_EMO_HAPPY || ev_clause.emotion == ORB_MOSS_EMO_HAPPY) {
+            fprintf(stderr, "FAIL negation #%zu: bot=\"%s\" full=%s(%.2f,%s) clause=%s(%.2f,%s)\n",
+                    i, neg_cases[i],
+                    orb_moss_emotion_to_str(ev_full.emotion), (double)ev_full.intensity, ev_full.reason,
+                    orb_moss_emotion_to_str(ev_clause.emotion), (double)ev_clause.intensity, ev_clause.reason);
+            exit(1);
+        }
+    }
+
+    printf("[PASS] test_empathy_guardrail_and_negation_prefix_regressions (%zu empathy + %zu negation)\n",
+           sizeof(empathy_cases) / sizeof(empathy_cases[0]),
+           sizeof(neg_cases) / sizeof(neg_cases[0]));
+}
+
+static void test_thinking_tool_race_and_cross_round_settlement(void)
+{
+    printf("=== Testing Blocker 3 (THINKING vs TOOL Race, Cross-Round Settlement & Long Tail) ===\n");
+    s_defer_async = false;
+    clear_deferred_async();
+    s_now_ms = 1000;
+    orb_moss_live_test_reset();
+    reset_spies();
+
+    /* Case 1: Normal READY user utterance triggers THINKING state + THINKING(0.58) emotion */
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "帮我看看明天的日程", true);
+    CHECK(s_last_pushed_state == ORB_MOSS_STATE_THINKING);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_THINKING);
+    CHECK(fabsf(s_last_pushed_int - 0.58f) < 1e-3f);
+
+    /* Case 2: Pre-audio set_emotion(TOOL, LOVE 0.90) arrives BEFORE late input.transcript.done:
+     * late input.transcript.done MUST NOT overwrite LOVE(0.90) with THINKING(0.58) or THINKING state. */
+    s_now_ms = 2000;
+    orb_moss_live_test_reset();
+    reset_spies();
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+    orb_moss_live_test_inject_emotion("love", 0.90f);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    CHECK(fabsf(s_last_pushed_int - 0.90f) < 1e-3f);
+
+    s_now_ms = 2050;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "谢谢你一直陪我", true);
+    CHECK(s_last_pushed_state != ORB_MOSS_STATE_THINKING);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    CHECK(fabsf(s_last_pushed_int - 0.90f) < 1e-3f);
+
+    /* Case 2a: Late concurrent input.completed(outcome="response") after pre-audio TOOL MUST NOT
+     * overwrite LOVE(0.90) with THINKING(0.58) or THINKING state either. */
+    s_now_ms = 2200;
+    orb_moss_live_test_reset();
+    reset_spies();
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-conc-1", "1", "speech");
+    orb_moss_live_test_inject_input_speech(true);
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+    orb_moss_live_test_inject_input_speech(false);
+    orb_moss_live_test_inject_emotion("love", 0.90f);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    s_last_pushed_state = ORB_MOSS_STATE_LISTENING;
+    orb_moss_live_test_inject_input_completed("2", "response", "run-conc-2");
+    CHECK(s_last_pushed_state != ORB_MOSS_STATE_THINKING);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    CHECK(fabsf(s_last_pushed_int - 0.90f) < 1e-3f);
+
+    /* Case 2b: Worst-case LVGL async queue inversion: THINKING(0.58) enqueued before TOOL(0.90),
+     * TOOL executes FIRST on LVGL thread, stale THINKING executes SECOND -> MUST BE DROPPED! */
+    s_now_ms = 3000;
+    orb_moss_live_test_reset();
+    reset_spies();
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+    s_defer_async = true;
+    clear_deferred_async();
+
+    /* Enqueues MOSS_UI_STATE(THINKING) + MOSS_UI_EMOTION(THINKING, src=THINKING) */
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "今天好开心", true);
+    int think_end_idx = s_async_q_count;
+    CHECK(think_end_idx >= 2);
+
+    /* Enqueues MOSS_UI_EMOTION(LOVE 0.90, src=TOOL) for the same upcoming round */
+    orb_moss_live_test_inject_emotion("love", 0.90f);
+    int tool_idx = s_async_q_count - 1;
+    CHECK(tool_idx >= think_end_idx);
+
+    /* Dispatch TOOL first, then stale THINKING state + emotion second */
+    run_deferred_async(tool_idx);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    for (int i = 0; i < think_end_idx; i++) {
+        run_deferred_async(i);
+    }
+    CHECK(s_emo_push_count == 1); /* Stale THINKING(0.58) was strictly dropped! */
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    CHECK(fabsf(s_last_pushed_int - 0.90f) < 1e-3f);
+    s_defer_async = false;
+    clear_deferred_async();
+
+    /* Case 3: Cross-round settlement (Round 1 finishes SPEAKING -> READY; Round 2 pre-audio
+     * set_emotion(TOOL, SURPRISED 0.88) arrives BEFORE audio.started("run-2") -> MUST stay locked
+     * as TOOL after audio.started("run-2") and NEVER be overwritten by 220ms FALLBACK!) */
+    s_now_ms = 5000;
+    orb_moss_live_test_reset();
+    reset_spies();
+
+    /* Round 1 normal speaking + finish -> READY settles Round 1 */
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r1", "1", "speech");
+    s_now_ms = 5100;
+    orb_moss_live_test_inject_output_transcript("run-r1", "1", "好的，没问题！", true);
+    s_now_ms = 5400;
+    orb_moss_live_test_tick(5400);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_HAPPY);
+    s_now_ms = 6000;
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_READY);
+
+    /* Round 2: user speaks (THINKING 0.58 works after settled Round 1!), then pre-audio TOOL arrives */
+    reset_spies();
+    s_now_ms = 7000;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "哇我中奖了！", true);
+    CHECK(s_last_pushed_state == ORB_MOSS_STATE_THINKING);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_THINKING);
+
+    s_now_ms = 7100;
+    orb_moss_live_test_inject_emotion("surprised", 0.88f); /* Pre-audio TOOL for Round 2 */
+    CHECK(s_emo_push_count == 2 && s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+
+    s_now_ms = 7200;
+    orb_moss_live_test_inject_state(SVC_LIVE_STATE_SPEAKING);
+    orb_moss_live_test_inject_audio_started("run-r2", "2", "speech");
+    s_now_ms = 7300;
+    orb_moss_live_test_inject_output_transcript("run-r2", "2", "今天天气晴朗舒服，好开心呀哈哈！", true);
+    s_now_ms = 8000;
+    orb_moss_live_test_tick(8000); /* 700ms > 220ms: FALLBACK MUST NOT override Round 2 TOOL! */
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+    CHECK(fabsf(s_last_pushed_int - 0.88f) < 1e-3f);
+
+    /* Case 3b: Same cross-round protection when Round 1 settles via response.ended (e.g. text-only) */
+    s_now_ms = 9000;
+    orb_moss_live_test_inject_response_ended("run-r2", "2", "completed");
+    reset_spies();
+    s_now_ms = 9100;
+    orb_moss_live_test_inject_emotion("sad", 0.82f); /* Pre-audio TOOL for Round 3 */
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_SAD);
+    s_now_ms = 9200;
+    orb_moss_live_test_inject_audio_started("run-r3", "3", "speech");
+    s_now_ms = 9300;
+    orb_moss_live_test_inject_output_transcript("run-r3", "3", "哈哈没问题！", true);
+    s_now_ms = 9900;
+    orb_moss_live_test_tick(9900);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_SAD);
+
+    /* Case 4: >512-byte long reply preserves latest tail clause without truncation */
+    s_now_ms = 11000;
+    orb_moss_live_test_reset();
+    reset_spies();
+    orb_moss_live_test_inject_audio_started("run-long", "4", "speech");
+    s_now_ms = 11100;
+    orb_moss_live_test_inject_output_transcript("run-long", "4", "今天上午天气晴朗舒服。", false);
+    s_now_ms = 11350;
+    orb_moss_live_test_tick(11350);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_HAPPY);
+
+    char long_reply[700];
+    snprintf(long_reply, sizeof(long_reply),
+             "今天上午天气晴朗舒服。"
+             "这里是一段很长的平稳说明用来填充缓冲区长度确保总字节数超过五百一十二字节。"
+             "这里是一段很长的平稳说明用来填充缓冲区长度确保总字节数超过五百一十二字节。"
+             "这里是一段很长的平稳说明用来填充缓冲区长度确保总字节数超过五百一十二字节。"
+             "这里是一段很长的平稳说明用来填充缓冲区长度确保总字节数超过五百一十二字节。"
+             "这里是一段很长的平稳说明用来填充缓冲区长度确保总字节数超过五百一十二字节。"
+             "记得带伞添衣穿暖，照顾好自己呀。");
+    CHECK(strlen(long_reply) > 512U);
+    s_now_ms = 13000;
+    orb_moss_live_test_inject_output_transcript("run-long", "4", long_reply, true);
+    orb_moss_live_test_tick(13000);
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+
+    printf("[PASS] test_thinking_tool_race_and_cross_round_settlement\n");
 }
 
 static void test_lvgl_emotion_consumer_priority_race(void)
@@ -770,6 +1012,8 @@ int main(void)
     run_accuracy_suite();
     test_live_state_machine_injected_events();
     test_midturn_clause_switching_and_anti_stiff();
+    test_empathy_guardrail_and_negation_prefix_regressions();
+    test_thinking_tool_race_and_cross_round_settlement();
     test_lvgl_emotion_consumer_priority_race();
     test_subtitle_emoji_filter_and_raw_emotion_preservation();
     printf("ALL MOSS EMOTION TESTS PASSED\n");
