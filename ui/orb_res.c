@@ -338,7 +338,7 @@ static void res_irfft_512_portable(float *buf)
 static inline void res_rfft_512(orb_res_t *st, float *buf)
 {
 #if defined(ESP_PLATFORM) && defined(ORB_RES_USE_DL_FFT) && (ORB_RES_USE_DL_FFT)
-    if (st && st->fft_backend) {
+    if (st && st->fft_backend && (((uintptr_t)buf & 15U) == 0U)) {
         (void)dl_rfft_f32_run((dl_fft_f32_t *)st->fft_backend, buf);
         return;
     }
@@ -351,7 +351,7 @@ static inline void res_rfft_512(orb_res_t *st, float *buf)
 static inline void res_irfft_512(orb_res_t *st, float *buf)
 {
 #if defined(ESP_PLATFORM) && defined(ORB_RES_USE_DL_FFT) && (ORB_RES_USE_DL_FFT)
-    if (st && st->fft_backend) {
+    if (st && st->fft_backend && (((uintptr_t)buf & 15U) == 0U)) {
         (void)dl_irfft_f32_run((dl_fft_f32_t *)st->fft_backend, buf);
         return;
     }
@@ -415,15 +415,8 @@ static void interp_band_gains(const float *g_band, float *bin_gain)
 
 /* ---- Public Lifecycle ---- */
 
-void orb_res_init(orb_res_t *st)
+static void res_init_backend_and_defaults(orb_res_t *st)
 {
-    if (!st) return;
-    void  *existing_backend = st->fft_backend;
-    float *existing_io      = st->fft_io;
-    memset(st, 0, sizeof(*st));
-    st->fft_backend = existing_backend;
-    st->fft_io      = existing_io;
-
 #if defined(ESP_PLATFORM) && defined(ORB_RES_USE_DL_FFT) && (ORB_RES_USE_DL_FFT)
     if (!st->fft_backend) {
         /* Keep 512-pt RFFT tables in internal SRAM (~4 KB) for lowest PIE SIMD latency; fall back to PSRAM */
@@ -433,8 +426,13 @@ void orb_res_init(orb_res_t *st)
         }
     }
     if (!st->fft_io) {
+        /* Symmetric 16-byte-aligned FFT I/O scratch: internal SRAM preferred, PSRAM fallback */
         st->fft_io = (float *)heap_caps_aligned_alloc(
             16U, ORB_RES_N * sizeof(float), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!st->fft_io) {
+            st->fft_io = (float *)heap_caps_aligned_alloc(
+                16U, ORB_RES_N * sizeof(float), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        }
     }
 #endif
 
@@ -458,6 +456,26 @@ void orb_res_init(orb_res_t *st)
         st->noise[b]  = 2.5e-7f * frac;
         st->g_prev[b] = 1.0f;
     }
+}
+
+void orb_res_init(orb_res_t *st)
+{
+    if (!st) return;
+    /* Pure first-time init: NEVER read any field of *st before zeroing */
+    memset(st, 0, sizeof(*st));
+    res_init_backend_and_defaults(st);
+}
+
+void orb_res_reset(orb_res_t *st)
+{
+    if (!st) return;
+    /* Full state reset of an already-initialized live instance: preserve backend handles */
+    void  *existing_backend = st->fft_backend;
+    float *existing_io      = st->fft_io;
+    memset(st, 0, sizeof(*st));
+    st->fft_backend = existing_backend;
+    st->fft_io      = existing_io;
+    res_init_backend_and_defaults(st);
 }
 
 void orb_res_deinit(orb_res_t *st)

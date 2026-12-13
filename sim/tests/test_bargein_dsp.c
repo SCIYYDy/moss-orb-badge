@@ -1077,7 +1077,7 @@ static void run_full_duplex_sim(double dac_gain_db, double alpha2, double alpha3
             out->diverge_resets++;
             sim_pbfdaf_init(&af);
             orb_aec_post_notify_aec_reset(&post);
-            orb_res_init(res);
+            orb_res_reset(res);
         }
 
         /* Measure double-talk detection latency via RES near_present */
@@ -1191,6 +1191,7 @@ static void run_full_duplex_sim(double dac_gain_db, double alpha2, double alpha3
         out->dt_first_syl_retention_pct = 100.0 * alpha_ret * alpha_ret;
     }
 
+    orb_res_deinit(res);
     free(res);
     free(office_noise);
     free(uplink_all);
@@ -1867,6 +1868,7 @@ static void run_real_capture_res_eval(const char *tag,
     if (out_ul_far_only_ms) *out_ul_far_only_ms = ul_far_only_ms;
     if (out_ser_db)         *out_ser_db         = ser_db;
     if (out_ul_db)          *out_ul_db          = ul_db;
+    orb_res_deinit(res);
     free(res);
 }
 

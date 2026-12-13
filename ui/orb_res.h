@@ -52,9 +52,12 @@ extern "C" {
 
 typedef struct {
     /*
-     * Scratch FFT & per-hop spectral workspace (4 KB, placed at offset 0 for 16-byte SIMD alignment,
-     * NEVER allocated on stack):
-     *   [0..511]   : in-place 512-point real FFT/IFFT buffer
+     * Scratch FFT & per-hop spectral workspace (4 KB, placed at offset 0 so 16-byte-aligned
+     * PSRAM allocations keep &st->fft_buf[0] 16-byte aligned, NEVER allocated on stack).
+     * On ESP_PLATFORM, `fft_io` provides a dedicated 16-byte-aligned 512-float buffer (internal
+     * SRAM preferred, 16B-aligned PSRAM fallback) and `res_rfft_512`/`res_irfft_512` guard
+     * PIE SIMD `dl_rfft_f32_run` with an explicit 16-byte pointer alignment check:
+     *   [0..511]   : in-place 512-point real FFT/IFFT fallback buffer
      *   [512..768] : interpolated per-bin gains (257 floats)
      *   [769..790] : P_L[22]
      *   [791..812] : P_Y[22]
@@ -118,8 +121,18 @@ typedef struct {
     float    out_dbfs;        /* Synthesized output RMS level (dBFS) */
 } orb_res_info_t;
 
-/** Full initialization/reset of 22-band Wiener RES state. */
+/**
+ * First-time initialization of 22-band Wiener RES state on arbitrary (possibly uninitialized)
+ * memory. Zeroes the entire struct before allocating any optional ESP32-S3 dl_rfft backend.
+ */
 void orb_res_init(orb_res_t *st);
+
+/**
+ * Full adaptive & transient state reset of an ALREADY initialized live instance (e.g., on
+ * AEC divergence recovery or test re-entry), preserving any allocated backend handles without
+ * reallocation. Never call on uninitialized memory; use `orb_res_init()` first.
+ */
+void orb_res_reset(orb_res_t *st);
 
 /** Release any optional backend handle (safe to call even if NULL). */
 void orb_res_deinit(orb_res_t *st);

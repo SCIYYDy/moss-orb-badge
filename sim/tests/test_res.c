@@ -374,6 +374,8 @@ static void test_wola_perfect_reconstruction_and_silence(void)
     CHECK(max_ip_diff == 0, "in-place out==lin must be bit-exact to out-of-place (diff=%d)", max_ip_diff);
     printf("[RES-T1 WOLA-PR] max_err=%d LSB, inplace_diff=%d LSB, sizeof(orb_res_t)=%zu B\n",
            max_pr_err, max_ip_diff, sizeof(orb_res_t));
+    orb_res_deinit(st_oop);
+    orb_res_deinit(st_ip);
     free(st_oop);
     free(st_ip);
 }
@@ -647,6 +649,7 @@ static void run_res_decomp_eval(const char *tag,
     }
 
     free(pb);
+    orb_res_deinit(res);
     free(res);
 }
 
@@ -855,7 +858,7 @@ static void test_reconnect_transients_m3_fix_and_divergence(void)
         mic[i] = clamp_i16(5000.0 * s);
         lin[i] = clamp_i16(4500.0 * s); /* Unconverged echo */
     }
-    orb_res_init(res);
+    orb_res_reset(res);
     orb_res_info_t ri;
     for (int b = 0; b < 4; b++) {
         orb_res_process_512_ex(res, mic, ref, lin, out, false, true, NULL, &ri);
@@ -869,6 +872,7 @@ static void test_reconnect_transients_m3_fix_and_divergence(void)
     CHECK(!ri.near_present && ri.far_active && ri.mean_gain_db <= -30.0f && cold_atten_db <= -30.0,
           "cold-start must suppress unconverged echo deeper than -30 dB and gate near_present=false (mean=%.1f dB, actual=%.1f dB)",
           (double)ri.mean_gain_db, cold_atten_db);
+    orb_res_deinit(res);
     free(res);
 
     /* 3. M3 anti-self-lock & external-near divergence protection in orb_aec_post */
@@ -914,7 +918,27 @@ static void test_reconnect_transients_m3_fix_and_divergence(void)
     }
     CHECK(pk < ORB_UPLINK_LIMITER_CEILING && lim_tot > 0U,
           "close-talk -18 dBFS peak must stay < 29204 with limiter active (pk=%d, lim=%u)", pk, lim_tot);
-    printf("[RES-T4 LIFECYCLE/M3/LIMITER] reset_transients=OK, cold_start=%.1fdB, M3_echo_dtd=%u, div=%u, close_pk=%d(<29204)\n",
+
+    /* 5. Dirty-memory (0xAB-poisoned malloc) orb_res_init -> process -> orb_res_reset -> orb_res_deinit */
+    orb_res_t *dirty = (orb_res_t *)malloc(sizeof(orb_res_t));
+    CHECK(dirty != NULL, "malloc(sizeof(orb_res_t)) for dirty-memory test must succeed");
+    if (dirty) {
+        memset(dirty, 0xAB, sizeof(*dirty));
+        orb_res_init(dirty);
+        CHECK(dirty->fft_io == NULL && dirty->fft_backend == NULL && dirty->hops == 0U && dirty->cold_start,
+              "orb_res_init on 0xAB-poisoned memory must zero all fields and never preserve dirty pointers");
+        int16_t z_in[512] = {0}, z_out[512] = {0};
+        orb_res_info_t dri;
+        orb_res_process_512(dirty, z_in, z_in, z_in, z_out, false, &dri);
+        CHECK(dirty->hops == 2U && !dri.far_active && !dri.near_present,
+              "orb_res_process_512 on dirty-memory-initialized instance must run cleanly");
+        orb_res_reset(dirty);
+        CHECK(dirty->hops == 0U && dirty->cold_start && dirty->fft_io == NULL && dirty->fft_backend == NULL,
+              "orb_res_reset on live initialized instance must clear state cleanly");
+        orb_res_deinit(dirty);
+        free(dirty);
+    }
+    printf("[RES-T4 LIFECYCLE/M3/LIMITER] reset_transients=OK, dirty_init=OK, cold_start=%.1fdB, M3_echo_dtd=%u, div=%u, close_pk=%d(<29204)\n",
            (double)ri.mean_gain_db, dtd_hits_on_echo, post.diverge_count, pk);
 }
 

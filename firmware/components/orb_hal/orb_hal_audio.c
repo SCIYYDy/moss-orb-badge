@@ -256,6 +256,18 @@ static void *psram_calloc(size_t count, size_t size)
     return p;
 }
 
+#if ORB_RES_ENABLE
+static orb_res_t *alloc_res_inst(void)
+{
+    orb_res_t *p = (orb_res_t *)heap_caps_aligned_calloc(
+        16U, 1U, sizeof(orb_res_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!p) {
+        p = (orb_res_t *)psram_calloc(1U, sizeof(orb_res_t));
+    }
+    return p;
+}
+#endif
+
 static inline int16_t clamp_i16(int32_t v)
 {
     if (v > 32767) return 32767;
@@ -978,7 +990,7 @@ static bool aec_ensure_instance(bool force_recreate)
         orb_aec_post_reset_transients(&s_aec_post);
 #if ORB_RES_ENABLE
         if (!s_res_inst) {
-            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+            s_res_inst = alloc_res_inst();
             if (s_res_inst) {
                 orb_res_init(s_res_inst);
             }
@@ -1015,10 +1027,14 @@ static bool aec_ensure_instance(bool force_recreate)
         orb_aec_post_notify_aec_reset(&s_aec_post);
 #if ORB_RES_ENABLE
         if (!s_res_inst) {
-            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+            s_res_inst = alloc_res_inst();
+            if (s_res_inst) {
+                orb_res_init(s_res_inst);
+            }
+        } else {
+            orb_res_reset(s_res_inst);
         }
         if (s_res_inst) {
-            orb_res_init(s_res_inst);
             orb_aec_post_set_ext_near(&s_aec_post, false);
         }
 #endif
@@ -1027,15 +1043,17 @@ static bool aec_ensure_instance(bool force_recreate)
         orb_aec_post_init(&s_aec_post);
 #if ORB_RES_ENABLE
         if (!s_res_inst) {
-            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+            s_res_inst = alloc_res_inst();
+            if (!s_res_inst) {
+                ESP_LOGE(TAG, "alloc_res_inst(orb_res_t) failed");
+                aec_destroy(s_aec_inst);
+                s_aec_inst = NULL;
+                return false;
+            }
+            orb_res_init(s_res_inst);
+        } else {
+            orb_res_reset(s_res_inst);
         }
-        if (!s_res_inst) {
-            ESP_LOGE(TAG, "psram_calloc(orb_res_t) failed");
-            aec_destroy(s_aec_inst);
-            s_aec_inst = NULL;
-            return false;
-        }
-        orb_res_init(s_res_inst);
         orb_aec_post_set_ext_near(&s_aec_post, false);
 #endif
     }
@@ -1801,7 +1819,7 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
         }
         if (s_res_inst) {
             orb_res_deinit(s_res_inst);
-            free(s_res_inst);
+            heap_caps_free(s_res_inst);
             s_res_inst = NULL;
         }
         if (s_vol_curve_duplex) {
@@ -1955,7 +1973,7 @@ void orb_audio_aec_release(void)
     }
     if (s_res_inst) {
         orb_res_deinit(s_res_inst);
-        free(s_res_inst);
+        heap_caps_free(s_res_inst);
         s_res_inst = NULL;
     }
 }
