@@ -560,19 +560,19 @@ class StackAuditHardeningTests(unittest.TestCase):
         self.assertEqual(len(bad_data.dyn_adjust), 1)
         self.assertIn("420c0dc4", bad_data.dyn_adjust[0])
 
-    def test_rejects_bloated_frame_media_rewrite_meta_on_lvgl_stack(self) -> None:
-        """Regression guard: putting orb_media_reader_t / 4 KB copy buffer back onto
-        orb_media_rewrite_meta's LVGL stack frame must fail the stack audit."""
+    def test_rejects_bloated_frame_media_write_frames_on_lvgl_stack(self) -> None:
+        """Regression guard: putting large metadata/copy buffers back onto
+        orb_media_write_frames's LVGL stack frame must fail the stack audit."""
         mock = self.tmp_dir / "frame_media_bloat_objdump"
         _write_mock_objdump(
             mock,
             i_out=self._valid_i(),
             f_out=self._valid_f(),
-            d_out=_build_synthetic_disassembly(frame_overrides={"orb_media_rewrite_meta": 4096}),
+            d_out=_build_synthetic_disassembly(frame_overrides={"orb_media_write_frames": 4096}),
         )
         res = self._run_cli(objdump_path=mock)
         self.assertNotEqual(res.returncode, 0)
-        self.assertIn("orb_media_rewrite_meta", res.stderr)
+        self.assertIn("orb_media_write_frames", res.stderr)
 
 
 if __name__ == "__main__":

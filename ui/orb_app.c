@@ -588,6 +588,15 @@ bool orb_ui_init(void)
     s_ui.active_idx = -1;
     s_ui.state = UI_STATE_HOME;
 
+#if LV_USE_TJPGD
+    /* JPEGs are decoded directly via tjpgd's jd_prepare()/jd_decomp() in orb_frame_jpeg.c;
+     * no LVGL widget passes JPEG files to lv_image_set_src(). Unregister LVGL's lv_tjpgd
+     * decoder wrapper because its decoder_info() reserves TJPGD_WORKBUFF_SIZE (4 KB) on the
+     * LVGL task stack in its prologue on every lv_image_set_src() call, even for in-memory
+     * RGB565 descriptors. */
+    lv_tjpgd_deinit();
+#endif
+
     if (!orb_art_init()) {
         return false;
     }

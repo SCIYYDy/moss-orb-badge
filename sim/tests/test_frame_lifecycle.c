@@ -7,7 +7,6 @@
 #include "orb_power.h"
 #include "orb_theme.h"
 #include "apps/frame/orb_frame.h"
-#include "apps/frame/orb_frame_fx.h"
 #include "apps/frame/orb_frame_jpeg.h"
 #include "apps/frame/orb_frame_player.h"
 #include "media/orb_media.h"
@@ -300,14 +299,16 @@ static void test_corrupt_orbm_and_bad_jpeg_fallback_gracefully(void)
     lv_obj_delete(cont);
 }
 
-static void test_valid_orbm_ribbons_async_rebuild_and_reload(void)
+static void test_legacy_orbm_with_fx_and_ribbons_compat_and_reload(void)
 {
     reset_fs_and_ui();
     orb_frame_set_backend(&s_spy_backend);
 
+    /* Legacy ORBM containing FX + hand-drawn ribbon strokes must load cleanly without error */
     orb_media_meta_t meta;
     orb_media_meta_defaults(&meta);
-    snprintf(meta.title, sizeof(meta.title), "Sunset Ribbon Test");
+    snprintf(meta.title, sizeof(meta.title), "Legacy Ribbon Compat");
+    meta.fx.enabled = true;
     meta.fx.ribbons.on = true;
     meta.fx.ribbons.stroke_count = 1;
     meta.fx.ribbons.strokes[0].count = 3;
@@ -320,24 +321,23 @@ static void test_valid_orbm_ribbons_async_rebuild_and_reload(void)
 
     lv_obj_t *cont = make_app_container();
     g_orb_app_frame.on_enter(cont);
-    /* Async ribbon rebuild finishes across ticks without blocking */
-    tick_frame(20, 0.3f, -0.2f);
+    tick_frame(10, 0.3f, -0.2f);
     ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
 
-    /* Rewrite meta in place (exercises heap-allocated orb_media_rewrite_meta path) */
-    meta.fx.fog.density = 0.75f;
+    /* Rewrite meta in place still works for ORBM backwards compatibility */
+    meta.fx.enabled = false;
     ORB_TEST_CHECK(orb_media_update_current_meta(&meta) == ORB_MEDIA_OK);
 
     /* Live reload while active */
     orb_frame_reload_media();
-    tick_frame(10, -0.2f, 0.2f);
+    tick_frame(6, -0.2f, 0.2f);
     ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
 
     /* Upload URL push (empty + valid) */
     orb_frame_push_upload_url(NULL);
     orb_frame_push_upload_url("http://192.168.1.50/?t=testtok");
 
-    /* Preview push (valid + invalid JPEG) and exit cleanup */
+    /* Preview push (valid JPEG) and exit cleanup */
     orb_frame_push_gen_result(k_valid_jpeg, sizeof(k_valid_jpeg));
     tick_frame(5, 0.1f, -0.1f);
     g_orb_app_frame.on_exit();
@@ -345,6 +345,46 @@ static void test_valid_orbm_ribbons_async_rebuild_and_reload(void)
 
     /* Reload after exit must be a safe no-op */
     orb_frame_reload_media();
+}
+
+static void test_multiframe_orbm_playback_and_burnin_shift(void)
+{
+    reset_fs_and_ui();
+    orb_frame_set_backend(&s_spy_backend);
+
+    orb_media_meta_t meta;
+    orb_media_meta_defaults(&meta);
+    snprintf(meta.title, sizeof(meta.title), "MultiFrame 3x");
+    const orb_media_frame_slice_t frames[3] = {
+        { .data = k_valid_jpeg, .size = sizeof(k_valid_jpeg) },
+        { .data = k_valid_jpeg, .size = sizeof(k_valid_jpeg) },
+        { .data = k_valid_jpeg, .size = sizeof(k_valid_jpeg) },
+    };
+    ORB_TEST_CHECK(orb_media_write_frames(ORB_MEDIA_CURRENT_PATH, 1000u /* 10 fps */,
+                                          &meta, frames, 3u) == ORB_MEDIA_OK);
+
+    orb_frame_player_t *p = orb_frame_player_create();
+    ORB_TEST_CHECK(p != NULL);
+    ORB_TEST_CHECK(orb_frame_player_load_orbm(p, ORB_MEDIA_CURRENT_PATH));
+    ORB_TEST_EQ_INT(orb_frame_player_frame_count(p), 3);
+    ORB_TEST_EQ_INT(orb_frame_player_frame_index(p), 0);
+    ORB_TEST_CHECK(orb_frame_player_tick(p, 110u));
+    ORB_TEST_EQ_INT(orb_frame_player_frame_index(p), 1);
+    ORB_TEST_CHECK(orb_frame_player_tick(p, 110u));
+    ORB_TEST_EQ_INT(orb_frame_player_frame_index(p), 2);
+    orb_frame_player_destroy(p);
+
+    lv_obj_t *cont = make_app_container();
+    g_orb_app_frame.on_enter(cont);
+    /* Advance enough ticks to step through multiple frames */
+    tick_frame(15, 0.0f, 0.0f);
+    /* Simulate 5.2 min elapsed for OLED burn-in shift update */
+    s_now_ms += 312000u;
+    orb_power_tick(s_now_ms);
+    tick_frame(5, 0.0f, 0.0f);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    g_orb_app_frame.on_exit();
+    lv_obj_delete(cont);
 }
 
 static void test_repeated_enter_exit_10x_no_lvgl_heap_leak(void)
@@ -385,7 +425,7 @@ static void test_repeated_enter_exit_10x_no_lvgl_heap_leak(void)
     ORB_TEST_CHECK(diff <= 256u);
 }
 
-static void test_player_fallback_and_fx_render_pixels_non_black(void)
+static void test_player_fallback_pixels_non_black(void)
 {
     reset_fs_and_ui();
 
@@ -402,24 +442,15 @@ static void test_player_fallback_and_fx_render_pixels_non_black(void)
     }
     ORB_TEST_CHECK(non_black_src > 200000u);
 
-    orb_frame_fx_t *fx = orb_frame_fx_create();
-    ORB_TEST_CHECK(fx != NULL);
-    orb_media_fx_t cfg;
-    orb_media_fx_defaults(&cfg);
-
-    uint16_t *dst = (uint16_t *)calloc(466u * 466u, sizeof(uint16_t));
-    ORB_TEST_CHECK(dst != NULL);
-    orb_frame_fx_render(fx, src, dst, 466u, &cfg, 33u, 0.2f, -0.1f, false, NULL);
-
-    uint32_t non_black_dst = 0;
-    for (uint32_t i = 0; i < 466u * 466u; i++) {
-        if (dst[i] != 0u) non_black_dst++;
+    /* Center 466x466 crop must also be fully populated */
+    uint32_t non_black_crop = 0;
+    for (uint32_t y = 23u; y < 23u + 466u; y++) {
+        for (uint32_t x = 23u; x < 23u + 466u; x++) {
+            if (src[y * 512u + x] != 0u) non_black_crop++;
+        }
     }
-    /* Circular screen area is pi*233^2 ~= 170,554 px; sunset fills nearly the entire disc */
-    ORB_TEST_CHECK(non_black_dst > 150000u);
+    ORB_TEST_CHECK(non_black_crop > 200000u);
 
-    free(dst);
-    orb_frame_fx_destroy(fx);
     orb_frame_player_destroy(p);
 }
 
@@ -450,9 +481,10 @@ int main(void)
 
     ORB_TEST_RUN(test_empty_media_fallback_and_stale_tick_safe);
     ORB_TEST_RUN(test_corrupt_orbm_and_bad_jpeg_fallback_gracefully);
-    ORB_TEST_RUN(test_valid_orbm_ribbons_async_rebuild_and_reload);
+    ORB_TEST_RUN(test_legacy_orbm_with_fx_and_ribbons_compat_and_reload);
+    ORB_TEST_RUN(test_multiframe_orbm_playback_and_burnin_shift);
     ORB_TEST_RUN(test_repeated_enter_exit_10x_no_lvgl_heap_leak);
-    ORB_TEST_RUN(test_player_fallback_and_fx_render_pixels_non_black);
+    ORB_TEST_RUN(test_player_fallback_pixels_non_black);
 
     orb_media_wipe_all();
     rmdir(s_media_dir);

@@ -69,55 +69,6 @@ const orb_frame_preset_info_t *orb_frame_preset_get(int index)
     return &s_presets[index];
 }
 
-void orb_frame_preset_apply_fx(int index, orb_media_fx_t *fx)
-{
-    if (!fx) return;
-    orb_media_fx_defaults(fx);
-
-    /* Presets only customize particle species/color/direction; all motion, sheen,
-     * fog, wind, and ribbon parameters remain at the finalized global defaults. */
-    switch (index) {
-        case ORB_FRAME_PRESET_XIANXIA:
-            fx->particles.type      = ORB_FX_PARTICLE_DUST;
-            fx->particles.color_rgb = 0xFFD470u;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_CYBER:
-            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
-            fx->particles.color_rgb = 0x00F5FFu;
-            fx->particles.dir       = ORB_FX_DIR_DOWN;
-            break;
-
-        case ORB_FRAME_PRESET_FAIRYTALE:
-            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
-            fx->particles.color_rgb = 0xFFB7F0u;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_COSMOS:
-            fx->particles.type      = ORB_FX_PARTICLE_STAR;
-            fx->particles.color_rgb = 0x7CE8FFu;
-            fx->particles.dir       = ORB_FX_DIR_DRIFT;
-            break;
-
-        case ORB_FRAME_PRESET_DARK_EPIC:
-            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
-            fx->particles.color_rgb = 0xFF5A1Fu;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_ANIME:
-            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
-            fx->particles.color_rgb = 0xFF8FB8u;
-            fx->particles.dir       = ORB_FX_DIR_DOWN;
-            break;
-
-        default:
-            break;
-    }
-}
-
 /* ============================================================================
  * Deterministic Fake Backend (reads docs/probe-logs/imagegen/ samples on sim)
  * ============================================================================ */

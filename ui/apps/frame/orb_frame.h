@@ -34,16 +34,13 @@ typedef struct {
     orb_frame_preset_id_t enum_id;
     const char           *id;          /**< "xianxia", "cyber", ... (matches docs/api-notes.md §8) */
     const char           *name;        /**< Chinese display name ("国风仙侠", ...) */
-    const char           *subtitle;    /**< Short mood/FX summary */
+    const char           *subtitle;    /**< Short artistic style summary */
     uint32_t              color_a;     /**< Primary signature hex color */
     uint32_t              color_b;     /**< Secondary signature hex color */
 } orb_frame_preset_info_t;
 
 /** Get static descriptor for preset index `0..ORB_FRAME_PRESET_COUNT-1`. */
 const orb_frame_preset_info_t *orb_frame_preset_get(int index);
-
-/** Populate `fx` with finalized defaults and the preset's particle type/color/direction. */
-void orb_frame_preset_apply_fx(int index, orb_media_fx_t *fx);
 
 /** Backend request vtable invoked by the Frame UI. */
 typedef struct {
@@ -79,7 +76,7 @@ void orb_frame_push_asr_text(const char *text);
 /** Push generation progress percentage [0..100] and optional UTF-8 stage caption. */
 void orb_frame_push_gen_progress(uint8_t percent, const char *stage);
 
-/** Push generated 512x512 baseline JPEG bytes for live-FX preview. */
+/** Push generated 512x512 baseline JPEG bytes for preview. */
 void orb_frame_push_gen_result(const uint8_t *jpeg_data, size_t jpeg_size);
 
 /** Push human-readable UTF-8 error message to abort current recording/generation. */
