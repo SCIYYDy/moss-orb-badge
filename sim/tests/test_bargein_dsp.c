@@ -1874,7 +1874,16 @@ static void run_real_capture_res_eval(const char *tag,
 
 static void test_real_175c_hw_captures_and_soft_bargein(void)
 {
-    const char *hw_dir = "/Users/yangjianxin/self/orb-badge-artifacts/bringup/hw-cal-20261211";
+    const char *art_root = getenv("ORB_ARTIFACTS_DIR");
+    const char *home_dir = getenv("HOME");
+    char hw_dir[512];
+    if (art_root && art_root[0]) {
+        snprintf(hw_dir, sizeof(hw_dir), "%s/bringup/hw-cal-20261211", art_root);
+    } else if (home_dir && home_dir[0]) {
+        snprintf(hw_dir, sizeof(hw_dir), "%s/self/orb-badge-artifacts/bringup/hw-cal-20261211", home_dir);
+    } else {
+        snprintf(hw_dir, sizeof(hw_dir), "bringup/hw-cal-20261211");
+    }
     int16_t *m70 = NULL, *r70 = NULL, *m100 = NULL, *r100 = NULL;
     size_t n70 = 0, n100 = 0;
 
@@ -1902,8 +1911,15 @@ static void test_real_175c_hw_captures_and_soft_bargein(void)
 
     /* 2. Real vol=100% playback + DISTINCT male speaker (Eddy) @ -44 / -40 / -36 dBFS (exact decomposition!) */
     size_t mn = 0;
-    int16_t *male = load_pcm16_wav(
-        "/Users/yangjianxin/self/orb-badge-artifacts/bringup/res-cal-20261213/male_barge1.wav", &mn);
+    char male_wav[512];
+    if (art_root && art_root[0]) {
+        snprintf(male_wav, sizeof(male_wav), "%s/bringup/res-cal-20261213/male_barge1.wav", art_root);
+    } else if (home_dir && home_dir[0]) {
+        snprintf(male_wav, sizeof(male_wav), "%s/self/orb-badge-artifacts/bringup/res-cal-20261213/male_barge1.wav", home_dir);
+    } else {
+        snprintf(male_wav, sizeof(male_wav), "bringup/res-cal-20261213/male_barge1.wav");
+    }
+    int16_t *male = load_pcm16_wav(male_wav, &mn);
     if (male && mn > 20000U) {
         size_t trim = 128U, tlen = 19200U;
         double pk = 1.0;

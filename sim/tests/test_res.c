@@ -657,9 +657,18 @@ static void run_res_decomp_eval(const char *tag,
 
 static void test_real_175c_voice_female_r1_and_distinct_speakers(void)
 {
-    const char *dir = "/Users/yangjianxin/self/orb-badge-artifacts/bringup/res-cal-20261213";
-    char p_m70[256], p_r70[256], p_l70[256], p_m100[256], p_r100[256], p_l100[256];
-    char p_male[256], p_fem2[256];
+    const char *art_root = getenv("ORB_ARTIFACTS_DIR");
+    const char *home_dir = getenv("HOME");
+    char dir[512];
+    if (art_root && art_root[0]) {
+        snprintf(dir, sizeof(dir), "%s/bringup/res-cal-20261213", art_root);
+    } else if (home_dir && home_dir[0]) {
+        snprintf(dir, sizeof(dir), "%s/self/orb-badge-artifacts/bringup/res-cal-20261213", home_dir);
+    } else {
+        snprintf(dir, sizeof(dir), "bringup/res-cal-20261213");
+    }
+    char p_m70[600], p_r70[600], p_l70[600], p_m100[600], p_r100[600], p_l100[600];
+    char p_male[600], p_fem2[600];
     snprintf(p_m70,  sizeof p_m70,  "%s/r1_vol70_m12.wav", dir);
     snprintf(p_r70,  sizeof p_r70,  "%s/r1_vol70_ref.wav", dir);
     snprintf(p_l70,  sizeof p_l70,  "%s/r1_vol70_lin_esp.wav", dir);
