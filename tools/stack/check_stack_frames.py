@@ -127,6 +127,8 @@ FUNCTION_LIMITS: dict[str, int] = {
     "aec_direct_feed_loop": 256,
     "aec_direct_fetch_loop": 160,
     "orb_aec_post_process_512": 256,
+    "orb_res_process_512": 256,
+    "orb_res_process_512_ex": 256,
     "orb_m12_combiner_process": 160,
     "orb_uplink_dsp_process_frame_ex": 160,
     "deliver_mic_frame_20ms": 160,
@@ -365,6 +367,19 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
             "orb_aec_post_process_512",
         ),
         notes="PSRAM stack; dual-path pre-NLP DTD + G.168 CNG post-filter (M12 combiner also bounded in FUNCTION_LIMITS).",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed direct AEC -> orb_res_process_512 (22-band Wiener RES)",
+        task_name="orb_afe_feed",
+        max_static_bytes=768,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_feed_task",
+            "aec_direct_feed_loop",
+            "orb_res_process_512",
+            "orb_res_process_512_ex",
+        ),
+        notes="PSRAM stack; 22-band frequency-domain Wiener RES (all FFT/band buffers in PSRAM orb_res_t, <= 256 B stack frame).",
     ),
     CallChainSpec(
         name="orb_afe_feed direct AEC -> orb_m12_combiner_process",

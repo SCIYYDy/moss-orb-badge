@@ -1,6 +1,7 @@
 #include "orb_hal.h"
 #include "orb_platform.h"
 #include "orb_platform_audio.h"
+#include "orb_res.h"
 #include "orb_volume.h"
 
 #include "bsp/esp-bsp.h"
@@ -90,7 +91,8 @@ static const char *TAG = "orb_hal_audio";
 typedef struct {
     int16_t  pcm[ORB_AEC_POST_BLOCK_SAMPLES];
     uint16_t samples;
-    bool     dtd_near_active;
+    uint8_t  near_hop_mask; /* bit 0 = hop 0 (0..255), bit 1 = hop 1 (256..511) */
+    uint8_t  far_hop_mask;  /* bit 0 = hop 0 (0..255), bit 1 = hop 1 (256..511) */
 } orb_aec_spsc_item_t;
 
 #define EVT_FEED_DONE_BIT            (1U << 0)
@@ -177,6 +179,14 @@ static atomic_uint              s_stat_srvduck_cnt = 0;
 static atomic_uint              s_stat_aec_diverge = 0;
 static double                   s_stat_erle_lin_sum = 0.0;
 static uint32_t                 s_stat_erle_lin_cnt = 0;
+/* 22-band Wiener RES window telemetry (protected by s_mic_mtx / atomics) */
+static double                   s_stat_res_gain_sum = 0.0;
+static double                   s_stat_res_echo_sum = 0.0;
+static double                   s_stat_res_out_sum  = 0.0;
+static uint32_t                 s_stat_res_far_blks = 0;
+static atomic_uint              s_stat_res_near_ms  = 0;
+static atomic_uint              s_stat_res_far_ms   = 0;
+static atomic_uint              s_stat_ul_open_far_only_ms = 0;
 
 static volatile bool            s_afe_aec_active = false;
 static bool                     s_afe_vad_active = false;
@@ -189,6 +199,7 @@ static aec_handle_t            *s_aec_inst       = NULL;
 static int                      s_aec_chunksize  = ORB_AEC_POST_BLOCK_SAMPLES;
 static orb_m12_combiner_t       s_m12_comb       = {0};
 static orb_aec_post_t           s_aec_post       = {0};
+static orb_res_t               *s_res_inst       = NULL; /* PSRAM: ~8.8 KB, lifecycle tied to s_aec_inst */
 static orb_aec_spsc_item_t     *s_aec_spsc       = NULL; /* PSRAM: 8 x ~1 KB */
 static atomic_uint              s_aec_spsc_head  = 0;
 static atomic_uint              s_aec_spsc_tail  = 0;
@@ -963,8 +974,21 @@ static bool aec_ensure_instance(bool force_recreate)
     }
     if (s_aec_inst) {
         /* Reusing warm persistent linear AEC across WS reconnect: clear transient holds/envelopes
-         * while keeping converged linear weights, p_noise, kappa1/kappa_low, and s_m12_comb. */
+         * while keeping converged linear weights, p_noise, kappa1/kappa_low, RES eta/nu/noise, and s_m12_comb. */
         orb_aec_post_reset_transients(&s_aec_post);
+#if ORB_RES_ENABLE
+        if (!s_res_inst) {
+            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+            if (s_res_inst) {
+                orb_res_init(s_res_inst);
+            }
+        } else {
+            orb_res_reset_transients(s_res_inst);
+        }
+        if (s_res_inst) {
+            orb_aec_post_set_ext_near(&s_aec_post, false);
+        }
+#endif
         return true;
     }
 
@@ -989,17 +1013,39 @@ static bool aec_ensure_instance(bool force_recreate)
     }
     if (force_recreate) {
         orb_aec_post_notify_aec_reset(&s_aec_post);
+#if ORB_RES_ENABLE
+        if (!s_res_inst) {
+            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+        }
+        if (s_res_inst) {
+            orb_res_init(s_res_inst);
+            orb_aec_post_set_ext_near(&s_aec_post, false);
+        }
+#endif
     } else {
         orb_m12_combiner_reset(&s_m12_comb);
         orb_aec_post_init(&s_aec_post);
+#if ORB_RES_ENABLE
+        if (!s_res_inst) {
+            s_res_inst = (orb_res_t *)psram_calloc(1, sizeof(orb_res_t));
+        }
+        if (!s_res_inst) {
+            ESP_LOGE(TAG, "psram_calloc(orb_res_t) failed");
+            aec_destroy(s_aec_inst);
+            s_aec_inst = NULL;
+            return false;
+        }
+        orb_res_init(s_res_inst);
+        orb_aec_post_set_ext_near(&s_aec_post, false);
+#endif
     }
     return true;
 }
 
 static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech,
-                                   bool dtd_near_active, bool aec_active)
+                                   bool near_present, bool far_active, bool aec_active)
 {
-    /* Measure post-AEC pre-gain RMS & peak before statement-level uplink calibration */
+    /* Measure post-AEC/RES pre-gain RMS & peak before presence-gated uplink leveler */
     float pre_rms = compute_rms_i16(pcm_320, ORB_AUDIO_FRAME_SAMPLES);
     uint16_t pre_pk = 0U;
     for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
@@ -1008,10 +1054,13 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech,
         if ((uint16_t)a > pre_pk) pre_pk = (uint16_t)a;
     }
 
-    /* Stage 5: Statement-level 360 ms hold constant-gain (+15.0 dB) leveler + -1 dBFS C1 soft limiter */
+    /* Stage 5: Presence-gated statement-level (+15.0 dB) leveler + -1 dBFS C1 soft limiter */
     uint32_t limited = 0U;
     orb_uplink_dsp_process_frame_ex(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES,
-                                    dtd_near_active, &limited);
+                                    near_present, far_active, &limited);
+    if (far_active && !near_present && s_uplink_dsp.gate_open) {
+        atomic_fetch_add_explicit(&s_stat_ul_open_far_only_ms, ORB_AUDIO_FRAME_MS, memory_order_relaxed);
+    }
 
     float post_rms = compute_rms_i16(pcm_320, ORB_AUDIO_FRAME_SAMPLES);
     uint16_t post_pk = 0U;
@@ -1167,6 +1216,11 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
                  * re-arm cold-start (-18 dB clamp for 160 ms of ERLE>=12 dB) so linear AEC
                  * re-convergence never false-triggers DTD or latches uplink gain. */
                 orb_aec_post_notify_aec_reset(&s_aec_post);
+#if ORB_RES_ENABLE
+                if (s_res_inst) {
+                    orb_res_set_cold_start(s_res_inst, true);
+                }
+#endif
                 ESP_LOGI(TAG, "Dual-mic LTI sum ENABLED (rho12=%.3f >= %.2f)",
                          (double)s_m12_comb.rho_12, (double)ORB_M12_RHO_THRESHOLD);
             } else {
@@ -1222,8 +1276,56 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
 
         uint32_t prev_dtd_cnt = s_aec_post.dtd_trigger_count;
         orb_aec_post_info_t post_info;
+        uint8_t spsc_near_mask = 0U;
+        uint8_t spsc_far_mask  = 0U;
+        bool preduck_tier1_req = false;
+        bool preduck_near_act  = false;
+
+#if ORB_RES_ENABLE
+        /* Stage 3b: orb_aec_post in pure info mode (out_512 == NULL, NO broadband scalar gate) */
+        orb_aec_post_process_512(&s_aec_post, prev_mic_512, prev_ref_512, lin_512, NULL,
+                                 playback_active, boost_db, &post_info);
+
+        /* Stage 3c: 22-band frequency-domain Wiener RES (replaces scalar gate; in-place lin_512) */
+        orb_res_info_t res_info;
+        memset(&res_info, 0, sizeof(res_info));
+        if (s_res_inst) {
+            orb_res_set_cold_start(s_res_inst, post_info.cold_start);
+            orb_res_process_512(s_res_inst, prev_mic_512, prev_ref_512, lin_512, lin_512,
+                                post_info.dtd_near_active, &res_info);
+            orb_aec_post_set_ext_near(&s_aec_post, res_info.near_present);
+        }
+
+        spsc_near_mask = (uint8_t)((res_info.hop_near[0] ? 1U : 0U) |
+                                   (res_info.hop_near[1] ? 2U : 0U));
+        spsc_far_mask  = (uint8_t)((res_info.hop_far[0] ? 1U : 0U) |
+                                   (res_info.hop_far[1] ? 2U : 0U));
+        preduck_tier1_req = post_info.tier1_preduck_req || res_info.tier1_near_req;
+        preduck_near_act  = res_info.near_present || post_info.dtd_near_active;
+
+        uint32_t hop_near_ms = (res_info.hop_near[0] ? 16U : 0U) + (res_info.hop_near[1] ? 16U : 0U);
+        uint32_t hop_far_ms  = (res_info.hop_far[0] ? 16U : 0U)  + (res_info.hop_far[1] ? 16U : 0U);
+        if (hop_near_ms) {
+            atomic_fetch_add_explicit(&s_stat_res_near_ms, hop_near_ms, memory_order_relaxed);
+        }
+        if (hop_far_ms) {
+            atomic_fetch_add_explicit(&s_stat_res_far_ms, hop_far_ms, memory_order_relaxed);
+            xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
+            s_stat_res_gain_sum += (double)res_info.mean_gain_db;
+            s_stat_res_echo_sum += (double)res_info.echo_est_dbfs;
+            s_stat_res_out_sum  += (double)res_info.out_dbfs;
+            s_stat_res_far_blks++;
+            xSemaphoreGive(s_mic_mtx);
+        }
+#else
+        /* Rollback mode (ORB_RES_ENABLE=0): legacy broadband scalar post-filter with b764cca params */
         orb_aec_post_process_512(&s_aec_post, prev_mic_512, prev_ref_512, lin_512, lin_512,
                                  playback_active, boost_db, &post_info);
+        spsc_near_mask    = post_info.dtd_near_active ? 3U : 0U;
+        spsc_far_mask     = (post_info.far_only_active || post_info.dtd_near_active) ? 3U : 0U;
+        preduck_tier1_req = post_info.tier1_preduck_req;
+        preduck_near_act  = post_info.dtd_near_active;
+#endif
         memcpy(prev_mic_512, mic_512, chunk_bytes);
         memcpy(prev_ref_512, ref_512, chunk_bytes);
         uint32_t dtd_delta = s_aec_post.dtd_trigger_count - prev_dtd_cnt;
@@ -1237,8 +1339,8 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
         taskENTER_CRITICAL(&s_duck_spinlock);
         float local_gain = orb_preduck_ctrl_step(&s_preduck_ctrl,
                                                  playback_active,
-                                                 post_info.tier1_preduck_req,
-                                                 post_info.dtd_near_active,
+                                                 preduck_tier1_req,
+                                                 preduck_near_act,
                                                  now_ms,
                                                  &pd_trig,
                                                  &pd_false);
@@ -1259,7 +1361,7 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             xSemaphoreGive(s_mic_mtx);
         }
 
-        /* Divergence recovery at safe point (sole owner of s_aec_inst) */
+        /* Divergence recovery at safe point (sole owner of s_aec_inst & s_res_inst) */
         if (post_info.diverged) {
             atomic_fetch_add_explicit(&s_stat_aec_diverge, 1U, memory_order_relaxed);
             ESP_LOGW(TAG, "Linear AEC divergence detected (erle=%.1f dB) -> recreating s_aec_inst",
@@ -1269,7 +1371,7 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             (void)aec_ensure_instance(true);
         }
 
-        /* Push processed 512-sample block + dtd_near_active to PSRAM SPSC queue.
+        /* Push processed 512-sample block + per-hop near/far masks to PSRAM SPSC queue.
          * Strict single-writer invariant: producer NEVER mutates s_aec_spsc_head; when full
          * (256 ms backlog), drop newest block and still wake consumer to drain. */
         if (s_mic_running && s_aec_spsc) {
@@ -1279,8 +1381,9 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             if (next != head) {
                 orb_aec_spsc_item_t *slot_out = &s_aec_spsc[tail];
                 memcpy(slot_out->pcm, lin_512, chunk_bytes);
-                slot_out->samples         = (uint16_t)chunk;
-                slot_out->dtd_near_active = post_info.dtd_near_active;
+                slot_out->samples       = (uint16_t)chunk;
+                slot_out->near_hop_mask = spsc_near_mask;
+                slot_out->far_hop_mask  = spsc_far_mask;
                 atomic_store_explicit(&s_aec_spsc_tail, next, memory_order_release);
             } else {
                 atomic_fetch_add_explicit(&s_stat_aec_spsc_drops, 1U, memory_order_relaxed);
@@ -1335,26 +1438,32 @@ static __attribute__((noinline)) void aec_direct_fetch_loop(void)
             const orb_aec_spsc_item_t *it = &s_aec_spsc[head];
             size_t got = (size_t)it->samples;
             if (got > ORB_AEC_POST_BLOCK_SAMPLES) got = ORB_AEC_POST_BLOCK_SAMPLES;
-            uint8_t dtd_flag = it->dtd_near_active ? 1U : 0U;
+            /* Bit 0 = near_present, bit 1 = far_active (per 256-sample hop) */
+            uint8_t flag_h0 = (uint8_t)(((it->near_hop_mask & 1U) ? 1U : 0U) |
+                                        ((it->far_hop_mask  & 1U) ? 2U : 0U));
+            uint8_t flag_h1 = (uint8_t)(((it->near_hop_mask & 2U) ? 1U : 0U) |
+                                        ((it->far_hop_mask  & 2U) ? 2U : 0U));
 
             size_t offset = 0U;
             while (offset < got) {
                 size_t space = ORB_REFRAME_FIFO_SAMPLES - fifo_len;
                 size_t copy  = (got - offset) < space ? (got - offset) : space;
                 memcpy(&fifo[fifo_len], &it->pcm[offset], copy * sizeof(int16_t));
-                memset(&fifo_dtd[fifo_len], dtd_flag, copy);
+                for (size_t k = 0U; k < copy; k++) {
+                    fifo_dtd[fifo_len + k] = ((offset + k) < ORB_RES_HOP) ? flag_h0 : flag_h1;
+                }
                 fifo_len += copy;
                 offset   += copy;
 
                 while (fifo_len >= ORB_AUDIO_FRAME_SAMPLES) {
-                    bool frame_dtd = false;
+                    bool frame_near = false;
+                    bool frame_far  = false;
                     for (size_t k = 0; k < ORB_AUDIO_FRAME_SAMPLES; k++) {
-                        if (fifo_dtd[k]) {
-                            frame_dtd = true;
-                            break;
-                        }
+                        if (fifo_dtd[k] & 1U) frame_near = true;
+                        if (fifo_dtd[k] & 2U) frame_far  = true;
                     }
-                    deliver_mic_frame_20ms(fifo, s_afe_vad_active && frame_dtd, frame_dtd, true);
+                    deliver_mic_frame_20ms(fifo, s_afe_vad_active && frame_near,
+                                           frame_near, frame_far, true);
                     fifo_len -= ORB_AUDIO_FRAME_SAMPLES;
                     if (fifo_len > 0U) {
                         memmove(fifo, &fifo[ORB_AUDIO_FRAME_SAMPLES], fifo_len * sizeof(int16_t));
@@ -1509,7 +1618,7 @@ static void afe_fetch_task(void *arg)
             offset   += copy;
 
             while (fifo_len >= ORB_AUDIO_FRAME_SAMPLES) {
-                deliver_mic_frame_20ms(fifo, vad_speech, false, s_afe_aec_active);
+                deliver_mic_frame_20ms(fifo, vad_speech, false, false, s_afe_aec_active);
                 fifo_len -= ORB_AUDIO_FRAME_SAMPLES;
                 if (fifo_len > 0) {
                     memmove(fifo, &fifo[ORB_AUDIO_FRAME_SAMPLES], fifo_len * sizeof(int16_t));
@@ -1553,7 +1662,7 @@ static void raw_mic_task(void *arg)
         for (size_t i = 0; i < ORB_AUDIO_FRAME_SAMPLES; i++) {
             mono_buf[i] = tdm_buf[i * ORB_ES7210_TDM_SLOTS + ORB_ES7210_SLOT_MIC1];
         }
-        deliver_mic_frame_20ms(mono_buf, false, false, false);
+        deliver_mic_frame_20ms(mono_buf, false, false, false, false);
     }
 
     free(tdm_buf);
@@ -1603,6 +1712,10 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
     s_mic_limited_cnt   = 0;
     s_stat_erle_lin_sum = 0.0;
     s_stat_erle_lin_cnt = 0;
+    s_stat_res_gain_sum = 0.0;
+    s_stat_res_echo_sum = 0.0;
+    s_stat_res_out_sum  = 0.0;
+    s_stat_res_far_blks = 0;
     s_afe_aec_active    = false;
     s_afe_vad_active    = false;
     s_direct_aec_mode   = false;
@@ -1617,6 +1730,9 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
     atomic_store_explicit(&s_stat_preduck_cnt, 0U, memory_order_relaxed);
     atomic_store_explicit(&s_stat_srvduck_cnt, 0U, memory_order_relaxed);
     atomic_store_explicit(&s_stat_aec_diverge, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_res_near_ms, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_res_far_ms, 0U, memory_order_relaxed);
+    atomic_store_explicit(&s_stat_ul_open_far_only_ms, 0U, memory_order_relaxed);
 
     xEventGroupClearBits(s_mic_events, EVT_FEED_DONE_BIT | EVT_FETCH_DONE_BIT | EVT_RAW_DONE_BIT);
 
@@ -1682,6 +1798,11 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
             s_aec_inst = NULL;
             orb_m12_combiner_reset(&s_m12_comb);
             orb_aec_post_init(&s_aec_post);
+        }
+        if (s_res_inst) {
+            orb_res_deinit(s_res_inst);
+            free(s_res_inst);
+            s_res_inst = NULL;
         }
         if (s_vol_curve_duplex) {
             apply_speaker_vol_curve(false);
@@ -1831,6 +1952,11 @@ void orb_audio_aec_release(void)
         orb_m12_combiner_reset(&s_m12_comb);
         orb_aec_post_init(&s_aec_post);
         ESP_LOGI(TAG, "Persistent linear AEC instance released");
+    }
+    if (s_res_inst) {
+        orb_res_deinit(s_res_inst);
+        free(s_res_inst);
+        s_res_inst = NULL;
     }
 }
 
@@ -2091,8 +2217,10 @@ void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
 {
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->pre_rms_dbfs  = -96.0f;
-    out->post_rms_dbfs = -96.0f;
+    out->pre_rms_dbfs      = -96.0f;
+    out->post_rms_dbfs     = -96.0f;
+    out->res_echo_est_dbfs = -96.0f;
+    out->res_out_dbfs      = -96.0f;
     if (!s_mic_mtx) return;
 
     xSemaphoreTake(s_mic_mtx, portMAX_DELAY);
@@ -2111,6 +2239,11 @@ void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
     if (s_stat_erle_lin_cnt > 0U) {
         out->erle_lin_db = (float)(s_stat_erle_lin_sum / (double)s_stat_erle_lin_cnt);
     }
+    if (s_stat_res_far_blks > 0U) {
+        out->res_mean_gain_db  = (float)(s_stat_res_gain_sum / (double)s_stat_res_far_blks);
+        out->res_echo_est_dbfs = (float)(s_stat_res_echo_sum / (double)s_stat_res_far_blks);
+        out->res_out_dbfs      = (float)(s_stat_res_out_sum  / (double)s_stat_res_far_blks);
+    }
     if (reset) {
         s_mic_pre_sq_sum    = 0.0;
         s_mic_post_sq_sum   = 0.0;
@@ -2120,27 +2253,37 @@ void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
         s_mic_limited_cnt   = 0;
         s_stat_erle_lin_sum = 0.0;
         s_stat_erle_lin_cnt = 0;
+        s_stat_res_gain_sum = 0.0;
+        s_stat_res_echo_sum = 0.0;
+        s_stat_res_out_sum  = 0.0;
+        s_stat_res_far_blks = 0;
     }
     xSemaphoreGive(s_mic_mtx);
 
     if (reset) {
-        out->clip_m1       = atomic_exchange_explicit(&s_stat_clip_m1, 0U, memory_order_relaxed);
-        out->clip_m2       = atomic_exchange_explicit(&s_stat_clip_m2, 0U, memory_order_relaxed);
-        out->clip_m3       = atomic_exchange_explicit(&s_stat_clip_m3, 0U, memory_order_relaxed);
-        out->dtd_triggers  = atomic_exchange_explicit(&s_stat_dtd_trig, 0U, memory_order_relaxed);
-        out->dtd_false     = atomic_exchange_explicit(&s_stat_dtd_false, 0U, memory_order_relaxed);
-        out->preduck_count = atomic_exchange_explicit(&s_stat_preduck_cnt, 0U, memory_order_relaxed);
-        out->srvduck_count = atomic_exchange_explicit(&s_stat_srvduck_cnt, 0U, memory_order_relaxed);
-        out->aec_diverge   = atomic_exchange_explicit(&s_stat_aec_diverge, 0U, memory_order_relaxed);
+        out->clip_m1            = atomic_exchange_explicit(&s_stat_clip_m1, 0U, memory_order_relaxed);
+        out->clip_m2            = atomic_exchange_explicit(&s_stat_clip_m2, 0U, memory_order_relaxed);
+        out->clip_m3            = atomic_exchange_explicit(&s_stat_clip_m3, 0U, memory_order_relaxed);
+        out->dtd_triggers       = atomic_exchange_explicit(&s_stat_dtd_trig, 0U, memory_order_relaxed);
+        out->dtd_false          = atomic_exchange_explicit(&s_stat_dtd_false, 0U, memory_order_relaxed);
+        out->preduck_count      = atomic_exchange_explicit(&s_stat_preduck_cnt, 0U, memory_order_relaxed);
+        out->srvduck_count      = atomic_exchange_explicit(&s_stat_srvduck_cnt, 0U, memory_order_relaxed);
+        out->aec_diverge        = atomic_exchange_explicit(&s_stat_aec_diverge, 0U, memory_order_relaxed);
+        out->res_near_ms        = atomic_exchange_explicit(&s_stat_res_near_ms, 0U, memory_order_relaxed);
+        out->res_far_ms         = atomic_exchange_explicit(&s_stat_res_far_ms, 0U, memory_order_relaxed);
+        out->ul_open_far_only_ms = atomic_exchange_explicit(&s_stat_ul_open_far_only_ms, 0U, memory_order_relaxed);
     } else {
-        out->clip_m1       = atomic_load_explicit(&s_stat_clip_m1, memory_order_relaxed);
-        out->clip_m2       = atomic_load_explicit(&s_stat_clip_m2, memory_order_relaxed);
-        out->clip_m3       = atomic_load_explicit(&s_stat_clip_m3, memory_order_relaxed);
-        out->dtd_triggers  = atomic_load_explicit(&s_stat_dtd_trig, memory_order_relaxed);
-        out->dtd_false     = atomic_load_explicit(&s_stat_dtd_false, memory_order_relaxed);
-        out->preduck_count = atomic_load_explicit(&s_stat_preduck_cnt, memory_order_relaxed);
-        out->srvduck_count = atomic_load_explicit(&s_stat_srvduck_cnt, memory_order_relaxed);
-        out->aec_diverge   = atomic_load_explicit(&s_stat_aec_diverge, memory_order_relaxed);
+        out->clip_m1            = atomic_load_explicit(&s_stat_clip_m1, memory_order_relaxed);
+        out->clip_m2            = atomic_load_explicit(&s_stat_clip_m2, memory_order_relaxed);
+        out->clip_m3            = atomic_load_explicit(&s_stat_clip_m3, memory_order_relaxed);
+        out->dtd_triggers       = atomic_load_explicit(&s_stat_dtd_trig, memory_order_relaxed);
+        out->dtd_false          = atomic_load_explicit(&s_stat_dtd_false, memory_order_relaxed);
+        out->preduck_count      = atomic_load_explicit(&s_stat_preduck_cnt, memory_order_relaxed);
+        out->srvduck_count      = atomic_load_explicit(&s_stat_srvduck_cnt, memory_order_relaxed);
+        out->aec_diverge        = atomic_load_explicit(&s_stat_aec_diverge, memory_order_relaxed);
+        out->res_near_ms        = atomic_load_explicit(&s_stat_res_near_ms, memory_order_relaxed);
+        out->res_far_ms         = atomic_load_explicit(&s_stat_res_far_ms, memory_order_relaxed);
+        out->ul_open_far_only_ms = atomic_load_explicit(&s_stat_ul_open_far_only_ms, memory_order_relaxed);
     }
 }
 
@@ -2425,6 +2568,9 @@ static void selftest_measure_aec_erle(void)
                  (double)ms.erle_lin_db, (unsigned)ms.dtd_triggers, (unsigned)ms.preduck_count,
                  (unsigned)ms.aec_diverge, (unsigned)ms.clip_m1, (unsigned)ms.clip_m2,
                  (unsigned)ms.clip_m3, ms.m12_sum_enabled ? 1 : 0, (double)ms.m12_rho);
+        ESP_LOGI(TAG, "  RES         : res_g=%.1f dB, res_echo=%.1f dBFS, res_out=%.1f dBFS, near_ms=%u, far_ms=%u, ul_open_far_only_ms=%u",
+                 (double)ms.res_mean_gain_db, (double)ms.res_echo_est_dbfs, (double)ms.res_out_dbfs,
+                 (unsigned)ms.res_near_ms, (unsigned)ms.res_far_ms, (unsigned)ms.ul_open_far_only_ms);
     }
 
     orb_audio_play_set_volume(orig_vol);

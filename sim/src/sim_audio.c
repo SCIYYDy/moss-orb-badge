@@ -1371,6 +1371,8 @@ void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
     (void)reset;
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->pre_rms_dbfs  = -96.0f;
-    out->post_rms_dbfs = -96.0f;
+    out->pre_rms_dbfs      = -96.0f;
+    out->post_rms_dbfs     = -96.0f;
+    out->res_echo_est_dbfs = -96.0f;
+    out->res_out_dbfs      = -96.0f;
 }

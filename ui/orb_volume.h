@@ -211,6 +211,8 @@ typedef struct {
     uint16_t diverge_subs;
     bool     diverged;
     bool     prev_dtd_active;
+    bool     use_ext_near;
+    bool     ext_near_active;
     uint32_t diverge_count;
     uint32_t dtd_trigger_count;
 
@@ -251,11 +253,20 @@ void orb_aec_post_notify_aec_reset(orb_aec_post_t *st);
 void orb_aec_post_reset_transients(orb_aec_post_t *st);
 
 /**
+ * Supply external near-end presence (from 22-band Wiener RES `orb_res_t`) so
+ * divergence detection (`far_unconv`) is decoupled from DTD hold state and cannot
+ * be masked by residual echo.
+ */
+void orb_aec_post_set_ext_near(orb_aec_post_t *st, bool near_present);
+
+/**
  * Process one 512-sample (32 ms) block as 4 x 128-sample (8 ms) subblocks.
  * IMPORTANT: `mic_512`, `ref_512`, and `lin_512` MUST be time-aligned! For ESP-SR
  * `aec_linear_process(AEC_MODE_FD_HIGH_PERF)` (which has a 1-block / +512-sample pipeline
  * delay), callers MUST delay `mic_512` and `ref_512` by 1 block (512 samples) before calling.
- * `out_512` may alias `lin_512` for in-place processing.
+ * `out_512` may be NULL (pure info mode: computes DTD/Tier-1/cold-start/divergence/ERLE
+ * without applying any broadband scalar gain or CNG; used when 22-band Wiener RES owns
+ * residual suppression), or may alias `lin_512` for legacy in-place processing.
  * `playback_active`: true when speaker PA is enabled and streaming audio (gates Tier-1 pre-duck).
  * `tier1_thresh_boost_db`: adaptive Tier-1 SNR boost (+0.0 dB nominal, +2.0 dB under false-trigger penalty).
  */
@@ -335,19 +346,34 @@ void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl);
  *     fluctuation -> zero S02 split), delivering -29..-25 dBFS optimal cloud ASR level.
  *   - C1 rational soft limiter strictly bounds close-talk peaks < 29204 (-1.00 dBFS).
  */
-#define ORB_UPLINK_OPEN_RMS_DBFS     (-43.0f)   /* 20 ms true RMS open threshold (2 consecutive frames; matches 21 dB MIC PGA) */
-#define ORB_UPLINK_FAST_OPEN_DBFS    (-39.5f)   /* 20 ms true RMS single-frame immediate open threshold */
-#define ORB_UPLINK_CLOSE_RMS_DBFS    (-46.0f)   /* 3.0 dB Schmitt hysteresis close threshold */
-#define ORB_UPLINK_DTD_MIN_RMS_DBFS  (-46.0f)   /* Immediate double-talk open floor when Stage 3 dtd_near_active is true */
-#define ORB_UPLINK_HOLD_FRAMES       18U        /* 18 x 20 ms = 360 ms statement-level constant-gain hold */
-#define ORB_UPLINK_OPEN_CONFIRM      2U         /* Consecutive soft frames (40 ms) to open gate */
-#define ORB_UPLINK_ACTIVE_GAIN_LIN   5.6234133f /* +15.0 dB constant linear gain (lifts -44..-40 dBFS speech to -29..-25 dBFS) */
+#ifndef ORB_RES_ENABLE
+#define ORB_RES_ENABLE 1
+#endif
+
+#if ORB_RES_ENABLE
+#define ORB_UPLINK_OPEN_RMS_DBFS     (-43.0f)   /* Idle 20 ms true RMS open threshold (2 consecutive frames) */
+#define ORB_UPLINK_FAST_OPEN_DBFS    (-39.5f)   /* Idle 20 ms true RMS single-frame immediate open threshold */
+#define ORB_UPLINK_CLOSE_RMS_DBFS    (-46.0f)   /* Idle 3.0 dB Schmitt hysteresis close threshold */
+#define ORB_UPLINK_DTD_MIN_RMS_DBFS  (-50.0f)   /* RES near_present double-talk open floor (-50 dBFS) */
+#define ORB_UPLINK_HOLD_FRAMES       18U        /* 18 x 20 ms = 360 ms idle statement-level constant-gain hold */
+#define ORB_UPLINK_OPEN_CONFIRM      2U         /* Consecutive soft frames (40 ms) to open idle gate */
+#define ORB_UPLINK_ACTIVE_GAIN_LIN   5.6234133f /* +15.0 dB constant linear gain */
+#else
+/* Rollback mode (ORB_RES_ENABLE=0): safe b764cca uplink parameters (never 3521a74 leaky params) */
+#define ORB_UPLINK_OPEN_RMS_DBFS     (-41.0f)
+#define ORB_UPLINK_FAST_OPEN_DBFS    (-37.5f)
+#define ORB_UPLINK_CLOSE_RMS_DBFS    (-44.0f)
+#define ORB_UPLINK_DTD_MIN_RMS_DBFS  (-40.0f)
+#define ORB_UPLINK_HOLD_FRAMES       14U        /* 14 x 20 ms = 280 ms */
+#define ORB_UPLINK_OPEN_CONFIRM      2U
+#define ORB_UPLINK_ACTIVE_GAIN_LIN   4.7315126f /* +13.5 dB */
+#endif
 #define ORB_UPLINK_LIMITER_KNEE      22000     /* -3.46 dBFS transparent linear knee */
 #define ORB_UPLINK_LIMITER_CEILING   29204     /* -1.00 dBFS strict asymptotic ceiling */
 
 typedef struct {
     float    cur_gain;       /* Per-sample smoothed linear gain [1.0f .. ORB_UPLINK_ACTIVE_GAIN_LIN] */
-    uint16_t hold_frames;    /* Remaining hold frames (each 20 ms, max 18 = 360 ms) */
+    uint16_t hold_frames;    /* Remaining hold frames (each 20 ms) */
     uint8_t  confirm_frames; /* Consecutive soft-speech confirmation count */
     bool     gate_open;      /* True while statement-level gate is open */
 } orb_uplink_dsp_t;
@@ -359,13 +385,15 @@ void orb_uplink_dsp_reset(orb_uplink_dsp_t *dsp);
 int16_t orb_uplink_soft_limit_i16(int32_t sample);
 
 /**
- * Process a post-AEC 16 kHz mono frame (in 20 ms / 320-sample sub-frames) in-place with
- * optional Stage 3 `dtd_near_active` hint for zero-clipping double-talk onset opening.
+ * Process a post-AEC/RES 16 kHz mono frame (in 20 ms / 320-sample sub-frames) in-place:
+ *   - `far_active && !near_present` -> target gain 1.0f (NEVER opens gate or renews hold!)
+ *   - `near_present && rms >= -50 dBFS` -> opens immediately to +15.0 dB
+ *   - `!far_active` -> idle rules (-39.5 dBFS 1-frame / -43.0 dBFS 2-frame, 360 ms constant hold)
  */
 void orb_uplink_dsp_process_frame_ex(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
-                                     bool dtd_near_active, uint32_t *out_limited);
+                                     bool near_present, bool far_active, uint32_t *out_limited);
 
-/** Backward-compatible wrapper (`dtd_near_active = false`). */
+/** Backward-compatible wrapper (`near_present = false, far_active = false`). */
 void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
                                   uint32_t *out_limited);
 

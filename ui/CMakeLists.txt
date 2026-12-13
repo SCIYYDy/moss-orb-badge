@@ -2,6 +2,7 @@ set(ORB_UI_SRCS
     "orb_theme.c"
     "orb_feedback.c"
     "orb_volume.c"
+    "orb_res.c"
     "orb_orb_art.c"
     "orb_launcher.c"
     "orb_imu_cal.c"
@@ -43,7 +44,7 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
-        PRIV_REQUIRES svc orb_net orb_ota
+        PRIV_REQUIRES svc orb_net orb_ota espressif__dl_fft
     )
     set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()

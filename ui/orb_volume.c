@@ -361,6 +361,7 @@ void orb_aec_post_notify_aec_reset(orb_aec_post_t *st)
     st->diverge_subs        = 0U;
     st->diverged            = false;
     st->prev_dtd_active     = false;
+    st->ext_near_active     = false;
     st->dt_confirm_subs     = 0U;
     st->dtd_hold_subs       = 0U;
     st->tier1_streak        = 0U;
@@ -395,7 +396,15 @@ void orb_aec_post_reset_transients(orb_aec_post_t *st)
     st->diverge_subs    = 0U;
     st->diverged        = false;
     st->prev_dtd_active = false;
+    st->ext_near_active = false;
     st->cur_gain        = 1.0f;
+}
+
+void orb_aec_post_set_ext_near(orb_aec_post_t *st, bool near_present)
+{
+    if (!st) return;
+    st->use_ext_near    = true;
+    st->ext_near_active = near_present;
 }
 
 void orb_aec_post_process_512(orb_aec_post_t *st,
@@ -407,9 +416,9 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
                               float tier1_thresh_boost_db,
                               orb_aec_post_info_t *out_info)
 {
-    if (!lin_512 || !out_512) return;
+    if (!lin_512) return;
     if (!st || !mic_512 || !ref_512) {
-        if (out_512 != lin_512) {
+        if (out_512 && out_512 != lin_512) {
             memcpy(out_512, lin_512, ORB_AEC_POST_BLOCK_SAMPLES * sizeof(int16_t));
         }
         if (out_info) memset(out_info, 0, sizeof(*out_info));
@@ -486,7 +495,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
         const int16_t *mic_s = mic_512 + base;
         const int16_t *ref_s = ref_512 + base;
         const int16_t *lin_s = lin_512 + base;
-        int16_t       *out_s = out_512 + base;
+        int16_t       *out_s = out_512 ? (out_512 + base) : NULL;
 
         /* Pass 1: subblock powers + mic-lin correlation + 90-320 Hz BW4 low-band BPF energy */
         float sum_mic = 0.0f;
@@ -523,12 +532,13 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             m2 = k_lp2_b2 * y_lp1 - k_lp2_a2 * y_bp;
             sum_low += y_bp * y_bp;
         }
-        st->bp_z1  = z1;
-        st->bp_z2  = z2;
-        st->lp_z1  = l1;
-        st->lp_z2  = l2;
-        st->lp2_z1 = m1;
-        st->lp2_z2 = m2;
+        /* Flush tiny subnormal biquad states to zero to avoid ESP32-S3 Xtensa soft-FP traps */
+        st->bp_z1  = (z1 > 1e-20f || z1 < -1e-20f) ? z1 : 0.0f;
+        st->bp_z2  = (z2 > 1e-20f || z2 < -1e-20f) ? z2 : 0.0f;
+        st->lp_z1  = (l1 > 1e-20f || l1 < -1e-20f) ? l1 : 0.0f;
+        st->lp_z2  = (l2 > 1e-20f || l2 < -1e-20f) ? l2 : 0.0f;
+        st->lp2_z1 = (m1 > 1e-20f || m1 < -1e-20f) ? m1 : 0.0f;
+        st->lp2_z2 = (m2 > 1e-20f || m2 < -1e-20f) ? m2 : 0.0f;
 
         float p_mic = sum_mic * k_inv_128;
         float p_ref = sum_ref * k_inv_128;
@@ -606,18 +616,18 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             }
         }
 
-        /* Dual-path pre-NLP DTD evaluation (calibrated to real 1.75C desk captures + -44..-40 dBFS speech):
-         *   - Path A: broadband linear-residual excess (gated by low ERLE <= 9.5 dB or corroborating
-         *     vocal F0 so pure-playback 910 Hz resonant onset spikes never false-trigger)
-         *   - Path B: echo-free 90-320 Hz BW4 vocal fundamental band (unblocked from broadband snr_near
-         *     choke; catches natural -44..-40 dBFS speech even under vol=100% playback while keeping
-         *     pure playback <= -54 dBFS low-band and 2.5-3 m colleagues at 0 false triggers) */
+        /* Dual-path pre-NLP DTD evaluation (M3 self-lock fix: bare erle_db <= 9.5f removed;
+         * Path A requires corroborating 90-320 Hz vocal F0 so AEC misadjustment on echo onsets
+         * or cavity resonances can never self-lock DTD):
+         *   - Path A: broadband residual excess corroborated by 90-320 Hz vocal F0
+         *   - Path B: echo-free 90-320 Hz BW4 vocal fundamental band */
         bool path_a = (snr_near_db >= 5.5f) && (p_lin_db >= -43.0f) &&
-                      (erle_db <= 9.5f || (snr_low_db >= 7.0f && p_low_db >= -46.5f));
+                      (snr_low_db >= 7.0f && p_low_db >= -46.5f);
         bool path_b = ((snr_low_db >= 8.0f) && (p_low_db >= -44.5f) && (p_lin_db >= -43.8f)) ||
                       ((snr_low_db >= 13.0f) && (p_low_db >= -46.3f) &&
                        (p_lin_db >= -45.7f) && (snr_near_db >= 11.0f));
-        bool strong_dt = (snr_near_db >= 10.0f && p_lin_db >= -37.0f && erle_ratio < 10.0f) ||
+        bool strong_dt = (snr_near_db >= 10.0f && p_lin_db >= -37.0f && erle_ratio < 10.0f &&
+                          snr_low_db >= 6.0f && p_low_db >= -48.0f) ||
                          (snr_low_db >= 12.0f && p_low_db >= -41.0f && p_lin_db >= -40.0f);
 
         /*
@@ -631,14 +641,13 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             strong_dt = false;
         }
 
-        /* 5-subblock (40 ms) confirmation rejects far-field 2.5-3 m colleague syllable peaks
-         * down to -47 dBFS while preserving <=56 ms soft double-talk onset (and instant 8 ms
-         * on loud >= -38.5 dBFS double-talk). */
+        /* 5-subblock (40 ms) confirmation ALSO enforced during hold (M3 self-lock fix:
+         * single 8 ms echo spikes can never indefinitely extend DTD hold). */
         bool raw_dt = (!ref_silent) && (path_a || path_b);
         bool dt_hit = false;
         if (raw_dt) {
             if (st->dt_confirm_subs < 255U) st->dt_confirm_subs++;
-            if (st->dt_confirm_subs >= 5U || st->dtd_hold_subs > 0U || strong_dt) {
+            if (st->dt_confirm_subs >= 5U || strong_dt) {
                 dt_hit = true;
             }
         } else {
@@ -647,13 +656,14 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
 
         /*
          * Divergence protection (>300 ms ERLE < 8 dB / P_lin > 0.5*P_mic on pure far-end):
-         * Requires live instantaneous reference (`p_ref > k_ref_div_min`) AND acoustic mic
-         * echo significantly above ambient floor (`p_mic > 16 * p_noise`, +12 dB SNR) so
-         * utterance-end stops, audio.stop flushes, and quiet/ducked playback never false-trigger.
+         * When 22-band Wiener RES supplies `ext_near_active`, `far_unconv` is driven by RES
+         * near-end presence instead of DTD hold, preventing echo self-lock from masking divergence.
          */
         if (!st->cold_start && p_ref > k_ref_div_min && st->p_ref_env > k_ref_div_min &&
             p_mic > (16.0f * st->p_noise)) {
-            bool far_unconv = (!dt_hit && st->dtd_hold_subs == 0U) &&
+            bool near_block = st->use_ext_near ? st->ext_near_active
+                                               : (dt_hit || st->dtd_hold_subs > 0U);
+            bool far_unconv = (!near_block) &&
                               (erle_ratio < 6.3095734f || p_lin > 0.5f * p_mic);
             bool blowup     = (p_lin > 1.25f * p_mic);
             bool echo_leak  = (erle_ratio < 6.3095734f && rho_ml > 0.75f && p_low < 0.12f * p_lin);
@@ -720,7 +730,7 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
          * while rejecting <80 ms desk knocks, 2.5-3 m colleagues, and pure playback). */
         if (playback_active && !ref_silent && !st->diverged) {
             bool t1_a = (snr_near_db >= (6.5f + tier1_thresh_boost_db)) && (p_lin_db >= -42.0f) &&
-                        (erle_db <= 9.5f || (snr_low_db >= 7.0f && p_low_db >= -46.5f));
+                        (snr_low_db >= 7.0f && p_low_db >= -46.5f);
             bool t1_b = ((snr_low_db >= (8.5f + tier1_thresh_boost_db)) &&
                          (p_low_db >= -44.5f) && (p_lin_db >= -43.8f)) ||
                         (dtd_now && (snr_low_db >= (12.0f + tier1_thresh_boost_db)) &&
@@ -741,7 +751,14 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
             info.tier1_preduck_req = true;
         }
 
-        /* Target scalar gain + G.168 pink TPDF CNG */
+        /* Info-only mode (out_s == NULL): 22-band Wiener RES owns spectral suppression & CNG;
+         * skip broadband scalar gate completely so DTD never opens a full-band echo gate. */
+        if (!out_s) {
+            st->cur_gain = 1.0f;
+            continue;
+        }
+
+        /* Legacy / rollback broadband scalar gain + G.168 pink TPDF CNG (only when out_512 != NULL) */
         float g_floor = (st->cold_start || st->diverged)
                         ? ORB_AEC_POST_FAR_FLOOR_COLD
                         : ORB_AEC_POST_FAR_FLOOR_NORM;
@@ -951,11 +968,14 @@ int16_t orb_uplink_soft_limit_i16(int32_t sample)
 }
 
 static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t n,
-                                        bool dtd_near_active)
+                                        bool near_present, bool far_active)
 {
-    /* 10 ms linear attack (160 samples @ 16 kHz); 180 ms smooth exponential release */
-    static const float k_att_step = (ORB_UPLINK_ACTIVE_GAIN_LIN - 1.0f) / 160.0f;
-    static const float k_rel_coef = 0.9996528f; /* exp(-1 / (0.180 * 16000)) */
+    /* 10 ms linear attack (160 samples @ 16 kHz);
+     * 180 ms smooth exponential release in idle; 30 ms fast smooth release on far-only echo
+     * so post-utterance echo tail drops below -50 dBFS within +80 ms with zero click. */
+    static const float k_att_step     = (ORB_UPLINK_ACTIVE_GAIN_LIN - 1.0f) / 160.0f;
+    static const float k_rel_idle     = 0.9996528f; /* exp(-1 / (0.180 * 16000)) = 180 ms */
+    static const float k_rel_far_only = 0.9979188f; /* exp(-1 / (0.030 * 16000)) = 30 ms */
 
     if (dsp->cur_gain < 1.0f) {
         dsp->cur_gain = 1.0f;
@@ -968,37 +988,69 @@ static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, siz
     }
     float rms_db = (sq > 0.0) ? (float)(10.0 * log10(sq / (double)n)) : -100.0f;
 
-    /* Statement-level Schmitt gate with 360 ms (18 x 20 ms) constant-gain hangover.
-     * In double-talk (dtd_near_active), open immediately down to -46.0 dBFS so natural
-     * soft desk speech (-44..-40 dBFS @ MIC1/2=21 dB) enters +15.0 dB gain with 0-frame lag. */
-    if ((dtd_near_active && rms_db >= ORB_UPLINK_DTD_MIN_RMS_DBFS) ||
-        rms_db >= ORB_UPLINK_FAST_OPEN_DBFS) {
-        dsp->gate_open      = true;
-        dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+    /*
+     * Presence-gated statement-level uplink leveler:
+     *   - far_active && !near_present: NEVER open, NEVER renew hold, target=1.0f immediately
+     *     (eliminates M2-ii echo-renewed hold & 0.56-1.64 s post-utterance echo tails; keeps
+     *     ul_open_far_only_ms strictly 0).
+     *   - far_active && near_present: open immediately when rms >= -50 dBFS (RES double-talk).
+     *   - !far_active (idle): keep full 360 ms constant-gain hold (-39.5 1-frame / -43.0 2-frame
+     *     open, -46.0 close hysteresis) for zero-fluctuation natural sentences & anti-S02.
+     */
+    bool fast_far_release = false;
+    if (far_active && !near_present) {
+        dsp->gate_open      = false;
+        dsp->hold_frames    = 0U;
         dsp->confirm_frames = 0U;
-    } else if (dsp->gate_open) {
-        if (rms_db >= ORB_UPLINK_CLOSE_RMS_DBFS) {
-            dsp->hold_frames = ORB_UPLINK_HOLD_FRAMES;
-        } else if (dsp->hold_frames > 0U) {
-            dsp->hold_frames--;
-        } else {
-            dsp->gate_open = false;
-        }
-        dsp->confirm_frames = 0U;
-    } else {
-        if (rms_db >= ORB_UPLINK_OPEN_RMS_DBFS) {
-            dsp->confirm_frames++;
-            if (dsp->confirm_frames >= ORB_UPLINK_OPEN_CONFIRM) {
-                dsp->gate_open      = true;
-                dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
-                dsp->confirm_frames = 0U;
+        fast_far_release    = true;
+    } else if (far_active) {
+        /* far_active && near_present */
+        if (rms_db >= ORB_UPLINK_DTD_MIN_RMS_DBFS) {
+            dsp->gate_open      = true;
+            dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+            dsp->confirm_frames = 0U;
+        } else if (dsp->gate_open) {
+            if (dsp->hold_frames > 0U) {
+                dsp->hold_frames--;
+            } else {
+                dsp->gate_open = false;
             }
+            dsp->confirm_frames = 0U;
         } else {
             dsp->confirm_frames = 0U;
+        }
+    } else {
+        /* !far_active (playback silent / idle room) */
+        if ((near_present && rms_db >= ORB_UPLINK_DTD_MIN_RMS_DBFS) ||
+            rms_db >= ORB_UPLINK_FAST_OPEN_DBFS) {
+            dsp->gate_open      = true;
+            dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+            dsp->confirm_frames = 0U;
+        } else if (dsp->gate_open) {
+            if (near_present || rms_db >= ORB_UPLINK_CLOSE_RMS_DBFS) {
+                dsp->hold_frames = ORB_UPLINK_HOLD_FRAMES;
+            } else if (dsp->hold_frames > 0U) {
+                dsp->hold_frames--;
+            } else {
+                dsp->gate_open = false;
+            }
+            dsp->confirm_frames = 0U;
+        } else {
+            if (rms_db >= ORB_UPLINK_OPEN_RMS_DBFS) {
+                dsp->confirm_frames++;
+                if (dsp->confirm_frames >= ORB_UPLINK_OPEN_CONFIRM) {
+                    dsp->gate_open      = true;
+                    dsp->hold_frames    = ORB_UPLINK_HOLD_FRAMES;
+                    dsp->confirm_frames = 0U;
+                }
+            } else {
+                dsp->confirm_frames = 0U;
+            }
         }
     }
 
     float target = dsp->gate_open ? ORB_UPLINK_ACTIVE_GAIN_LIN : 1.0f;
+    float rel_coef = fast_far_release ? k_rel_far_only : k_rel_idle;
     float g = dsp->cur_gain;
     uint32_t lim_cnt = 0U;
 
@@ -1007,7 +1059,7 @@ static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, siz
             g += k_att_step;
             if (g > target) g = target;
         } else if (target < g) {
-            g = target + k_rel_coef * (g - target);
+            g = target + rel_coef * (g - target);
             if (g < 1.0001f) g = 1.0f;
         }
 
@@ -1027,7 +1079,7 @@ static uint32_t uplink_process_subframe(orb_uplink_dsp_t *dsp, int16_t *pcm, siz
 }
 
 void orb_uplink_dsp_process_frame_ex(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
-                                     bool dtd_near_active, uint32_t *out_limited)
+                                     bool near_present, bool far_active, uint32_t *out_limited)
 {
     uint32_t lim_cnt = 0U;
     if (dsp && pcm && samples > 0U) {
@@ -1037,7 +1089,7 @@ void orb_uplink_dsp_process_frame_ex(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t
             if (chunk > ORB_AUDIO_FRAME_SAMPLES) {
                 chunk = ORB_AUDIO_FRAME_SAMPLES;
             }
-            lim_cnt += uplink_process_subframe(dsp, pcm + off, chunk, dtd_near_active);
+            lim_cnt += uplink_process_subframe(dsp, pcm + off, chunk, near_present, far_active);
             off += chunk;
         }
     }
@@ -1049,5 +1101,5 @@ void orb_uplink_dsp_process_frame_ex(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t
 void orb_uplink_dsp_process_frame(orb_uplink_dsp_t *dsp, int16_t *pcm, size_t samples,
                                   uint32_t *out_limited)
 {
-    orb_uplink_dsp_process_frame_ex(dsp, pcm, samples, false, out_limited);
+    orb_uplink_dsp_process_frame_ex(dsp, pcm, samples, false, false, out_limited);
 }

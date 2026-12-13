@@ -3421,7 +3421,7 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
     uint32_t avg_tx = sent_tot ? (ws->total_tx_ms / sent_tot) : 0u;
     const char *m12_mode = ms->m12_decided ? (ms->m12_sum_enabled ? "sum" : "single") : "pend";
 
-    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | mic_pre=%.1fdBFS(pk=%u) mic_post=%.1fdBFS(pk=%u lim=%u) | clip=%u/%u/%u m12=%s(rho=%.2f) erle_lin=%.1fdB dtd=%u/%u preduck=%u srvduck=%u aec_diverge=%u | ul_drop=%lluB ul_gap=%ums vad_spk=%u/%u duck=%u/%u/%u/%u ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u sdrop=%u fail=%u)",
+    MOSS_LOGI("[MOSS_DIAG:%s] rssi=%d ps=%d | rx=%u hist=[%u,%u,%u,%u,%u,%u] max_dt=%ums rx_pk=%u(%.1fdBFS) rx_rms=%.1fdBFS | buf=%u(%u..%u)ms ur=%u(%ums) play_pk=%u play_rms=%.1fdBFS reg32=0x%02X vol=%u%% | mic_pre=%.1fdBFS(pk=%u) mic_post=%.1fdBFS(pk=%u lim=%u) | clip=%u/%u/%u m12=%s(rho=%.2f) erle_lin=%.1fdB dtd=%u/%u preduck=%u srvduck=%u aec_diverge=%u | res_g=%.1fdB res_echo=%.1fdBFS res_out=%.1fdBFS near_ms=%u far_ms=%u ul_open_far_only_ms=%u | ul_drop=%lluB ul_gap=%ums vad_spk=%u/%u duck=%u/%u/%u/%u ws_tx=%u(avg=%ums max=%ums qmax=%u qfull=%u sdrop=%u fail=%u)",
               tag ? tag : "5s", rssi, wifi_ps,
               (unsigned)rx_chunks,
               (unsigned)hist[0], (unsigned)hist[1], (unsigned)hist[2],
@@ -3437,6 +3437,9 @@ static void emit_moss_diag_snapshot(const char *tag, bool reset_window)
               (unsigned)ms->dtd_triggers, (unsigned)ms->dtd_false,
               (unsigned)ms->preduck_count, (unsigned)ms->srvduck_count,
               (unsigned)ms->aec_diverge,
+              (double)ms->res_mean_gain_db, (double)ms->res_echo_est_dbfs, (double)ms->res_out_dbfs,
+              (unsigned)ms->res_near_ms, (unsigned)ms->res_far_ms,
+              (unsigned)ms->ul_open_far_only_ms,
               (unsigned long long)ul_drop, (unsigned)ul_gap,
               (unsigned)vad_spk_hits, (unsigned)vad_spk_frames,
               (unsigned)dk_trig, (unsigned)dk_rej, (unsigned)dk_to, (unsigned)dk_stop,

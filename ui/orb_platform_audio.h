@@ -242,6 +242,13 @@ typedef struct {
     uint32_t preduck_count;   /**< Tier-1 local -8 dB pre-duck activations in window */
     uint32_t srvduck_count;   /**< Tier-2 server -14 dB duck activations in window */
     uint32_t aec_diverge;     /**< Linear AEC divergence & recovery count in window */
+    /* 22-band Wiener RES diagnostics */
+    float    res_mean_gain_db;    /**< Mean RES suppression gain (dB) over far-active hops in window */
+    float    res_echo_est_dbfs;   /**< Mean RES residual echo power estimate (dBFS) in window */
+    float    res_out_dbfs;        /**< Mean RES output RMS (dBFS) over far-active hops in window */
+    uint32_t res_near_ms;         /**< Total ms with RES near_present == true in window */
+    uint32_t res_far_ms;          /**< Total ms with RES far_active == true in window */
+    uint32_t ul_open_far_only_ms; /**< Total ms with uplink gate open while far_active && !near_present (MUST be 0) */
 } orb_audio_mic_stats_t;
 
 /** Snapshot post-AFE uplink level telemetry (optionally resetting window counters). */

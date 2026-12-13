@@ -514,6 +514,7 @@ set_tests_properties(
 # P4: 1.75C full-duplex barge-in DSP & Hammerstein desk digital-twin verification (G1-G6)
 add_executable(test_bargein_dsp
     tests/test_bargein_dsp.c
+    ../ui/orb_res.c
     ../ui/orb_volume.c
 )
 target_include_directories(test_bargein_dsp PRIVATE
@@ -526,6 +527,26 @@ endif()
 add_test(NAME bargein_dsp COMMAND test_bargein_dsp WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set_tests_properties(
     bargein_dsp
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)
+
+# P4: 22-band frequency-domain Wiener RES regression & exact echo/speech decomposition (G3)
+add_executable(test_res
+    tests/test_res.c
+    ../ui/orb_res.c
+    ../ui/orb_volume.c
+)
+target_include_directories(test_res PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_res PRIVATE m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_res PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME res COMMAND test_res WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    res
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )

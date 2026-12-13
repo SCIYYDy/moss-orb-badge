@@ -265,3 +265,49 @@ MOSS Live 采用**持续上行、服务端判停与打断**的全双工架构：
    - **Tier-2 云端确认深度压低**：收到 `input.speech.started` 调用 `orb_audio_play_set_duck(true)` 同步确认云端介入并压至 `0.20f (-14.0 dB)`，复用全部 P0-4 恢复路径。
 5. **Stage 5（语句级 `360 ms` 保持恒增益上行电平器）**：彻底废除逐样本 3:1 扩展器，改为 20 ms 真 RMS 施密特门控（`-39.5 dBFS` 2 帧开门 / `-36.0 dBFS` 单帧快开 / `-42.5 dBFS` 关门 / `18` 帧 `360 ms` 恒增益保持 / `+12.5 dB` 线性增益 / `10 ms` 爬升 / `180 ms` 回落 / C¹ 软限幅 `<= 29204`），并接收 `dtd_near_active` 实现双讲零吞字。
 6. **Stage 6（`[MOSS_DIAG:5s]` 观测埋点）**：新增 `clip_m1/m2/m3`、`m12(sum|single,rho)`、`erle_lin`、`dtd(trig/false)`、`preduck/srvduck`、`aec_diverge`。
+
+---
+
+## 9. 22 频带频域 Wiener 残余回声抑制器（RES v3，根治漏音与打不断）
+
+### 9.1 根因与架构升级动机
+在 1.75C 实桌外放（`vol=70%/100%`）下，ESP 线性 `aec_linear_process` 后的残余回声电平为 `-46..-38 dBFS`，与自然桌面双讲人声（`-44..-36 dBFS`）同级（**SER ≈ 0 dB**）。全频标量门（v2 `orb_aec_post`）无法同时放行人声与抑制回声：一旦开门 `g=1.0` 并叠加 `+15 dB` 上行增益，残余回声与人声一起放上云端，且说完后的 `400 ms` DTD 保持 + `360 ms` 上行保持被回声续命会产生 `0.56–1.64 s` 回声尾巴，诱发云端误建 `S02` 说话人与 `room_multi_party=true`，进而将后续真打断判为 `addr=others` 丢弃。
+
+v3 引入 **22 频带频域 Wiener RES（`ui/orb_res.{h,c}`）**，`enable_aec == false`（会议/挂画）、`svc/` 与 `poc05` 服务端保持 **0 改动**：
+
+```
+(prev_mic_512, prev_ref_512, lin_512)
+  ├─► orb_aec_post_process_512(..., out_512=NULL)   [纯 info 模式：DTD hint / Tier-1 / 冷启动 / 发散 / ERLE，无全频门控]
+  └─► orb_res_process_512(s_res_inst, ...)          [22 频带 Wiener RES + 整形 CNG + near_present/far_active]
+        └─► PSRAM SPSC (pcm + hop_near/hop_far)
+              └─► orb_uplink_dsp_process_frame_ex(..., near_present, far_active)
+                    ├─ far_active && !near_present : target=1.0f（30 ms 平滑回落，严禁开门/严禁续 hold，ul_open_far_only_ms==0）
+                    ├─ far_active && near_present  : rms >= -50 dBFS 立即抬 +15 dB（5.6234x）
+                    └─ !far_active（空闲）         : -39.5 单帧 / -43.0 两帧开门，360 ms 恒增益防 S02，C¹ 软限幅 < 29204
+```
+
+### 9.2 `ui/orb_res.{h,c}` 关键规格与内存/CPU 预算
+- **时频变换**：`N = 512`（32 ms 窗）、`HOP = 256`（16 ms 移）、`sqrt-Hann` WOLA 完美重构（算法延迟 `+16 ms` / 256 样本，远端静默直通误差 `<= 1 LSB`，支持 `out == lin` 原地零拷贝）。
+- **22 ERB 频带边界（Hz）**：`0, 100, 200, 300, 400, 510, 630, 770, 920, 1080, 1270, 1480, 1720, 2000, 2320, 2700, 3150, 3700, 4400, 5300, 6400, 7700, 8000`。
+- **残余回声功率谱估计**：
+  - `Y = FFT(w·(mic - lin))`（线性 AEC 自身回声估计）、`X = FFT(w·ref)`、`L = FFT(w·lin)`；
+  - 混响尾音包络 `P_tilde_Y[b] = max(P_Y[b], delta * P_tilde_Y[b])`（`delta = 0.58`，`P_tilde_X` 同理）；
+  - `S_hat[b] = eta[b] * P_tilde_Y[b] + nu[b] * P_tilde_X[b]`，纯远端逐带自适应（`eta` 升 `0.25`/降 `0.01` 限 `[1e-4, 2.0]`；`nu` 升 `0.10`/降 `0.01` 限 `[1e-6, 0.3]`）；
+  - 学习冻结条件：`cold_start`、或 `>= 4` 个频带超 `4*(S_hat+N)`、或低频人声基音带（Bands 1..3 = 100–400 Hz，位于 450 Hz 喇叭高通阻带外）出现 `>= -55 dBFS` 超额能量、或 `dtd_hint` 为真。
+- **Wiener 增益与冷启动/舒适噪声**：
+  - `G[b] = max(G_min, sqrt(max(0, 1 - beta * S_hat[b] / (P_L[b] + eps))))`，`beta = 2.8`，稳态 `G_min = -30 dB`，冷启动期全带钳制 `G_min_cold = -36 dB` 防止未收敛回声泄漏；下降即时生效，上升限速 `<= +6 dB/hop`；
+  - 被压低频带注入带级整形 TPDF 舒适噪声 `N[b]*(1 - G[b]^2)`（总电平严格封顶 `<= -60 dBFS`，远端 `< -56 dBFS` 静默豁免不加噪且最小统计跟踪 `N[b]`）。
+- **近端语音判定 `near_present` 与 Tier-1 预压低**：
+  - 宽带超额能量 `phi >= -47.0 dBFS`（`>= 3` 频带）或 100–400 Hz 基音带 `phi_low >= -45.0 dBFS` 经 `2 hop (32 ms)` 确认（`>= -38 dBFS` 强基音 1 hop 快确），0 尾挂（说完 `+80 ms` 内迅速归零），兼顾 `-44 dBFS` 轻声双讲检出与 `-51/-48/-47 dBFS` 远场同事 / `< 80 ms` 敲桌零误触；
+  - 连续 `>= 6` 确认 hop（`112 ms > 104 ms`）输出 `tier1_near_req` 触发本地 `-10 dB` 预压低。
+- **M3 回声自锁根治（`ui/orb_volume.c`）**：
+  - 删除 `orb_aec_post` Path A / `t1_a` 的裸 `erle_db <= 9.5` 分支（强制 90–320 Hz 低频 `snr_low` 佐证），并在 hold 期间强制维持 5 子块确认，杜绝单次低 ERLE 回声尖峰无限续 hold；
+  - 通过 `orb_aec_post_set_ext_near()` 用 RES `near_present` 驱动 `far_unconv` 发散检测，不再被 DTD hold 屏蔽。
+- **内存、栈帧与 ESP32-S3 SIMD 性能**：
+  - `sizeof(orb_res_t) = 8,800 B`（全部大缓冲在结构体内，板端常驻 PSRAM 随 `s_aec_inst` 生命周期，WS 重连调用 `orb_res_reset_transients()` 保留 `eta/nu/noise`，退出 MOSS 或切非 AEC 时调用 `orb_res_deinit()` + `free()` 零泄漏）；
+  - Xtensa 静态栈审计：`orb_res_process_512 = 48 B`、`orb_res_process_512_ex = 128 B`（均远低于 `<= 256 B` 上限），由 `tools/stack/check_stack_frames.py` 强制门禁；
+  - ESP32-S3 启用 `espressif__dl_fft`（`dl_rfft_f32_run / dl_irfft_f32_run` + 2 KB 16B 对齐内部 SRAM 临时区），与宿主机便携 C FFT 误差 **`<= 1 LSB`**；实板耗时 **`orb_res_process_512 = 1.58–1.75 ms/32 ms`**（门禁 `<= 2.0 ms`），`aec_direct_feed_loop` 单块总耗时 **`7.11–7.14 ms/32 ms`**（门禁 `<= 8.0 ms`）。
+
+### 9.3 诊断埋点与回滚开关
+- **`[MOSS_DIAG:5s]` 新增字段**：`res_g=%.1fdB res_echo=%.1fdBFS res_out=%.1fdBFS near_ms=%u far_ms=%u ul_open_far_only_ms=%u`（纯播音期 `ul_open_far_only_ms` 恒为 `0`）。
+- **编译回滚开关 `ORB_RES_ENABLE`**（默认 `1`）：设为 `0` 时关闭 RES 并回退至 `b764cca` 安全上行门控参数（`-41/-37.5/-44/-40 dBFS`、`280 ms` hold、`+13.5 dB`，绝不回退至 `3521a74` 漏音参数）。

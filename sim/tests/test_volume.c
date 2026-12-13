@@ -394,26 +394,46 @@ static void test_uplink_speech_gain_noise_gate_and_soft_limiter(void)
     CHECK(!dsp.gate_open && dsp.cur_gain < ORB_UPLINK_ACTIVE_GAIN_LIN,
           "gate closes after 360 ms hold and begins 180 ms smooth release");
 
-    /* 6. DTD hint immediately opens gate on frame 1 down to -45 dBFS (>= -46.0 dBFS floor for natural
-     * soft desk barge-in), while still refusing -48 dBFS (< -46.0 dBFS) background floor. */
+    /* 6. RES presence-gated uplink:
+     *   - far_active=true && near_present=true: opens on frame 1 down to -50 dBFS (refuses -52 dBFS)
+     *   - far_active=true && near_present=false: NEVER opens gate and NEVER renews hold even on -30 dBFS echo! */
     orb_uplink_dsp_reset(&dsp);
     for (int i = 0; i < 320; i++) {
-        /* Amplitude 184 -> RMS 130.1 -> -48.0 dBFS (< -46.0 dBFS DTD floor) */
+        /* Amplitude 116 -> RMS 82.0 -> -52.0 dBFS (< -50.0 dBFS RES near floor) */
+        double s = 116.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+    }
+    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, true, &lim_cnt);
+    CHECK(!dsp.gate_open && fabsf(dsp.cur_gain - 1.0f) < 1e-4f,
+          "near_present=true still refuses -52 dBFS below -50 dBFS floor");
+
+    for (int i = 0; i < 320; i++) {
+        /* Amplitude 184 -> RMS 130.1 -> -48.0 dBFS (>= -50.0 dBFS RES near floor) */
         double s = 184.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
         frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
     }
-    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, &lim_cnt);
-    CHECK(!dsp.gate_open && fabsf(dsp.cur_gain - 1.0f) < 1e-4f,
-          "dtd_near_active=true still refuses -48 dBFS below -46 dBFS floor");
+    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, true, &lim_cnt);
+    CHECK(dsp.gate_open && fabsf(dsp.cur_gain - ORB_UPLINK_ACTIVE_GAIN_LIN) < 1e-4f,
+          "far_active=true && near_present=true immediately opens gate on frame 1 at -48 dBFS");
 
+    /* Pure far-end echo (far_active=true, near_present=false) MUST close gate & NEVER renew hold even at -30 dBFS */
     for (int i = 0; i < 320; i++) {
-        /* Amplitude 260 -> RMS 183.8 -> -45.0 dBFS (>= -46.0 dBFS DTD floor) */
-        double s = 260.0 * sin(2.0 * 3.14159265358979323846 * 400.0 * (double)i / 16000.0);
+        double s = 1465.0 * sin(2.0 * 3.14159265358979323846 * 910.0 * (double)i / 16000.0);
         frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
     }
-    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, true, &lim_cnt);
-    CHECK(dsp.gate_open && fabsf(dsp.cur_gain - ORB_UPLINK_ACTIVE_GAIN_LIN) < 1e-4f,
-          "dtd_near_active=true immediately opens gate on frame 1 at -45 dBFS soft speech");
+    orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, false, true, &lim_cnt);
+    CHECK(!dsp.gate_open && dsp.hold_frames == 0U,
+          "far_active=true && near_present=false MUST close gate and zero hold even at -30 dBFS echo");
+    /* 4 more far-only frames (80 ms): cur_gain decays rapidly back near unity */
+    for (int f = 0; f < 4; f++) {
+        for (int i = 0; i < 320; i++) {
+            double s = 1465.0 * sin(2.0 * 3.14159265358979323846 * 910.0 * (double)i / 16000.0);
+            frame[i] = (int16_t)(s >= 0.0 ? s + 0.5 : s - 0.5);
+        }
+        orb_uplink_dsp_process_frame_ex(&dsp, frame, 320, false, true, &lim_cnt);
+    }
+    CHECK(!dsp.gate_open && dsp.cur_gain < 1.35f,
+          "far_active=true && near_present=false decays near unity within +80 ms");
 
     /* 7. Loud close-talk full-scale input (+0 dBFS) smoothly soft-limited < -1 dBFS, zero hard clip */
     orb_uplink_dsp_reset(&dsp);
