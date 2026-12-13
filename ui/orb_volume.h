@@ -171,8 +171,8 @@ bool orb_m12_combiner_process(orb_m12_combiner_t *c, const int16_t *mic1, const 
 #define ORB_AEC_POST_BLOCK_SAMPLES     512U   /* 32 ms linear AEC frame */
 #define ORB_AEC_POST_SUBBLOCK_SAMPLES  128U   /* 8 ms subblock (4 per 512-sample block) */
 #define ORB_AEC_POST_SUBBLOCKS         4U
-#define ORB_AEC_POST_DTD_HOLD_SUBS     35U    /* 35 x 8 ms = 280 ms double-talk hangover */
-#define ORB_AEC_POST_TIER1_SUBS        16U    /* 16 x 8 ms = 128 ms strong DT for Tier-1 pre-duck */
+#define ORB_AEC_POST_DTD_HOLD_SUBS     50U    /* 50 x 8 ms = 400 ms double-talk hangover */
+#define ORB_AEC_POST_TIER1_SUBS        13U    /* 13 x 8 ms = 104 ms sustained DT for Tier-1 pre-duck */
 #define ORB_AEC_POST_COLD_SUBS         188U   /* 188 x 8 ms = 1504 ms active far-end cold-start window */
 #define ORB_AEC_POST_COLD_ERLE_SUBS    20U    /* 20 x 8 ms = 160 ms ERLE>=12 dB early cold-start exit */
 #define ORB_AEC_POST_DIVERGE_SUBS      38U    /* 38 x 8 ms = 304 ms (>300 ms) ERLE<8 dB divergence */
@@ -191,13 +191,15 @@ typedef struct {
     float    p_noise;        /* Ambient noise floor power, clamped [-68, -50] dBFS */
     float    kappa1;         /* Linear residual coupling ratio, clamped [-28, -10] dB */
 
-    /* Path B: 90-350 Hz low-band BPF (BW2 HPF @ 90 Hz + BW2 LPF @ 350 Hz) state */
+    /* Path B: 90-320 Hz low-band BPF (BW2 HPF @ 90 Hz + cascaded BW4 LPF @ 320 Hz) state */
     float    bp_z1;
     float    bp_z2;
     float    lp_z1;
     float    lp_z2;
+    float    lp2_z1;
+    float    lp2_z2;
     float    p_low_noise;    /* Low-band noise floor power, clamped [-74, -52] dBFS */
-    float    kappa_low;      /* Low-band far-end leakage ratio, clamped [-48, -16] dB */
+    float    kappa_low;      /* Low-band far-end leakage ratio, clamped [-48, -29] dB */
 
     /* DTD onset confirm, hold, Tier-1 streak, cold-start & divergence protection */
     uint8_t  dt_confirm_subs;
@@ -219,8 +221,8 @@ typedef struct {
 } orb_aec_post_t;
 
 typedef struct {
-    bool     dtd_near_active;    /* True when DTD active or in 280 ms hold during block */
-    bool     tier1_preduck_req;  /* True when >= 16 consecutive strong DT subblocks (128 ms) */
+    bool     dtd_near_active;    /* True when DTD active or in 400 ms hold during block */
+    bool     tier1_preduck_req;  /* True when >= 13 consecutive DT subblocks (104 ms) */
     bool     diverged;           /* True when divergence threshold crossed in this block */
     bool     cold_start;         /* True while cold-start -18 dB protection is active */
     bool     far_only_active;    /* True when active far-end playback with !dtd_near_active */
@@ -266,9 +268,9 @@ void orb_aec_post_process_512(orb_aec_post_t *st,
                               float tier1_thresh_boost_db,
                               orb_aec_post_info_t *out_info);
 
-/* ---- Stage 4: Two-Tier Playback Ducking Controller (Tier-1 Local -8 dB + Tier-2 Server -14 dB) ---- */
+/* ---- Stage 4: Two-Tier Playback Ducking Controller (Tier-1 Local -10 dB + Tier-2 Server -14 dB) ---- */
 
-#define ORB_PREDUCK_LOCAL_GAIN       0.40f  /* -8.0 dB local coherent early pre-duck */
+#define ORB_PREDUCK_LOCAL_GAIN       0.3162278f /* -10.0 dB local coherent early pre-duck */
 #define ORB_PREDUCK_SERVER_GAIN      0.20f  /* -14.0 dB server-confirmed deep duck */
 #define ORB_PREDUCK_TIMEOUT_MS       650U   /* Unconfirmed local pre-duck timeout before restore */
 #define ORB_PREDUCK_HARD_CAP_MS      1500U  /* Absolute cap if local DTD stays high without server confirm */
@@ -297,7 +299,7 @@ float orb_preduck_ctrl_get_boost_db(orb_preduck_ctrl_t *ctrl, uint32_t now_ms);
 
 /**
  * Step Tier-1 local pre-duck state machine once per 32 ms AEC block.
- * Returns target local pre-duck gain (0.40f when active, 1.0f otherwise).
+ * Returns target local pre-duck gain (0.3162278f / -10 dB when active, 1.0f otherwise).
  */
 float orb_preduck_ctrl_step(orb_preduck_ctrl_t *ctrl,
                             bool playback_active,
@@ -324,20 +326,22 @@ void orb_preduck_ctrl_on_playback_stop(orb_preduck_ctrl_t *ctrl);
 
 /*
  * Replaces legacy sample-wise 3:1 downward expander with a 20 ms true-RMS Schmitt gate
- * + 360 ms (18-frame) statement-level constant-gain hold (+12.5 dB = 4.216965x) + C1 soft limiter:
- *   - Pure playback residual (-55.5 dBFS) and 2.5-3 m distant colleagues (-48..-44 dBFS)
- *     stay strictly below -39.5 dBFS -> unity (0 dB), zero S02/B_jaec false trigger.
- *   - Near-field speech opens cleanly (-36.0 dBFS 1-frame fast open, -39.5 dBFS 2-frame open,
- *     or immediate open on `dtd_near_active == true`) and holds constant +12.5 dB for 360 ms
- *     across inter-word pauses and soft sentence tails (0.0 dB gain fluctuation -> zero S02 split).
+ * + 360 ms (18-frame) statement-level constant-gain hold (+15.0 dB = 5.6234133x) + C1 soft limiter:
+ *   - Pure playback residual (-55.5 dBFS) and 2.5-3 m distant colleagues (-51..-47 dBFS)
+ *     stay strictly below -43.0 dBFS -> unity (0 dB), zero S02/B_jaec false trigger.
+ *   - Natural desk speech (-44..-40 dBFS @ MIC1/2=21 dB) opens cleanly (-39.5 dBFS 1-frame fast
+ *     open, -43.0 dBFS 2-frame open, or immediate open on `dtd_near_active && rms_db >= -46.0 dBFS`)
+ *     and holds constant +15.0 dB for 360 ms across inter-word pauses and soft tails (0.0 dB gain
+ *     fluctuation -> zero S02 split), delivering -29..-25 dBFS optimal cloud ASR level.
  *   - C1 rational soft limiter strictly bounds close-talk peaks < 29204 (-1.00 dBFS).
  */
-#define ORB_UPLINK_OPEN_RMS_DBFS     (-41.0f)  /* 20 ms true RMS open threshold (2 consecutive frames; matches 21 dB MIC PGA) */
-#define ORB_UPLINK_FAST_OPEN_DBFS    (-37.5f)  /* 20 ms true RMS single-frame immediate open threshold */
-#define ORB_UPLINK_CLOSE_RMS_DBFS    (-44.0f)  /* 3.0 dB Schmitt hysteresis close threshold */
-#define ORB_UPLINK_HOLD_FRAMES       18U       /* 18 x 20 ms = 360 ms statement-level constant-gain hold */
-#define ORB_UPLINK_OPEN_CONFIRM      2U        /* Consecutive soft frames (40 ms) to open gate */
-#define ORB_UPLINK_ACTIVE_GAIN_LIN   4.7315126f /* +13.5 dB constant linear gain (compensates -3 dB MIC PGA 24->21 dB) */
+#define ORB_UPLINK_OPEN_RMS_DBFS     (-43.0f)   /* 20 ms true RMS open threshold (2 consecutive frames; matches 21 dB MIC PGA) */
+#define ORB_UPLINK_FAST_OPEN_DBFS    (-39.5f)   /* 20 ms true RMS single-frame immediate open threshold */
+#define ORB_UPLINK_CLOSE_RMS_DBFS    (-46.0f)   /* 3.0 dB Schmitt hysteresis close threshold */
+#define ORB_UPLINK_DTD_MIN_RMS_DBFS  (-46.0f)   /* Immediate double-talk open floor when Stage 3 dtd_near_active is true */
+#define ORB_UPLINK_HOLD_FRAMES       18U        /* 18 x 20 ms = 360 ms statement-level constant-gain hold */
+#define ORB_UPLINK_OPEN_CONFIRM      2U         /* Consecutive soft frames (40 ms) to open gate */
+#define ORB_UPLINK_ACTIVE_GAIN_LIN   5.6234133f /* +15.0 dB constant linear gain (lifts -44..-40 dBFS speech to -29..-25 dBFS) */
 #define ORB_UPLINK_LIMITER_KNEE      22000     /* -3.46 dBFS transparent linear knee */
 #define ORB_UPLINK_LIMITER_CEILING   29204     /* -1.00 dBFS strict asymptotic ceiling */
 

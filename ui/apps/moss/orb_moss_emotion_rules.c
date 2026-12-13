@@ -4,10 +4,12 @@
 #include <math.h>
 #include <string.h>
 
-#define EMO_TRIGGER_THRESHOLD      0.62f
-#define EMO_AMBIGUITY_MARGIN       0.12f
+#define EMO_STRONG_THRESHOLD       0.72f
+#define EMO_TRIGGER_THRESHOLD      0.42f
+#define EMO_AMBIGUITY_MARGIN       0.10f
 #define EMO_USER_BOTH_SCALE        0.55f
 #define EMO_SHORT_REPLY_MAX_CHARS  3U
+#define EMO_PLAIN_MIN_CHARS        6U
 
 typedef struct {
     orb_moss_emotion_t user_emo;
@@ -49,7 +51,36 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "愉快",             ORB_MOSS_EMO_HAPPY,     +0.68f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "好笑",             ORB_MOSS_EMO_HAPPY,     +0.70f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "笑话",             ORB_MOSS_EMO_HAPPY,     +0.42f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
-    { "好呀",             ORB_MOSS_EMO_HAPPY,     +0.35f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "好呀",             ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    /* Everyday friendly / positive / sunny / helpful tone (0.48..0.68 intensity band) */
+    { "你好",             ORB_MOSS_EMO_HAPPY,     +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "嗨",               ORB_MOSS_EMO_HAPPY,     +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "好的",             ORB_MOSS_EMO_HAPPY,     +0.44f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "没问题",           ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "当然",             ORB_MOSS_EMO_HAPPY,     +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "可以",             ORB_MOSS_EMO_HAPPY,     +0.44f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "晴",               ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "多云",             ORB_MOSS_EMO_HAPPY,     +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "舒服",             ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "顺利",             ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "推荐",             ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "放心",             ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "欢迎",             ORB_MOSS_EMO_HAPPY,     +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "搞定",             ORB_MOSS_EMO_HAPPY,     +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "帮您",             ORB_MOSS_EMO_HAPPY,     +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "帮你",             ORB_MOSS_EMO_HAPPY,     +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不错",             ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "挺好",             ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "合适",             ORB_MOSS_EMO_HAPPY,     +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "方便",             ORB_MOSS_EMO_HAPPY,     +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "收到",             ORB_MOSS_EMO_HAPPY,     +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "hello",            ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "welcome",          ORB_MOSS_EMO_HAPPY,     +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "sunny",            ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "great",            ORB_MOSS_EMO_HAPPY,     +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "nice",             ORB_MOSS_EMO_HAPPY,     +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "recommend",        ORB_MOSS_EMO_HAPPY,     +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "sure",             ORB_MOSS_EMO_HAPPY,     +0.45f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "haha",             ORB_MOSS_EMO_HAPPY,     +0.88f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "hahaha",           ORB_MOSS_EMO_HAPPY,     +0.92f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "hehe",             ORB_MOSS_EMO_HAPPY,     +0.82f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
@@ -90,6 +121,14 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "高兴不起来",       ORB_MOSS_EMO_HAPPY,     -1.00f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "高兴不起来",       ORB_MOSS_EMO_SAD,       +0.85f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "不好笑",           ORB_MOSS_EMO_HAPPY,     -0.80f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不舒服",           ORB_MOSS_EMO_HAPPY,     -0.75f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
+    { "不舒服",           ORB_MOSS_EMO_SAD,       +0.62f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
+    { "不太舒服",         ORB_MOSS_EMO_HAPPY,     -0.75f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
+    { "不太舒服",         ORB_MOSS_EMO_SAD,       +0.58f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
+    { "不可以",           ORB_MOSS_EMO_HAPPY,     -0.55f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不方便",           ORB_MOSS_EMO_HAPPY,     -0.55f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不合适",           ORB_MOSS_EMO_HAPPY,     -0.55f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "帮不了",           ORB_MOSS_EMO_HAPPY,     -0.60f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "not happy",        ORB_MOSS_EMO_HAPPY,     -1.00f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_WORD   },
     { "not happy",        ORB_MOSS_EMO_SAD,       +0.78f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_WORD   },
     { "not glad",         ORB_MOSS_EMO_HAPPY,     -0.85f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
@@ -116,9 +155,17 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "孤单",             ORB_MOSS_EMO_SAD,       +0.70f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "孤独",             ORB_MOSS_EMO_SAD,       +0.70f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "心碎",             ORB_MOSS_EMO_SAD,       +0.85f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
-    { "遗憾",             ORB_MOSS_EMO_SAD,       +0.65f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
-    { "抱歉",             ORB_MOSS_EMO_SAD,       +0.65f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
-    { "对不起",           ORB_MOSS_EMO_SAD,       +0.68f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "遗憾",             ORB_MOSS_EMO_SAD,       +0.60f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "抱歉",             ORB_MOSS_EMO_SAD,       +0.60f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "对不起",           ORB_MOSS_EMO_SAD,       +0.65f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    /* Everyday apology / limitation / not-found / regret cues (0.48..0.65 intensity band) */
+    { "不好意思",         ORB_MOSS_EMO_SAD,       +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "暂时",             ORB_MOSS_EMO_SAD,       +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "没办法",           ORB_MOSS_EMO_SAD,       +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "查不到",           ORB_MOSS_EMO_SAD,       +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不太确定",         ORB_MOSS_EMO_SAD,       +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "可惜",             ORB_MOSS_EMO_SAD,       +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "无法",             ORB_MOSS_EMO_SAD,       +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "好惨",             ORB_MOSS_EMO_SAD,       +0.75f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "摔碎",             ORB_MOSS_EMO_SAD,       +0.72f, ORB_MOSS_RULE_USER, ORB_MOSS_MATCH_SUBSTR },
     { "失恋",             ORB_MOSS_EMO_SAD,       +0.88f, ORB_MOSS_RULE_USER, ORB_MOSS_MATCH_SUBSTR },
@@ -225,7 +272,26 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "惊讶",             ORB_MOSS_EMO_SURPRISED, +0.78f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "吃惊",             ORB_MOSS_EMO_SURPRISED, +0.78f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "哇",               ORB_MOSS_EMO_SURPRISED, +0.66f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
-    { "哎呀",             ORB_MOSS_EMO_SURPRISED, +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "哎呀",             ORB_MOSS_EMO_SURPRISED, +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    /* Everyday heads-up / weather shift / plot-twist / emphasis cues (0.48..0.68 intensity band) */
+    { "注意",             ORB_MOSS_EMO_SURPRISED, +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "提醒",             ORB_MOSS_EMO_SURPRISED, +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "记得",             ORB_MOSS_EMO_SURPRISED, +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "下雨",             ORB_MOSS_EMO_SURPRISED, +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "小雨",             ORB_MOSS_EMO_SURPRISED, +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "大雨",             ORB_MOSS_EMO_SURPRISED, +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "暴雨",             ORB_MOSS_EMO_SURPRISED, +0.64f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "雷阵雨",           ORB_MOSS_EMO_SURPRISED, +0.60f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "降温",             ORB_MOSS_EMO_SURPRISED, +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "大风",             ORB_MOSS_EMO_SURPRISED, +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "不过",             ORB_MOSS_EMO_SURPRISED, +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "但是",             ORB_MOSS_EMO_SURPRISED, +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "其实",             ORB_MOSS_EMO_SURPRISED, +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "原来",             ORB_MOSS_EMO_SURPRISED, +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "特别",             ORB_MOSS_EMO_SURPRISED, +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "突然",             ORB_MOSS_EMO_SURPRISED, +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "刚",               ORB_MOSS_EMO_SURPRISED, +0.34f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "挺大",             ORB_MOSS_EMO_SURPRISED, +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "omg",              ORB_MOSS_EMO_SURPRISED, +0.90f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "whoa",             ORB_MOSS_EMO_SURPRISED, +0.88f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "wow",              ORB_MOSS_EMO_SURPRISED, +0.85f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
@@ -261,6 +327,36 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "难道说",           ORB_MOSS_EMO_THINKING,  +0.66f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "为什么会",         ORB_MOSS_EMO_THINKING,  +0.55f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "好奇怪",           ORB_MOSS_EMO_THINKING,  +0.65f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    /* Everyday analytical / planning / explanation / questioning tone (0.52..0.72 intensity band) */
+    { "？",               ORB_MOSS_EMO_THINKING,  +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "?",                ORB_MOSS_EMO_THINKING,  +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "吗",               ORB_MOSS_EMO_THINKING,  +0.44f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "呢",               ORB_MOSS_EMO_THINKING,  +0.34f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "分析",             ORB_MOSS_EMO_THINKING,  +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "规划",             ORB_MOSS_EMO_THINKING,  +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "建议",             ORB_MOSS_EMO_THINKING,  +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "路线",             ORB_MOSS_EMO_THINKING,  +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "首先",             ORB_MOSS_EMO_THINKING,  +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "其次",             ORB_MOSS_EMO_THINKING,  +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "然后",             ORB_MOSS_EMO_THINKING,  +0.44f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "大概",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "可能",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "因为",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "所以",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "查一下",           ORB_MOSS_EMO_THINKING,  +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "看看",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "比如",             ORB_MOSS_EMO_THINKING,  +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "区别",             ORB_MOSS_EMO_THINKING,  +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "哪个",             ORB_MOSS_EMO_THINKING,  +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "怎么",             ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "为什么",           ORB_MOSS_EMO_THINKING,  +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "多少",             ORB_MOSS_EMO_THINKING,  +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "时间",             ORB_MOSS_EMO_THINKING,  +0.44f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "suggest",          ORB_MOSS_EMO_THINKING,  +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "plan",             ORB_MOSS_EMO_THINKING,  +0.50f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "route",            ORB_MOSS_EMO_THINKING,  +0.52f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "probably",         ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
+    { "because",          ORB_MOSS_EMO_THINKING,  +0.46f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "let me think",     ORB_MOSS_EMO_THINKING,  +0.90f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "thinking",         ORB_MOSS_EMO_THINKING,  +0.78f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
     { "hmm",              ORB_MOSS_EMO_THINKING,  +0.72f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_WORD   },
@@ -283,6 +379,8 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "晚安",             ORB_MOSS_EMO_SLEEPY,    +0.85f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "想睡觉",           ORB_MOSS_EMO_SLEEPY,    +0.85f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "早点睡",           ORB_MOSS_EMO_SLEEPY,    +0.78f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "早点休息",         ORB_MOSS_EMO_SLEEPY,    +0.66f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "早点休息",         ORB_MOSS_EMO_LOVE,      +0.42f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "睡着",             ORB_MOSS_EMO_SLEEPY,    +0.78f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "犯困",             ORB_MOSS_EMO_SLEEPY,    +0.80f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
     { "迷糊",             ORB_MOSS_EMO_SLEEPY,    +0.68f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
@@ -322,8 +420,16 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
     { "亲亲",             ORB_MOSS_EMO_LOVE,      +0.85f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "么么",             ORB_MOSS_EMO_LOVE,      +0.82f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "陪着你",           ORB_MOSS_EMO_LOVE,      +0.72f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
-    { "陪你",             ORB_MOSS_EMO_LOVE,      +0.48f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "陪你",             ORB_MOSS_EMO_LOVE,      +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "一直陪",           ORB_MOSS_EMO_LOVE,      +0.68f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    /* Everyday warm caring / companionship cues */
+    { "带伞",             ORB_MOSS_EMO_LOVE,      +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "添衣",             ORB_MOSS_EMO_LOVE,      +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "穿暖",             ORB_MOSS_EMO_LOVE,      +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "照顾好",           ORB_MOSS_EMO_LOVE,      +0.62f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "辛苦",             ORB_MOSS_EMO_LOVE,      +0.56f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "加油",             ORB_MOSS_EMO_LOVE,      +0.54f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
+    { "保重",             ORB_MOSS_EMO_LOVE,      +0.58f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "好温暖",           ORB_MOSS_EMO_LOVE,      +0.75f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "暖心",             ORB_MOSS_EMO_LOVE,      +0.72f, ORB_MOSS_RULE_BOT,  ORB_MOSS_MATCH_SUBSTR },
     { "心动",             ORB_MOSS_EMO_LOVE,      +0.78f, ORB_MOSS_RULE_BOTH, ORB_MOSS_MATCH_SUBSTR },
@@ -392,10 +498,9 @@ static bool ascii_icompare_at(const char *hay, const char *pat, size_t plen)
     return true;
 }
 
-static bool match_pattern(const char *text, const char *pat, orb_moss_match_mode_t mode)
+static bool match_pattern_n(const char *text, size_t tlen, const char *pat, orb_moss_match_mode_t mode)
 {
     if (!text || !pat || pat[0] == '\0') return false;
-    size_t tlen = strlen(text);
     size_t plen = strlen(pat);
     if (tlen < plen) return false;
 
@@ -410,26 +515,28 @@ static bool match_pattern(const char *text, const char *pat, orb_moss_match_mode
     return false;
 }
 
-static size_t count_utf8_nonspace_chars(const char *s)
+static size_t count_utf8_nonspace_chars_n(const char *s, size_t len)
 {
-    if (!s) return 0;
+    if (!s || len == 0) return 0;
     size_t count = 0;
-    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
-        if ((*p & 0xC0U) != 0x80U && !isspace(*p)) {
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if ((c & 0xC0U) != 0x80U && !isspace(c)) {
             count++;
         }
     }
     return count;
 }
 
-static float count_exclamation_boost(const char *s)
+static float count_exclamation_boost_n(const char *s, size_t len)
 {
-    if (!s) return 0.0f;
+    if (!s || len == 0) return 0.0f;
     int excl = 0;
-    for (size_t i = 0; s[i]; i++) {
+    for (size_t i = 0; i < len; i++) {
         if (s[i] == '!') {
             excl++;
-        } else if ((unsigned char)s[i] == 0xEF &&
+        } else if (i + 2 < len &&
+                   (unsigned char)s[i] == 0xEF &&
                    (unsigned char)s[i + 1] == 0xBC &&
                    (unsigned char)s[i + 2] == 0x81) {
             excl++;
@@ -441,6 +548,103 @@ static float count_exclamation_boost(const char *s)
     return 0.0f;
 }
 
+static size_t sentence_delim_len_at(const char *s, size_t len, size_t pos, bool include_comma)
+{
+    unsigned char c = (unsigned char)s[pos];
+    if (c == '!' || c == '?' || c == ';' || c == '\n') {
+        return 1;
+    }
+    if (c == '.') {
+        bool prev_d = (pos > 0 && isdigit((unsigned char)s[pos - 1]));
+        bool next_d = (pos + 1 < len && isdigit((unsigned char)s[pos + 1]));
+        if (!(prev_d && next_d)) return 1;
+    }
+    if (include_comma && c == ',') {
+        return 1;
+    }
+    if (pos + 2 < len) {
+        unsigned char c1 = (unsigned char)s[pos + 1];
+        unsigned char c2 = (unsigned char)s[pos + 2];
+        /* 。 (E3 80 82), ！ (EF BC 81), ？ (EF BC 9F), ； (EF BC 9B) */
+        if ((c == 0xE3 && c1 == 0x80 && c2 == 0x82) ||
+            (c == 0xEF && c1 == 0xBC && (c2 == 0x81 || c2 == 0x9F || c2 == 0x9B))) {
+            return 3;
+        }
+        /* ， (EF BC 8C) */
+        if (include_comma && c == 0xEF && c1 == 0xBC && c2 == 0x8C) {
+            return 3;
+        }
+    }
+    return 0;
+}
+
+/* Locate the latest active semantic clause inside `text` without heap or stack buffer copies. */
+static void extract_latest_clause(const char *text, size_t tlen,
+                                  const char **out_ptr, size_t *out_len)
+{
+    *out_ptr = text;
+    *out_len = tlen;
+    if (!text || tlen == 0) return;
+
+    size_t prev_s = 0, prev_e = 0;
+    size_t cur_s  = 0;
+    size_t i = 0;
+    int    sent_delims = 0;
+
+    while (i < tlen) {
+        size_t dlen = sentence_delim_len_at(text, tlen, i, false);
+        if (dlen > 0) {
+            i += dlen;
+            /* Consume contiguous ending punctuation (e.g. "？！", "...") into the same clause */
+            while (i < tlen) {
+                size_t d2 = sentence_delim_len_at(text, tlen, i, false);
+                if (d2 == 0) break;
+                i += d2;
+            }
+            if (count_utf8_nonspace_chars_n(text + cur_s, i - cur_s) >= 2U) {
+                prev_s = cur_s;
+                prev_e = i;
+                sent_delims++;
+            }
+            cur_s = i;
+        } else {
+            i++;
+        }
+    }
+
+    if (sent_delims > 0) {
+        size_t tail_len = tlen - cur_s;
+        if (count_utf8_nonspace_chars_n(text + cur_s, tail_len) >= 4U) {
+            *out_ptr = text + cur_s;
+            *out_len = tail_len;
+        } else if (prev_e > prev_s) {
+            *out_ptr = text + prev_s;
+            *out_len = prev_e - prev_s;
+        }
+        return;
+    }
+
+    /* For long comma-chained single sentences (>= 20 chars) without periods, focus on the
+     * trailing comma-clause if it carries >= 6 non-space chars so mid-sentence pivots land fast. */
+    if (count_utf8_nonspace_chars_n(text, tlen) >= 20U) {
+        size_t last_comma_end = 0;
+        for (size_t p = 0; p < tlen; ) {
+            size_t dlen = sentence_delim_len_at(text, tlen, p, true);
+            if (dlen > 0) {
+                p += dlen;
+                last_comma_end = p;
+            } else {
+                p++;
+            }
+        }
+        if (last_comma_end > 0 && last_comma_end < tlen &&
+            count_utf8_nonspace_chars_n(text + last_comma_end, tlen - last_comma_end) >= 6U) {
+            *out_ptr = text + last_comma_end;
+            *out_len = tlen - last_comma_end;
+        }
+    }
+}
+
 static float clamp01(float v)
 {
     if (v < 0.0f) return 0.0f;
@@ -448,8 +652,37 @@ static float clamp01(float v)
     return v;
 }
 
-void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
-                           orb_moss_emo_eval_t *out)
+static float compute_intensity(orb_moss_emotion_t emo, float best_score, float excl_boost)
+{
+    float intensity;
+    if (best_score >= EMO_STRONG_THRESHOLD) {
+        float norm = clamp01((best_score - EMO_STRONG_THRESHOLD) / 0.85f);
+        intensity = 0.62f + 0.30f * norm + excl_boost;
+        if (intensity < 0.60f) intensity = 0.60f;
+        if (intensity > 0.95f) intensity = 0.95f;
+        return intensity;
+    }
+
+    /* Everyday conversational semantic intensity bands */
+    float lo = 0.48f, hi = 0.68f;
+    if (emo == ORB_MOSS_EMO_THINKING) {
+        lo = 0.52f;
+        hi = 0.72f;
+    } else if (emo == ORB_MOSS_EMO_SAD) {
+        lo = 0.48f;
+        hi = 0.65f;
+    }
+    float norm = clamp01((best_score - EMO_TRIGGER_THRESHOLD) /
+                         (EMO_STRONG_THRESHOLD - EMO_TRIGGER_THRESHOLD));
+    intensity = lo + (hi - lo) * norm + 0.5f * excl_boost;
+    if (intensity < lo) intensity = lo;
+    if (intensity > hi) intensity = hi;
+    return intensity;
+}
+
+static void eval_emotion_core(const char *bot_text, const char *user_text,
+                              bool clause_mode, orb_moss_emotion_t prev_emo,
+                              uint32_t round_seq, orb_moss_emo_eval_t *out)
 {
     if (!out) return;
     out->emotion    = ORB_MOSS_EMO_NEUTRAL;
@@ -463,8 +696,21 @@ void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
         return;
     }
 
+    size_t full_len = strlen(bot_text);
+    size_t user_len = user_text ? strlen(user_text) : 0;
+    const char *primary_ptr = bot_text;
+    size_t      primary_len = full_len;
+    bool        is_subclause = false;
+
+    if (clause_mode) {
+        extract_latest_clause(bot_text, full_len, &primary_ptr, &primary_len);
+        is_subclause = (primary_ptr != bot_text || primary_len != full_len);
+    }
+
     float bot_scores[ORB_MOSS_EMO_COUNT]  = {0};
+    float full_scores[ORB_MOSS_EMO_COUNT] = {0};
     float user_scores[ORB_MOSS_EMO_COUNT] = {0};
+    bool  bot_negation_hit = false;
 
     size_t n_rules = sizeof(s_emo_rules) / sizeof(s_emo_rules[0]);
     for (size_t i = 0; i < n_rules; i++) {
@@ -475,15 +721,29 @@ void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
         }
 
         if (r->scope == ORB_MOSS_RULE_BOT || r->scope == ORB_MOSS_RULE_BOTH) {
-            if (match_pattern(bot_text, r->pattern, r->mode)) {
+            if (match_pattern_n(primary_ptr, primary_len, r->pattern, r->mode)) {
                 bot_scores[r->emotion] += r->weight;
+                if (r->weight < 0.0f) bot_negation_hit = true;
+            }
+            if (is_subclause && match_pattern_n(bot_text, full_len, r->pattern, r->mode)) {
+                full_scores[r->emotion] += r->weight;
+                if (r->weight < 0.0f) bot_negation_hit = true;
             }
         }
-        if ((r->scope == ORB_MOSS_RULE_USER || r->scope == ORB_MOSS_RULE_BOTH) &&
-            user_text && user_text[0] != '\0') {
-            if (match_pattern(user_text, r->pattern, r->mode)) {
+        if ((r->scope == ORB_MOSS_RULE_USER || r->scope == ORB_MOSS_RULE_BOTH) && user_len > 0) {
+            if (match_pattern_n(user_text, user_len, r->pattern, r->mode)) {
                 float scale = (r->scope == ORB_MOSS_RULE_BOTH) ? EMO_USER_BOTH_SCALE : 1.0f;
                 user_scores[r->emotion] += r->weight * scale;
+            }
+        }
+    }
+
+    /* Blend subtle full-reply tone (0.28x) when evaluating a sub-clause so context persists
+     * when the latest clause is plain, while allowing strong clause shifts to win cleanly. */
+    if (is_subclause) {
+        for (int e = 1; e < (int)ORB_MOSS_EMO_COUNT; e++) {
+            if (full_scores[e] > 0.0f) {
+                bot_scores[e] += full_scores[e] * 0.28f;
             }
         }
     }
@@ -496,32 +756,32 @@ void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
         }
     }
 
-    /* Very short backchannels (e.g. "嗯", "哦", "好") with no bot cue stay NEUTRAL */
-    size_t bot_chars = count_utf8_nonspace_chars(bot_text);
-    if (bot_chars <= EMO_SHORT_REPLY_MAX_CHARS && bot_raw_max < 0.30f) {
+    /* Very short backchannels (e.g. "嗯", "哦", "好的，", "那我再") stay NEUTRAL unless
+     * they carry an unambiguous strong emotion cue / emoji (>= 0.65). */
+    size_t bot_chars = count_utf8_nonspace_chars_n(bot_text, full_len);
+    if (bot_chars <= EMO_SHORT_REPLY_MAX_CHARS && bot_raw_max < 0.65f) {
         out->reason = "short_backchannel_keep_neutral";
         return;
     }
 
-    /* Apply user -> bot empathy context rules */
+    /* Apply user -> bot empathy context rules (guardrail: never happy when user sad/angry) */
     bool happy_suppressed = false;
     bool applied_user_ctx = false;
     bool bot_explicit_laugh =
-        match_pattern(bot_text, "哈哈", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern(bot_text, "嘿嘿", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern(bot_text, "嘻嘻", ORB_MOSS_MATCH_SUBSTR) ||
-        match_pattern(bot_text, "haha", ORB_MOSS_MATCH_WORD) ||
-        match_pattern(bot_text, "hahaha", ORB_MOSS_MATCH_WORD);
+        match_pattern_n(primary_ptr, primary_len, "哈哈", ORB_MOSS_MATCH_SUBSTR) ||
+        match_pattern_n(primary_ptr, primary_len, "嘿嘿", ORB_MOSS_MATCH_SUBSTR) ||
+        match_pattern_n(primary_ptr, primary_len, "嘻嘻", ORB_MOSS_MATCH_SUBSTR) ||
+        match_pattern_n(primary_ptr, primary_len, "haha", ORB_MOSS_MATCH_WORD) ||
+        match_pattern_n(primary_ptr, primary_len, "hahaha", ORB_MOSS_MATCH_WORD);
 
     size_t n_ctx = sizeof(s_ctx_rules) / sizeof(s_ctx_rules[0]);
     for (size_t i = 0; i < n_ctx; i++) {
         const emo_context_rule_t *c = &s_ctx_rules[i];
         if (user_scores[c->user_emo] >= c->user_min_score) {
             if (c->suppress_happy && !happy_suppressed && !bot_explicit_laugh) {
-                bot_scores[ORB_MOSS_EMO_HAPPY] -= 0.75f;
+                bot_scores[ORB_MOSS_EMO_HAPPY] -= 0.85f;
                 happy_suppressed = true;
             }
-            /* Only boost empathetic target if bot isn't already expressing an opposing strong mood */
             if (!(c->user_emo == ORB_MOSS_EMO_SAD && bot_explicit_laugh)) {
                 bot_scores[c->bot_target] += c->bot_bonus;
                 applied_user_ctx = true;
@@ -529,14 +789,19 @@ void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
         }
     }
 
-    /* Mild comforting cues ("加油", "会好的", "没事") align with LOVE when user is sad */
-    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.55f &&
-        (match_pattern(bot_text, "会好", ORB_MOSS_MATCH_SUBSTR) ||
-         match_pattern(bot_text, "加油", ORB_MOSS_MATCH_SUBSTR) ||
-         match_pattern(bot_text, "没事", ORB_MOSS_MATCH_SUBSTR) ||
-         match_pattern(bot_text, "better", ORB_MOSS_MATCH_WORD))) {
-        bot_scores[ORB_MOSS_EMO_LOVE] += 0.30f;
-        applied_user_ctx = true;
+    /* When user is distressed (sad), empathetic concern outranks everyday questioning ("怎么了？")
+     * unless bot explicitly says strong analytical cues ("让我想想"). */
+    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.55f && !bot_explicit_laugh) {
+        if (bot_scores[ORB_MOSS_EMO_THINKING] < 1.10f) {
+            bot_scores[ORB_MOSS_EMO_THINKING] *= 0.45f;
+        }
+        if (match_pattern_n(bot_text, full_len, "会好", ORB_MOSS_MATCH_SUBSTR) ||
+            match_pattern_n(bot_text, full_len, "加油", ORB_MOSS_MATCH_SUBSTR) ||
+            match_pattern_n(bot_text, full_len, "没事", ORB_MOSS_MATCH_SUBSTR) ||
+            match_pattern_n(bot_text, full_len, "better", ORB_MOSS_MATCH_WORD)) {
+            bot_scores[ORB_MOSS_EMO_LOVE] += 0.30f;
+            applied_user_ctx = true;
+        }
     }
 
     /* Select highest-scoring non-neutral emotion + runner-up */
@@ -558,41 +823,97 @@ void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
         }
     }
 
-    if (best_score < EMO_TRIGGER_THRESHOLD) {
-        out->reason = "below_threshold_keep_neutral";
+    if (best_score >= EMO_TRIGGER_THRESHOLD) {
+        /* Tie-breaking for incompatible strong emotions (keeps opposing cues calm) */
+        bool compatible_pair =
+            ((best_emo == ORB_MOSS_EMO_SAD && second_emo == ORB_MOSS_EMO_LOVE) ||
+             (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_SAD) ||
+             (best_emo == ORB_MOSS_EMO_HAPPY && second_emo == ORB_MOSS_EMO_LOVE) ||
+             (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_HAPPY) ||
+             (best_emo == ORB_MOSS_EMO_HAPPY && second_emo == ORB_MOSS_EMO_SURPRISED) ||
+             (best_emo == ORB_MOSS_EMO_SURPRISED && second_emo == ORB_MOSS_EMO_HAPPY) ||
+             (best_emo == ORB_MOSS_EMO_THINKING && second_emo == ORB_MOSS_EMO_HAPPY) ||
+             (best_emo == ORB_MOSS_EMO_HAPPY && second_emo == ORB_MOSS_EMO_THINKING) ||
+             (best_emo == ORB_MOSS_EMO_THINKING && second_emo == ORB_MOSS_EMO_SURPRISED) ||
+             (best_emo == ORB_MOSS_EMO_SURPRISED && second_emo == ORB_MOSS_EMO_THINKING) ||
+             (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_SLEEPY) ||
+             (best_emo == ORB_MOSS_EMO_SLEEPY && second_emo == ORB_MOSS_EMO_LOVE) ||
+             (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_SURPRISED) ||
+             (best_emo == ORB_MOSS_EMO_SURPRISED && second_emo == ORB_MOSS_EMO_LOVE));
+
+        if (second_score >= EMO_STRONG_THRESHOLD && !compatible_pair &&
+            (best_score - second_score) < EMO_AMBIGUITY_MARGIN) {
+            out->reason = "ambiguous_tie_keep_neutral";
+            return;
+        }
+
+        float excl_boost = count_exclamation_boost_n(primary_ptr, primary_len);
+        out->emotion    = best_emo;
+        out->intensity  = compute_intensity(best_emo, best_score, excl_boost);
+        out->confidence = best_score;
+        out->matched    = true;
+        if (is_subclause) {
+            out->reason = applied_user_ctx ? "clause_with_user_context" : "clause_semantic";
+        } else {
+            out->reason = applied_user_ctx ? "rule_with_user_context" :
+                          (best_score >= EMO_STRONG_THRESHOLD ? "rule_strong" : "rule_everyday");
+        }
         return;
     }
 
     /*
-     * Conservative tie-breaking: if two incompatible emotions are almost tied,
-     * prefer NEUTRAL over guessing. SAD + LOVE in comforting replies are compatible
-     * so we allow whichever edged ahead.
+     * Plain everyday statement fallback (clause / live conversation mode only):
+     * When a normal reply (>= 6 non-space chars, no explicit negation) has zero keyword cues,
+     * give a subtle lively conversational expression (gentle HAPPY 0.45 or focused THINKING 0.48),
+     * rotating against `prev_emo` so MOSS never freezes on a single static expression across turns.
      */
-    bool compatible_pair =
-        ((best_emo == ORB_MOSS_EMO_SAD && second_emo == ORB_MOSS_EMO_LOVE) ||
-         (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_SAD) ||
-         (best_emo == ORB_MOSS_EMO_HAPPY && second_emo == ORB_MOSS_EMO_LOVE) ||
-         (best_emo == ORB_MOSS_EMO_LOVE && second_emo == ORB_MOSS_EMO_HAPPY) ||
-         (best_emo == ORB_MOSS_EMO_HAPPY && second_emo == ORB_MOSS_EMO_SURPRISED) ||
-         (best_emo == ORB_MOSS_EMO_SURPRISED && second_emo == ORB_MOSS_EMO_HAPPY));
-
-    if (second_score >= EMO_TRIGGER_THRESHOLD && !compatible_pair &&
-        (best_score - second_score) < EMO_AMBIGUITY_MARGIN) {
-        out->reason = "ambiguous_tie_keep_neutral";
+    if (clause_mode && !bot_negation_hit && bot_chars >= EMO_PLAIN_MIN_CHARS) {
+        orb_moss_emotion_t pick;
+        float inten;
+        if (happy_suppressed) {
+            pick  = ORB_MOSS_EMO_THINKING;
+            inten = 0.48f;
+            out->reason = "plain_empathy_thinking";
+        } else if (prev_emo == ORB_MOSS_EMO_HAPPY) {
+            pick  = ORB_MOSS_EMO_THINKING;
+            inten = 0.48f;
+            out->reason = "plain_vary_thinking";
+        } else if (prev_emo == ORB_MOSS_EMO_THINKING) {
+            pick  = ORB_MOSS_EMO_HAPPY;
+            inten = 0.45f;
+            out->reason = "plain_vary_happy";
+        } else if ((round_seq & 1U) == 0U) {
+            pick  = ORB_MOSS_EMO_HAPPY;
+            inten = 0.45f;
+            out->reason = "plain_gentle_happy";
+        } else {
+            pick  = ORB_MOSS_EMO_THINKING;
+            inten = 0.48f;
+            out->reason = "plain_gentle_thinking";
+        }
+        out->emotion    = pick;
+        out->intensity  = inten;
+        out->confidence = 0.40f;
+        out->matched    = true;
         return;
     }
 
-    float excl_boost = count_exclamation_boost(bot_text);
-    float norm = clamp01((best_score - EMO_TRIGGER_THRESHOLD) / 0.85f);
-    float intensity = 0.50f + 0.35f * norm + excl_boost;
-    if (intensity < 0.45f) intensity = 0.45f;
-    if (intensity > 0.95f) intensity = 0.95f;
+    out->reason = bot_negation_hit ? "negation_keep_neutral" : "below_threshold_keep_neutral";
+}
 
-    out->emotion    = best_emo;
-    out->intensity  = intensity;
-    out->confidence = best_score;
-    out->matched    = true;
-    out->reason     = applied_user_ctx ? "rule_with_user_context" : "rule_bot_text";
+void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
+                           orb_moss_emo_eval_t *out)
+{
+    eval_emotion_core(bot_text, user_text, false, ORB_MOSS_EMO_NEUTRAL, 0U, out);
+}
+
+void orb_moss_emotion_eval_clause(const char *bot_text,
+                                  const char *user_text,
+                                  orb_moss_emotion_t prev_emo,
+                                  uint32_t round_seq,
+                                  orb_moss_emo_eval_t *out)
+{
+    eval_emotion_core(bot_text, user_text, true, prev_emo, round_seq, out);
 }
 
 const orb_moss_emo_rule_t *orb_moss_emotion_get_rules(size_t *out_count)

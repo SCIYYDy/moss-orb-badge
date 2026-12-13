@@ -43,7 +43,10 @@ static const char *TAG = "orb_moss_live";
 #define MOSS_WORKER_STACK_BYTES    6144U
 #define MOSS_WORKER_PRIO           6
 #define MOSS_WORKER_CORE           0
-#define MOSS_EMO_FALLBACK_DELAY_MS 600U
+#define MOSS_EMO_FALLBACK_DELAY_MS    220U
+#define MOSS_EMO_MIDTURN_INTERVAL_MS  1400U
+#define MOSS_EMO_MIDTURN_CHAR_DELTA   16U
+#define MOSS_EMO_INTENSITY_SHIFT_MIN  0.15f
 #define MOSS_ALIGN_PUSH_INTERVAL_MS 50U
 #define MOSS_ALIGN_LOG_INTERVAL_MS  500U
 #define MOSS_SUB_TEXT_CAP           512U
@@ -92,6 +95,10 @@ typedef struct {
     bool               fallback_pushed;
     orb_moss_emotion_t fallback_emotion;
     float              fallback_intensity;
+    uint64_t           last_fb_ms;
+    size_t             last_fb_chars;
+    uint32_t           last_fb_punct_count;
+    uint32_t           fallback_push_count;
     bool               bot_text_done;
     bool               interrupted;
 } moss_emo_round_t;
@@ -381,10 +388,11 @@ typedef struct {
     uint32_t rejected_anon_pending;
 
     /* Per-round emotion fallback & tool-call rate tracking (protected by cmd_mu) */
-    char             pending_user_text[192];
-    moss_emo_round_t emo_round;
-    uint32_t         emo_round_seq;
-    moss_emo_stats_t emo_stats;
+    char               pending_user_text[192];
+    moss_emo_round_t   emo_round;
+    uint32_t           emo_round_seq;
+    orb_moss_emotion_t last_applied_emo;
+    moss_emo_stats_t   emo_stats;
 
     /* Verification & telemetry stats (protected by cmd_mu) */
     orb_moss_live_stats_t stats;
@@ -1835,6 +1843,39 @@ static void log_settled_emo_round(const moss_emo_summary_t *r)
               r->kind[0] ? r->kind : "speech", src, emo, (double)inten);
 }
 
+static void count_text_chars_and_punct(const char *s, size_t *out_chars, uint32_t *out_punct)
+{
+    size_t chars = 0;
+    uint32_t punct = 0;
+    if (s) {
+        size_t len = strlen(s);
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = (unsigned char)s[i];
+            if ((c & 0xC0U) != 0x80U && c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+                chars++;
+            }
+            if (c == '!' || c == '?' || c == ';' || c == '\n') {
+                punct++;
+            } else if (c == '.') {
+                bool prev_d = (i > 0 && s[i - 1] >= '0' && s[i - 1] <= '9');
+                bool next_d = (i + 1 < len && s[i + 1] >= '0' && s[i + 1] <= '9');
+                if (!(prev_d && next_d)) punct++;
+            } else if (i + 2 < len &&
+                       ((c == 0xE3 && (unsigned char)s[i + 1] == 0x80 &&
+                         (unsigned char)s[i + 2] == 0x82) ||
+                        (c == 0xEF && (unsigned char)s[i + 1] == 0xBC &&
+                         ((unsigned char)s[i + 2] == 0x81 ||
+                          (unsigned char)s[i + 2] == 0x9F ||
+                          (unsigned char)s[i + 2] == 0x9B)))) {
+                /* UTF-8: 。 ！ ？ ； */
+                punct++;
+            }
+        }
+    }
+    if (out_chars) *out_chars = chars;
+    if (out_punct) *out_punct = punct;
+}
+
 static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
 {
     if (!ensure_scratch()) return;
@@ -1845,18 +1886,44 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
     uint32_t gen  = 0;
     uint32_t cgen = get_conn_gen();
     bool due = false;
+    orb_moss_emotion_t prev_emo = ORB_MOSS_EMO_NEUTRAL;
+    size_t cur_chars = 0;
+    uint32_t cur_punct = 0;
 
     lock_cmd();
     moss_emo_round_t *r = &s_ml.emo_round;
-    if (r->active && !r->tool_called && !r->fallback_pushed &&
-        !r->interrupted && r->has_first_text &&
-        now_ms >= r->first_text_ms &&
-        (now_ms - r->first_text_ms) >= MOSS_EMO_FALLBACK_DELAY_MS) {
-        if (!r->fallback_eval_done || is_final_recheck) {
-            r->fallback_eval_done = true;
-            due  = true;
-            seq  = r->seq;
-            gen  = s_ml.active_gen;
+    if (r->active && !r->tool_called && !r->interrupted && r->has_first_text &&
+        now_ms >= r->first_text_ms) {
+        count_text_chars_and_punct(r->bot_text, &cur_chars, &cur_punct);
+        if (!r->fallback_eval_done) {
+            if ((now_ms - r->first_text_ms) >= MOSS_EMO_FALLBACK_DELAY_MS) {
+                due = true;
+            }
+        } else if (is_final_recheck) {
+            if (!r->fallback_pushed ||
+                ((cur_punct > r->last_fb_punct_count || cur_chars >= r->last_fb_chars + 8U) &&
+                 now_ms >= r->last_fb_ms && (now_ms - r->last_fb_ms) >= 600U)) {
+                due = true;
+            }
+        } else {
+            /* Mid-turn dynamic re-evaluation: after >= 1400 ms since last fallback eval,
+             * re-score whenever text crosses a new sentence boundary or grows >= 16 UTF-8 chars. */
+            if (now_ms >= r->last_fb_ms &&
+                (now_ms - r->last_fb_ms) >= MOSS_EMO_MIDTURN_INTERVAL_MS &&
+                (cur_punct > r->last_fb_punct_count ||
+                 cur_chars >= r->last_fb_chars + MOSS_EMO_MIDTURN_CHAR_DELTA)) {
+                due = true;
+            }
+        }
+
+        if (due) {
+            r->fallback_eval_done  = true;
+            r->last_fb_ms          = now_ms;
+            r->last_fb_chars       = cur_chars;
+            r->last_fb_punct_count = cur_punct;
+            seq      = r->seq;
+            gen      = s_ml.active_gen;
+            prev_emo = r->fallback_pushed ? r->fallback_emotion : s_ml.last_applied_emo;
             snprintf(sc->fb_bot_copy, sizeof(sc->fb_bot_copy), "%s", r->bot_text);
             snprintf(sc->fb_user_copy, sizeof(sc->fb_user_copy), "%s", r->user_text);
             snprintf(sc->fb_run_copy, sizeof(sc->fb_run_copy), "%s", r->run_id);
@@ -1871,42 +1938,68 @@ static void run_emotion_fallback_if_due(uint64_t now_ms, bool is_final_recheck)
         return;
     }
 
-    /* Evaluate emotion rules strictly on the RAW original text (emojis preserved!) */
-    orb_moss_emotion_eval(sc->fb_bot_copy, sc->fb_user_copy, &sc->fb_eval);
+    /* Evaluate clause-aware semantic rules strictly on RAW text (emojis preserved!) */
+    orb_moss_emotion_eval_clause(sc->fb_bot_copy, sc->fb_user_copy,
+                                 prev_emo, seq, &sc->fb_eval);
 
     bool push = false;
     orb_moss_emotion_t push_emo = ORB_MOSS_EMO_NEUTRAL;
-    float push_int = 0.0f;
+    float push_int = 0.50f;
+    uint32_t fb_idx = 0;
     uint32_t cgen_now = get_conn_gen();
     lock_cmd();
     if (s_ml.emo_round.active && s_ml.emo_round.seq == seq &&
         cgen_now == cgen &&
-        !s_ml.emo_round.tool_called && !s_ml.emo_round.fallback_pushed &&
-        !s_ml.emo_round.interrupted) {
+        !s_ml.emo_round.tool_called && !s_ml.emo_round.interrupted) {
         if (sc->fb_eval.matched && sc->fb_eval.emotion != ORB_MOSS_EMO_NEUTRAL) {
+            bool first_push = !s_ml.emo_round.fallback_pushed;
+            bool emo_changed = (sc->fb_eval.emotion != s_ml.emo_round.fallback_emotion);
+            bool int_shifted = (fabsf(sc->fb_eval.intensity - s_ml.emo_round.fallback_intensity) >=
+                                MOSS_EMO_INTENSITY_SHIFT_MIN);
+            if (first_push || emo_changed || int_shifted) {
+                s_ml.emo_round.fallback_pushed    = true;
+                s_ml.emo_round.fallback_emotion   = sc->fb_eval.emotion;
+                s_ml.emo_round.fallback_intensity = sc->fb_eval.intensity;
+                s_ml.emo_round.fallback_push_count++;
+                s_ml.last_applied_emo             = sc->fb_eval.emotion;
+                snprintf(s_ml.stats.last_emotion, sizeof(s_ml.stats.last_emotion),
+                         "%s", orb_moss_emotion_to_str(sc->fb_eval.emotion));
+                s_ml.stats.last_intensity = sc->fb_eval.intensity;
+                push     = true;
+                push_emo = sc->fb_eval.emotion;
+                push_int = sc->fb_eval.intensity;
+                fb_idx   = s_ml.emo_round.fallback_push_count;
+            }
+        } else if (strcmp(sc->fb_eval.reason, "short_backchannel_keep_neutral") != 0 &&
+                   cur_chars >= 6U && prev_emo != ORB_MOSS_EMO_NEUTRAL) {
+            /* Non-backchannel reply resolved to NEUTRAL (e.g. explicit negation):
+             * release previous expression smoothly instead of locking stale face across turns. */
             s_ml.emo_round.fallback_pushed    = true;
-            s_ml.emo_round.fallback_emotion   = sc->fb_eval.emotion;
-            s_ml.emo_round.fallback_intensity = sc->fb_eval.intensity;
-            snprintf(s_ml.stats.last_emotion, sizeof(s_ml.stats.last_emotion),
-                     "%s", orb_moss_emotion_to_str(sc->fb_eval.emotion));
-            s_ml.stats.last_intensity = sc->fb_eval.intensity;
+            s_ml.emo_round.fallback_emotion   = ORB_MOSS_EMO_NEUTRAL;
+            s_ml.emo_round.fallback_intensity = 0.50f;
+            s_ml.emo_round.fallback_push_count++;
+            s_ml.last_applied_emo             = ORB_MOSS_EMO_NEUTRAL;
+            snprintf(s_ml.stats.last_emotion, sizeof(s_ml.stats.last_emotion), "neutral");
+            s_ml.stats.last_intensity = 0.50f;
             push     = true;
-            push_emo = sc->fb_eval.emotion;
-            push_int = sc->fb_eval.intensity;
+            push_emo = ORB_MOSS_EMO_NEUTRAL;
+            push_int = 0.50f;
+            fb_idx   = s_ml.emo_round.fallback_push_count;
         }
     }
     unlock_cmd();
 
     if (push) {
-        MOSS_LOGI("t=+%ums emo_fallback #%u run=%.12s turn=%s kind=%s -> %s(%.2f) score=%.2f reason=%s",
-                  session_rel_ms(), (unsigned)seq, sc->fb_run_copy, sc->fb_turn_copy, sc->fb_kind_copy,
+        MOSS_LOGI("t=+%ums emo_fallback #%u[%u] run=%.12s turn=%s kind=%s -> %s(%.2f) score=%.2f reason=%s",
+                  session_rel_ms(), (unsigned)seq, (unsigned)fb_idx,
+                  sc->fb_run_copy, sc->fb_turn_copy, sc->fb_kind_copy,
                   orb_moss_emotion_to_str(push_emo), (double)push_int,
                   (double)sc->fb_eval.confidence, sc->fb_eval.reason);
         post_ui_emotion(gen, cgen, seq, MOSS_EMO_SRC_FALLBACK, push_emo, push_int);
-    } else if (!is_final_recheck) {
-        MOSS_LOGI("t=+%ums emo_fallback #%u run=%.12s turn=%s kind=%s -> 保持(neutral) reason=%s",
+    } else if (!is_final_recheck && fb_idx == 0) {
+        MOSS_LOGI("t=+%ums emo_fallback #%u run=%.12s turn=%s kind=%s -> 保持(%s) reason=%s",
                   session_rel_ms(), (unsigned)seq, sc->fb_run_copy, sc->fb_turn_copy,
-                  sc->fb_kind_copy, sc->fb_eval.reason);
+                  sc->fb_kind_copy, orb_moss_emotion_to_str(prev_emo), sc->fb_eval.reason);
     }
     unlock_fb();
 }
@@ -2577,7 +2670,7 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
         snprintf(s_ml.emo_round.bot_text, sizeof(s_ml.emo_round.bot_text), "%s", text);
         if (is_final) {
             s_ml.emo_round.bot_text_done = true;
-            if (!s_ml.emo_round.tool_called && !s_ml.emo_round.fallback_pushed &&
+            if (!s_ml.emo_round.tool_called &&
                 !s_ml.emo_round.interrupted && s_ml.emo_round.fallback_eval_done) {
                 try_final_fallback = true;
             }
@@ -2700,6 +2793,11 @@ static void on_live_transcript_ex(svc_live_role_t role, const char *text,
     }
 
     if (push_thinking) {
+        lock_cmd();
+        if (!s_ml.emo_round.active || !s_ml.emo_round.tool_called) {
+            s_ml.last_applied_emo = ORB_MOSS_EMO_THINKING;
+        }
+        unlock_cmd();
         post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_THINKING);
     }
 }
@@ -2730,6 +2828,7 @@ static void on_live_emotion(svc_live_emotion_t emo, const char *emo_str,
     s_ml.emo_round.tool_called    = true;
     s_ml.emo_round.tool_emotion   = ui_emo;
     s_ml.emo_round.tool_intensity = intensity;
+    s_ml.last_applied_emo         = ui_emo;
     round_seq = s_ml.emo_round.seq;
     unlock_cmd();
 
@@ -2938,6 +3037,11 @@ static void on_live_input_completed(const char *turn_id, const char *outcome,
         post_ui_user_speaking(s_ml.active_gen, cgen, false);
     }
     if (push_think) {
+        lock_cmd();
+        if (!s_ml.emo_round.active || !s_ml.emo_round.tool_called) {
+            s_ml.last_applied_emo = ORB_MOSS_EMO_THINKING;
+        }
+        unlock_cmd();
         post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_THINKING);
     } else if (push_listen) {
         post_ui_state(s_ml.active_gen, cgen, ORB_MOSS_STATE_LISTENING);
@@ -3254,7 +3358,8 @@ static void worker_stop_session(uint32_t ui_gen, bool push_idle)
     had_last = settle_emo_round_locked(&last_round);
     est = s_ml.emo_stats;
     memset(&s_ml.emo_stats, 0, sizeof(s_ml.emo_stats));
-    s_ml.emo_round_seq = 0;
+    s_ml.emo_round_seq    = 0;
+    s_ml.last_applied_emo = ORB_MOSS_EMO_NEUTRAL;
     moss_reset_rejection_state_locked();
     s_ml.pending_user_text[0] = '\0';
     s_ml.stats.session_active = false;

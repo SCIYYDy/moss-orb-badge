@@ -321,15 +321,15 @@ static bool render_mixed_frame(int16_t *out_320)
 
     /*
      * Stage 4 two-tier playback ducking: independently combine Tier-1 local pre-duck
-     * (-8.0 dB / 0.40x) and Tier-2 server duck (-14.0 dB / 0.20x) via fminf() without
+     * (-10.0 dB / 0.316x) and Tier-2 server duck (-14.0 dB / 0.20x) via fminf() without
      * lock contention between Core 1 audio and Core 0 network threads.
-     *   - Downward slope: 0.00125/sample -> 1.0->0.40 in 30 ms, 1.0->0.20 in 40 ms
-     *   - Upward slope:   0.60/2880/sample -> 0.40->1.0 in 180 ms
+     *   - Downward slope: (1-0.3162)/480/sample -> 1.0->0.3162 in 30 ms, 1.0->0.20 in 35 ms
+     *   - Upward slope:   (1-0.3162)/2880/sample -> 0.3162->1.0 in 180 ms
      */
     float g_loc = atomic_load_explicit(&s_local_preduck_gain, memory_order_relaxed);
     float g_srv = atomic_load_explicit(&s_server_duck_gain, memory_order_relaxed);
     float duck_target = (g_loc < g_srv) ? g_loc : g_srv;
-    static const float k_duck_down_step = (1.0f - ORB_PREDUCK_LOCAL_GAIN) / 480.0f;  /* 30 ms to -8 dB */
+    static const float k_duck_down_step = (1.0f - ORB_PREDUCK_LOCAL_GAIN) / 480.0f;  /* 30 ms to -10 dB */
     static const float k_duck_up_step   = (1.0f - ORB_PREDUCK_LOCAL_GAIN) / 2880.0f; /* 180 ms restore */
 
     bool allow_stream = !s_jbuf.buffering;
@@ -1008,7 +1008,7 @@ static void deliver_mic_frame_20ms(int16_t *pcm_320, bool vad_speech,
         if ((uint16_t)a > pre_pk) pre_pk = (uint16_t)a;
     }
 
-    /* Stage 5: Statement-level 360 ms hold constant-gain (+13.5 dB) leveler + -1 dBFS C1 soft limiter */
+    /* Stage 5: Statement-level 360 ms hold constant-gain (+15.0 dB) leveler + -1 dBFS C1 soft limiter */
     uint32_t limited = 0U;
     orb_uplink_dsp_process_frame_ex(&s_uplink_dsp, pcm_320, ORB_AUDIO_FRAME_SAMPLES,
                                     dtd_near_active, &limited);
@@ -1231,7 +1231,7 @@ static __attribute__((noinline)) void aec_direct_feed_loop(void)
             atomic_fetch_add_explicit(&s_stat_dtd_trig, dtd_delta, memory_order_relaxed);
         }
 
-        /* Stage 4: Tier-1 local coherent pre-duck (-8.0 dB / 0.40x) */
+        /* Stage 4: Tier-1 local coherent pre-duck (-10.0 dB / 0.316x) */
         bool pd_trig = false;
         bool pd_false = false;
         taskENTER_CRITICAL(&s_duck_spinlock);

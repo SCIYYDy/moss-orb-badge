@@ -33,12 +33,14 @@ static uint64_t s_now_ms = 1000;
 static int      s_emo_push_count = 0;
 static orb_moss_emotion_t s_last_pushed_emo = ORB_MOSS_EMO_NEUTRAL;
 static float              s_last_pushed_int = 0.0f;
+static orb_moss_state_t   s_last_pushed_state = ORB_MOSS_STATE_IDLE;
 
 static void reset_spies(void)
 {
-    s_emo_push_count  = 0;
-    s_last_pushed_emo = ORB_MOSS_EMO_NEUTRAL;
-    s_last_pushed_int = 0.0f;
+    s_emo_push_count    = 0;
+    s_last_pushed_emo   = ORB_MOSS_EMO_NEUTRAL;
+    s_last_pushed_int   = 0.0f;
+    s_last_pushed_state = ORB_MOSS_STATE_IDLE;
 }
 
 orb_moss_emotion_t orb_moss_emotion_from_str(const char *name)
@@ -68,7 +70,7 @@ const char *orb_moss_emotion_to_str(orb_moss_emotion_t emotion)
     }
 }
 
-void orb_moss_push_state(orb_moss_state_t state) { (void)state; }
+void orb_moss_push_state(orb_moss_state_t state) { s_last_pushed_state = state; }
 void orb_moss_push_user_text(const char *text, bool is_final) { (void)text; (void)is_final; }
 void orb_moss_push_bot_text(const char *text, bool is_final) { (void)text; (void)is_final; }
 void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progressive)
@@ -275,7 +277,7 @@ static const emo_sample_t s_samples[] = {
         "probe",
         "",
         "王威Sherry ESP32-S3原品版，预计周五到货，到货后我第一时间焊接调试麦克风和功放。",
-        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+        ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_NEUTRAL, false
     },
     {
         "probe",
@@ -287,13 +289,13 @@ static const emo_sample_t s_samples[] = {
         "probe",
         "",
         "没问题，下周一中午前提交仓库，咱们下周三再碰一次联调。",
-        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+        ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false
     },
     {
         "probe",
         "",
         "好的，今天下午就把证书链核对清楚，没别的问题就先散会吧。",
-        ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false
+        ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false
     },
     {
         "probe",
@@ -355,10 +357,18 @@ static const emo_sample_t s_samples[] = {
     { "custom", "", "摸摸头，我会一直陪着你的，好暖心。💕", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
     { "custom", "", "贴贴比心，今天也要超级爱你哦！", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
 
-    /* NEUTRAL & Conservative Guards (10) */
-    { "custom", "今天星期几？", "今天是星期四，天气晴朗，气温二十度。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
-    { "custom", "帮我设个闹钟", "好的，已经帮你记下来了！", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
-    { "custom", "", "你想听什么风格的音乐？", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
+    /* Everyday Semantic & Conversational Tone Samples (Weather, Routing, Q&A, Care, Apology) */
+    { "everyday", "今天星期几？", "今天是星期四，天气晴朗，气温二十度。", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "帮我设个闹钟", "好的，已经帮你记下来了！", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "", "你好呀，欢迎回来，今天有什么我可以帮您的？", ORB_MOSS_EMO_HAPPY, ORB_MOSS_EMO_THINKING, false },
+    { "everyday", "", "你想听什么风格的音乐？", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "去机场怎么走？", "我帮您规划一下路线，首先坐地铁二号线，大概需要四十分钟时间。", ORB_MOSS_EMO_THINKING, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "深圳下午会下雨吗？", "提醒一下，下午有雷阵雨降温，大风挺大的，出门注意安全。", ORB_MOSS_EMO_SURPRISED, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "帮我查一下内部工单", "不好意思，我暂时查不到这条记录，没办法直接修改。", ORB_MOSS_EMO_SAD, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "今天降温了", "记得出门带伞，多添衣穿暖，照顾好自己呀。", ORB_MOSS_EMO_LOVE, ORB_MOSS_EMO_COUNT, false },
+    { "everyday", "我加班刚回家", "辛苦啦，早点休息吧，好好睡一觉。", ORB_MOSS_EMO_SLEEPY, ORB_MOSS_EMO_LOVE, false },
+
+    /* NEUTRAL & Conservative Negation / Backchannel Guards */
     { "custom", "", "我不喜欢吃香菜，但也没关系。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
     { "custom", "", "我一点都不困，也不生气。", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
     { "custom", "", "The ambassador wore a glove made of wool.", ORB_MOSS_EMO_NEUTRAL, ORB_MOSS_EMO_COUNT, false },
@@ -457,22 +467,22 @@ static void test_rule_table_metadata(void)
 
 static void test_live_state_machine_injected_events(void)
 {
-    printf("=== Testing orb_moss_live.c 600ms Fallback & Override State Machine ===\n");
+    printf("=== Testing orb_moss_live.c 220ms Fallback & Override State Machine ===\n");
     s_now_ms = 1000;
     orb_moss_live_test_reset();
     reset_spies();
 
-    /* Round 1: Model omits set_emotion -> 600ms fallback pushes SAD/LOVE, then late tool overrides to SURPRISED */
+    /* Round 1: Model omits set_emotion -> 220ms fallback pushes SAD/LOVE, then late tool overrides to SURPRISED */
     orb_moss_live_test_inject_audio_started("run-1", "1", "speech");
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "我好难过，手机摔碎了", true);
     s_now_ms = 1200;
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "别难过啦，", false);
-    orb_moss_live_test_tick(1799); /* 599 ms since first text -> MUST NOT fire */
+    orb_moss_live_test_tick(1419); /* 219 ms since first text -> MUST NOT fire */
     CHECK(s_emo_push_count == 0);
 
-    s_now_ms = 1800; /* exactly 600 ms */
+    s_now_ms = 1420; /* exactly 220 ms */
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "别难过啦，抱抱你，会好起来的！", false);
-    orb_moss_live_test_tick(1800);
+    orb_moss_live_test_tick(1420);
     CHECK(s_emo_push_count == 1);
     CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE || s_last_pushed_emo == ORB_MOSS_EMO_SAD);
     CHECK(s_last_pushed_emo != ORB_MOSS_EMO_HAPPY);
@@ -484,7 +494,7 @@ static void test_live_state_machine_injected_events(void)
     CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
     CHECK(fabsf(s_last_pushed_int - 0.85f) < 1e-3f);
 
-    /* Round 2: Model calls set_emotion normally BEFORE 600ms -> fallback must NOT fire */
+    /* Round 2: Model calls set_emotion normally BEFORE 220ms -> fallback must NOT fire */
     reset_spies();
     s_now_ms = 3000;
     orb_moss_live_test_inject_audio_started("run-2", "2", "speech");
@@ -497,39 +507,39 @@ static void test_live_state_machine_injected_events(void)
     orb_moss_live_test_tick(4200);
     CHECK(s_emo_push_count == 1); /* Unchanged */
 
-    /* Round 3: Backchannel "嗯" without set_emotion -> 保持 (no emotion push at >=600ms) */
+    /* Round 3: Backchannel "嗯" without set_emotion -> 保持 (no emotion push at >=220ms) */
     reset_spies();
     s_now_ms = 5000;
     orb_moss_live_test_inject_audio_started("run-3", "3", "backchannel");
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "今天有点累。", true);
     s_now_ms = 5200;
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "嗯", true);
-    s_now_ms = 6000;
-    orb_moss_live_test_tick(6000);
+    s_now_ms = 5600;
+    orb_moss_live_test_tick(5600);
     CHECK(s_emo_push_count == 0); /* Kept previous face emotion! */
 
-    /* Round 4: Model omits set_emotion completely -> fallback triggers and settles as fallback */
+    /* Round 4: Model omits set_emotion completely -> partial "好的，" waits, final triggers SLEEPY */
     reset_spies();
     s_now_ms = 7000;
     orb_moss_live_test_inject_audio_started("run-4", "4", "speech");
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "好晚了，明天早起", true);
     s_now_ms = 7200;
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "好的，", false);
-    s_now_ms = 7800;
-    orb_moss_live_test_tick(7800); /* Partial "好的，" -> 保持 so far */
+    s_now_ms = 7500;
+    orb_moss_live_test_tick(7500); /* 3-char partial "好的，" -> backchannel keep so far */
     CHECK(s_emo_push_count == 0);
     s_now_ms = 8200;
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "好的，哈欠…我也困了，晚安好梦", true);
     CHECK(s_emo_push_count == 1); /* Caught at final text! */
     CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SLEEPY);
 
-    /* Round 5: Barge-in before 600ms -> no fallback pushed, settles as 保持 */
+    /* Round 5: Barge-in before 220ms -> no fallback pushed, settles as 保持 */
     reset_spies();
     s_now_ms = 9000;
     orb_moss_live_test_inject_audio_started("run-5", "5", "speech");
     s_now_ms = 9200;
     orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "那我再哈哈", false);
-    s_now_ms = 9500;
+    s_now_ms = 9350; /* 150 ms < 220 ms */
     orb_moss_live_test_inject_audio_stop("run-5", "5");
     orb_moss_live_test_inject_interrupted("run-5", "5", "那我再");
     s_now_ms = 10200;
@@ -546,6 +556,98 @@ static void test_live_state_machine_injected_events(void)
     CHECK(overridden == 1); /* Round 1 */
 
     printf("[PASS] test_live_state_machine_injected_events\n");
+}
+
+static void test_midturn_clause_switching_and_anti_stiff(void)
+{
+    printf("=== Testing Mid-Turn Clause Switching, Plain-Reply Liveliness & Anti-Stiff Variety ===\n");
+    s_now_ms = 1000;
+    orb_moss_live_test_reset();
+    reset_spies();
+
+    /* 1. User final transcript pushes THINKING state */
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_USER, "今天天气怎么样？", true);
+    CHECK(s_last_pushed_state == ORB_MOSS_STATE_THINKING);
+
+    /* 2. Long multi-clause reply: Clause 1 (sunny -> HAPPY) -> Clause 2 (storm alert -> SURPRISED) ->
+     *    Clause 3 (caring coat/umbrella -> LOVE), all within ONE single round! */
+    s_now_ms = 2000;
+    orb_moss_live_test_inject_audio_started("run-mid-1", "10", "speech");
+    s_now_ms = 2100;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "今天上午天气晴朗舒服。", false);
+    s_now_ms = 2320; /* +220 ms -> Clause 1 fires HAPPY */
+    orb_moss_live_test_tick(2320);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_HAPPY);
+
+    /* Too soon (< 1400 ms after 2320) -> MUST NOT thrash */
+    s_now_ms = 3200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT,
+        "今天上午天气晴朗舒服。不过下午可能会突然下暴雨，出门注意安全！", false);
+    orb_moss_live_test_tick(3200);
+    CHECK(s_emo_push_count == 1);
+
+    /* >= 1400 ms after 2320 (at 3750 ms) with new sentence punctuation -> dynamically switches to SURPRISED */
+    s_now_ms = 3750;
+    orb_moss_live_test_tick(3750);
+    CHECK(s_emo_push_count == 2);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_SURPRISED);
+
+    /* >= 1400 ms after 3750 (at 5200 ms) with Clause 3 -> dynamically switches to LOVE */
+    s_now_ms = 5200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT,
+        "今天上午天气晴朗舒服。不过下午可能会突然下暴雨，出门注意安全！记得带伞添衣穿暖，照顾好自己呀。", true);
+    orb_moss_live_test_tick(5200);
+    CHECK(s_emo_push_count == 3);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+
+    /* 3. Plain factual replies across 3 consecutive turns MUST NOT lock on one static face */
+    orb_moss_emo_eval_t ev1, ev2, ev3;
+    const char *plain = "音频固定用十六千赫兹单声道十六位小端PCM。";
+    orb_moss_emotion_eval_clause(plain, "", ORB_MOSS_EMO_NEUTRAL, 2, &ev1);
+    CHECK(ev1.matched && (ev1.emotion == ORB_MOSS_EMO_HAPPY || ev1.emotion == ORB_MOSS_EMO_THINKING));
+    orb_moss_emotion_eval_clause(plain, "", ev1.emotion, 3, &ev2);
+    CHECK(ev2.matched && ev2.emotion != ev1.emotion); /* Alternates cleanly! */
+    orb_moss_emotion_eval_clause(plain, "", ev2.emotion, 4, &ev3);
+    CHECK(ev3.matched && ev3.emotion != ev2.emotion);
+
+    /* Empathy guardrail on plain reply: when user is sad, NEVER pick HAPPY */
+    orb_moss_emo_eval_t ev_empathy;
+    orb_moss_emotion_eval_clause("事情已经登记在清单里面了。", "我今天好难过", ORB_MOSS_EMO_THINKING, 5, &ev_empathy);
+    CHECK(ev_empathy.emotion != ORB_MOSS_EMO_HAPPY);
+
+    /* 4. Non-backchannel negation releases stale ANGRY expression to NEUTRAL instead of freezing */
+    reset_spies();
+    s_now_ms = 7000;
+    orb_moss_live_test_inject_audio_started("run-mid-2", "11", "speech");
+    s_now_ms = 7100;
+    orb_moss_live_test_inject_emotion("angry", 0.85f);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_ANGRY);
+    /* Next round: explicit negation -> should release to NEUTRAL */
+    reset_spies();
+    s_now_ms = 9000;
+    orb_moss_live_test_inject_audio_started("run-mid-3", "12", "speech");
+    s_now_ms = 9100;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "我一点都不困，也不生气。", true);
+    s_now_ms = 9350;
+    orb_moss_live_test_tick(9350);
+    CHECK(s_emo_push_count == 1);
+    CHECK(s_last_pushed_emo == ORB_MOSS_EMO_NEUTRAL);
+
+    /* 5. Once TOOL emotion arrives mid-turn, further clause changes MUST NOT override TOOL */
+    reset_spies();
+    s_now_ms = 11000;
+    orb_moss_live_test_inject_audio_started("run-mid-4", "13", "speech");
+    s_now_ms = 11100;
+    orb_moss_live_test_inject_emotion("love", 0.90f);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+    s_now_ms = 11200;
+    orb_moss_live_test_inject_transcript(SVC_LIVE_ROLE_BOT, "下午有暴雨注意安全！", false);
+    s_now_ms = 13000;
+    orb_moss_live_test_tick(13000);
+    CHECK(s_emo_push_count == 1 && s_last_pushed_emo == ORB_MOSS_EMO_LOVE);
+
+    printf("[PASS] test_midturn_clause_switching_and_anti_stiff\n");
 }
 
 static void test_lvgl_emotion_consumer_priority_race(void)
@@ -567,13 +669,13 @@ static void test_lvgl_emotion_consumer_priority_race(void)
     s_defer_async = true;
     clear_deferred_async();
 
-    /* 1. Worker fires 600ms FALLBACK (enqueued at index 0) */
-    s_now_ms = 1800;
-    orb_moss_live_test_tick(1800);
+    /* 1. Worker fires 220ms FALLBACK (enqueued at index 0) */
+    s_now_ms = 1420;
+    orb_moss_live_test_tick(1420);
     CHECK(s_async_q_count == 1);
 
     /* 2. RX thread receives late set_emotion TOOL for same round (enqueued at index 1) */
-    s_now_ms = 1805;
+    s_now_ms = 1425;
     orb_moss_live_test_inject_emotion("surprised", 0.90f);
     CHECK(s_async_q_count == 2);
 
@@ -667,6 +769,7 @@ int main(void)
     test_rule_table_metadata();
     run_accuracy_suite();
     test_live_state_machine_injected_events();
+    test_midturn_clause_switching_and_anti_stiff();
     test_lvgl_emotion_consumer_priority_race();
     test_subtitle_emoji_filter_and_raw_emotion_preservation();
     printf("ALL MOSS EMOTION TESTS PASSED\n");

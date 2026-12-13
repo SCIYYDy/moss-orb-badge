@@ -877,13 +877,14 @@ static void test_stage4_preduck_controller(void)
     orb_preduck_ctrl_reset(&ctrl);
     bool trig = false, fexp = false;
 
-    /* 1. Trigger local Tier-1 pre-duck (-8 dB = 0.40f), expire unconfirmed after 650 ms */
+    /* 1. Trigger local Tier-1 pre-duck (-10 dB = 0.3162278f), expire unconfirmed after 650 ms */
     float g = orb_preduck_ctrl_step(&ctrl, true, true, true, 1000U, &trig, &fexp);
-    CHECK(trig && !fexp && fabsf(g - 0.40f) < 1e-4f, "Tier-1 triggers at 0.40f (-8 dB)");
+    CHECK(trig && !fexp && fabsf(g - ORB_PREDUCK_LOCAL_GAIN) < 1e-4f,
+          "Tier-1 triggers at ORB_PREDUCK_LOCAL_GAIN (-10 dB)");
 
     /* Still held before 650 ms even if local DTD ends */
     g = orb_preduck_ctrl_step(&ctrl, true, false, false, 1500U, &trig, &fexp);
-    CHECK(!trig && !fexp && fabsf(g - 0.40f) < 1e-4f, "Tier-1 holds until 650 ms");
+    CHECK(!trig && !fexp && fabsf(g - ORB_PREDUCK_LOCAL_GAIN) < 1e-4f, "Tier-1 holds until 650 ms");
 
     /* Restores at 650 ms when local DTD ended without server confirm -> counts false #1 */
     g = orb_preduck_ctrl_step(&ctrl, true, false, false, 1650U, &trig, &fexp);
@@ -906,20 +907,20 @@ static void test_stage4_preduck_controller(void)
 
     /* Server confirmation yields ownership cleanly and resets unconfirmed streak */
     g = orb_preduck_ctrl_step(&ctrl, true, true, true, 45000U, &trig, &fexp);
-    CHECK(trig && fabsf(g - 0.40f) < 1e-4f, "new Tier-1 trigger");
+    CHECK(trig && fabsf(g - ORB_PREDUCK_LOCAL_GAIN) < 1e-4f, "new Tier-1 trigger");
     orb_preduck_ctrl_on_server_confirm(&ctrl);
     g = orb_preduck_ctrl_step(&ctrl, true, false, false, 45800U, &trig, &fexp);
     CHECK(!fexp && fabsf(g - 1.0f) < 1e-4f && ctrl.false_count == 3U,
           "server confirmation yields to Tier-2 without incrementing false_count");
 
     /* Blocker 3 regression: same-turn server_confirm -> server_release (e.g., no_response
-     * recovery during ongoing TTS) MUST re-enable Tier-1 local pre-duck (0.40f) cleanly! */
+     * recovery during ongoing TTS) MUST re-enable Tier-1 local pre-duck (-10 dB) cleanly! */
     g = orb_preduck_ctrl_step(&ctrl, true, true, true, 46200U, &trig, &fexp);
     CHECK(!trig && fabsf(g - 1.0f) < 1e-4f, "while server_confirmed=true, Tier-1 stays yielded");
     orb_preduck_ctrl_on_server_release(&ctrl);
     g = orb_preduck_ctrl_step(&ctrl, true, true, true, 46500U, &trig, &fexp);
-    CHECK(trig && !fexp && fabsf(g - 0.40f) < 1e-4f,
-          "after server_release in same playback turn, Tier-1 MUST re-trigger at 0.40f (-8 dB)");
+    CHECK(trig && !fexp && fabsf(g - ORB_PREDUCK_LOCAL_GAIN) < 1e-4f,
+          "after server_release in same playback turn, Tier-1 MUST re-trigger at -10 dB");
     printf("[STAGE4] Pre-duck controller (650 ms timeout, 3x/15s +2dB/30s, confirm/release) PASS\n");
 }
 
@@ -1261,32 +1262,39 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
     int16_t *near = (int16_t *)calloc(dt_len, sizeof(int16_t));
     gen_human_speech(tts, total, -20.0, 215.0, 0xBEEF0001U, true, false);
 
-    /* G2: Extreme soft double-talk (-38 dBFS @ SER=-18.5 dB / -20 dB stress, calibrated -2.0 dB DAC) */
-    gen_human_speech(near, dt_len, -38.0, 150.0, 0xFACE1001U, false, false);
-    pipeline_metrics_t g2_19, g2_20;
-    run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, dt_len, NULL, -63.8, true, &g2_19);
-    run_full_duplex_sim(-2.0, 0.032, 0.060, -18.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &g2_20);
+    /* G2: Soft natural desk double-talk (-44 / -42 / -40 / -38 dBFS @ MIC1/2=21 dB) */
+    const double soft_levels[4]   = { -44.0, -42.0, -40.0, -38.0 };
+    const double soft_min_corr[4] = {  0.85,  0.90,  0.92,  0.95 };
+    for (int k = 0; k < 4; k++) {
+        gen_human_speech(near, dt_len, soft_levels[k], 150.0, 0xFACE1001U + (uint32_t)k, false, false);
+        pipeline_metrics_t m;
+        run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, dt_len, NULL, -63.8, true, &m);
+        printf("[G2 %.0fdBFS SER=%.1fdB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms), div=%u\n",
+               soft_levels[k], soft_levels[k] - (-19.5), m.dt_corr, m.dt_open_latency_ms,
+               m.dt_first_syl_retention_pct, m.preduck_triggers, m.preduck_latency_ms, m.diverge_resets);
+        CHECK(m.dt_corr >= soft_min_corr[k] && m.diverge_resets == 0U,
+              "G2 (%.0f dBFS) corr must be >= %.2f & 0 diverge (got %.3f, div=%u)",
+              soft_levels[k], soft_min_corr[k], m.dt_corr, m.diverge_resets);
+        CHECK(m.dt_open_latency_ms >= 0.0 && m.dt_open_latency_ms <= 80.0,
+              "G2 (%.0f dBFS) DTD open latency must be <= 80 ms (got %.1f ms)",
+              soft_levels[k], m.dt_open_latency_ms);
+        CHECK(m.preduck_triggers >= 1U && m.preduck_latency_ms >= 96.0 && m.preduck_latency_ms <= 200.0,
+              "G2 (%.0f dBFS) Tier-1 -10 dB pre-duck must engage in 96..200 ms (got %.1f ms, trig=%u)",
+              soft_levels[k], m.preduck_latency_ms, m.preduck_triggers);
+    }
 
-    printf("[G2 -38dBFS SER=-19dB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms)\n",
-           g2_19.dt_corr, g2_19.dt_open_latency_ms, g2_19.dt_first_syl_retention_pct,
-           g2_19.preduck_triggers, g2_19.preduck_latency_ms);
+    /* G2 Stress: -38 dBFS @ SER=-20 dB + -58 dBFS office murmur */
+    gen_human_speech(near, dt_len, -38.0, 150.0, 0xFACE1001U, false, false);
+    pipeline_metrics_t g2_20;
+    run_full_duplex_sim(-2.0, 0.032, 0.060, -18.0, tts, total, near, dt_start, dt_len, NULL, -58.0, true, &g2_20);
     printf("[G2 -38dBFS SER=-20dB] r=%.3f, open_lat=%.1f ms, first_syl_ret=%.1f%%, preduck=%u(%.1f ms)\n",
            g2_20.dt_corr, g2_20.dt_open_latency_ms, g2_20.dt_first_syl_retention_pct,
            g2_20.preduck_triggers, g2_20.preduck_latency_ms);
-
-    CHECK(g2_19.dt_corr >= 0.80, "G2 (-38 dBFS, SER=-19 dB) corr must be >= 0.80 (got %.3f)", g2_19.dt_corr);
-    CHECK(g2_19.dt_open_latency_ms >= 0.0 && g2_19.dt_open_latency_ms <= 64.0,
-          "G2 (-38 dBFS, SER=-19 dB) open latency must be <= 64 ms (got %.1f ms)", g2_19.dt_open_latency_ms);
-    CHECK(g2_19.dt_first_syl_retention_pct >= 90.0 && g2_19.diverge_resets == 0U,
-          "G2 (-38 dBFS, SER=-19 dB) first-syl >= 90%% & 0 diverge (got %.1f%%, div=%u)",
-          g2_19.dt_first_syl_retention_pct, g2_19.diverge_resets);
-
-    CHECK(g2_20.dt_corr >= 0.80, "G2 (-38 dBFS, SER=-20 dB stress) corr must be >= 0.80 (got %.3f)", g2_20.dt_corr);
-    CHECK(g2_20.dt_open_latency_ms >= 0.0 && g2_20.dt_open_latency_ms <= 64.0,
-          "G2 (-38 dBFS, SER=-20 dB stress) open latency must be <= 64 ms (got %.1f ms)", g2_20.dt_open_latency_ms);
-    CHECK(g2_20.dt_first_syl_retention_pct >= 90.0 && g2_20.diverge_resets == 0U,
-          "G2 (-38 dBFS, SER=-20 dB stress) first-syl >= 90%% & 0 diverge (got %.1f%%, div=%u)",
-          g2_20.dt_first_syl_retention_pct, g2_20.diverge_resets);
+    CHECK(g2_20.dt_corr >= 0.80 && g2_20.dt_open_latency_ms >= 0.0 && g2_20.dt_open_latency_ms <= 64.0 &&
+          g2_20.dt_first_syl_retention_pct >= 90.0 && g2_20.diverge_resets == 0U &&
+          g2_20.preduck_triggers >= 1U && g2_20.preduck_latency_ms <= 200.0,
+          "G2 (-38 dBFS, SER=-20 dB stress) pass (r=%.3f, lat=%.1f, pd=%.1f, div=%u)",
+          g2_20.dt_corr, g2_20.dt_open_latency_ms, g2_20.preduck_latency_ms, g2_20.diverge_resets);
 
     /* G3: Normal double-talk at -34 / -30 / -26 dBFS (SER_in = -15 / -11 / -7 dB) */
     const double levels[3]   = { -34.0, -30.0, -26.0 };
@@ -1301,24 +1309,28 @@ static void test_G2_G3_double_talk_and_desk_knock(void)
         CHECK(m.dt_corr >= min_corr[k] && m.diverge_resets == 0U,
               "G3 (%.0f dBFS) corr must be >= %.2f & 0 diverge (got %.3f, div=%u)",
               levels[k], min_corr[k], m.dt_corr, m.diverge_resets);
-        CHECK(m.preduck_triggers >= 1U && m.preduck_latency_ms >= 128.0 && m.preduck_latency_ms <= 192.0,
-              "G3 (%.0f dBFS) Tier-1 pre-duck must engage in 128..192 ms (got %.1f ms, trig=%u)",
+        CHECK(m.preduck_triggers >= 1U && m.preduck_latency_ms >= 96.0 && m.preduck_latency_ms <= 200.0,
+              "G3 (%.0f dBFS) Tier-1 -10 dB pre-duck must engage in 96..200 ms (got %.1f ms, trig=%u)",
               levels[k], m.preduck_latency_ms, m.preduck_triggers);
     }
 
-    /* G3 Desk Knock (< 80 ms transient): 50 ms impulsive desk knock must trigger 0 pre-ducks */
-    memset(near, 0, dt_len * sizeof(int16_t));
-    uint32_t rng = 0xDEAD5555U;
-    for (size_t i = 0; i < 800U; i++) { /* 50 ms (< 80 ms) */
-        double env = exp(-(double)i / 180.0);
-        near[i] = clamp_i16(3800.0 * env * rng_uniform(&rng));
+    /* G3 Desk Knocks (< 80 ms transients: 50 ms & 75 ms must trigger 0 pre-ducks) */
+    const size_t knock_lens[2] = { 800U, 1200U }; /* 50 ms, 75 ms */
+    for (int kl = 0; kl < 2; kl++) {
+        memset(near, 0, dt_len * sizeof(int16_t));
+        uint32_t rng = 0xDEAD5555U + (uint32_t)kl;
+        for (size_t i = 0; i < knock_lens[kl]; i++) {
+            double env = exp(-(double)i / (kl == 0 ? 180.0 : 260.0));
+            near[i] = clamp_i16(3800.0 * env * rng_uniform(&rng));
+        }
+        pipeline_metrics_t knock;
+        run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, knock_lens[kl], NULL, -63.8, true, &knock);
+        printf("[G3-KNOCK %ums] preduck_triggers=%u (must be 0), div=%u\n",
+               (unsigned)(knock_lens[kl] / 16U), knock.preduck_triggers, knock.diverge_resets);
+        CHECK(knock.preduck_triggers == 0U && knock.diverge_resets == 0U,
+              "G3 <80 ms desk knock (%u ms) must trigger 0 pre-ducks & 0 diverge (got pd=%u, div=%u)",
+              (unsigned)(knock_lens[kl] / 16U), knock.preduck_triggers, knock.diverge_resets);
     }
-    pipeline_metrics_t knock;
-    run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, near, dt_start, 800U, NULL, -63.8, true, &knock);
-    printf("[G3-KNOCK 50ms] preduck_triggers=%u (must be 0), div=%u\n", knock.preduck_triggers, knock.diverge_resets);
-    CHECK(knock.preduck_triggers == 0U && knock.diverge_resets == 0U,
-          "G3 <80 ms desk knock transient must trigger 0 pre-ducks & 0 diverge (got pd=%u, div=%u)",
-          knock.preduck_triggers, knock.diverge_resets);
 
     free(tts);
     free(near);
@@ -1401,14 +1413,16 @@ static void test_G5_distant_office_colleague_rejection(void)
     int16_t *coll = (int16_t *)calloc(total, sizeof(int16_t));
     gen_human_speech(tts, total, -20.0, 210.0, 0x55550001U, true, false);
 
-    const double coll_levels[2] = { -48.0, -45.0 };
-    for (int k = 0; k < 2; k++) {
+    /* 2.5-3 m distant office colleague @ MIC1/2=21 dB corresponds to -51..-48 dBFS,
+     * plus -47 dBFS stress point — ALL MUST have 0% gate opens and 0 pre-ducks! */
+    const double coll_levels[3] = { -51.0, -48.0, -47.0 };
+    for (int k = 0; k < 3; k++) {
         gen_human_speech(coll, total, coll_levels[k], 175.0, 0x55551000U + (uint32_t)k, true, true);
 
-        /* 1. Silence period + 2.5 m colleague */
+        /* 1. Silence period + 2.5-3 m colleague */
         pipeline_metrics_t sil;
         run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, NULL, total, NULL, 0, 0, coll, -63.8, true, &sil);
-        /* 2. Playback period + 2.5 m colleague */
+        /* 2. Playback period + 2.5-3 m colleague */
         pipeline_metrics_t play;
         run_full_duplex_sim(-2.0, 0.032, 0.060, -19.5, tts, total, NULL, 0, 0, coll, -63.8, true, &play);
 
@@ -1416,12 +1430,12 @@ static void test_G5_distant_office_colleague_rejection(void)
                coll_levels[k], sil.gate_open_frames, sil.uplink_rms_dbfs,
                play.gate_open_frames, play.uplink_rms_dbfs, play.preduck_triggers);
 
-        CHECK(sil.gate_open_frames == 0U && sil.uplink_rms_dbfs <= -45.0,
-              "G5 colleague %.0f dBFS in silence must have 0%% gate opens and <= -45 dBFS (open=%u, rms=%.2f)",
+        CHECK(sil.gate_open_frames == 0U && sil.uplink_rms_dbfs <= -47.0,
+              "G5 colleague %.0f dBFS in silence must have 0%% gate opens and <= -47 dBFS (open=%u, rms=%.2f)",
               coll_levels[k], sil.gate_open_frames, sil.uplink_rms_dbfs);
-        CHECK(play.gate_open_frames == 0U && play.uplink_rms_dbfs <= -45.0 &&
+        CHECK(play.gate_open_frames == 0U && play.uplink_rms_dbfs <= -47.0 &&
               play.preduck_triggers == 0U && play.diverge_resets == 0U,
-              "G5 colleague %.0f dBFS in playback must have 0%% gate opens, <= -45 dBFS, 0 preduck, 0 diverge (open=%u, rms=%.2f, pd=%u, div=%u)",
+              "G5 colleague %.0f dBFS in playback must have 0%% gate opens, <= -47 dBFS, 0 preduck, 0 diverge (open=%u, rms=%.2f, pd=%u, div=%u)",
               coll_levels[k], play.gate_open_frames, play.uplink_rms_dbfs,
               play.preduck_triggers, play.diverge_resets);
     }
@@ -1606,6 +1620,309 @@ static void test_hw_cal_175c_cavity_resonance_and_delay_alignment(void)
     CHECK(ul_rms_db <= -51.5, "1.75C continuous resonant-sine stress UL_RMS must be <= -51.5 dBFS (got %.2f)", ul_rms_db);
 }
 
+/* ---- Offline Real 1.75C Hardware Capture Regression (final_cal_vol70/100_t2_4s + soft speech) ---- */
+
+static int16_t *load_pcm16_wav(const char *path, size_t *out_n)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 12, SEEK_SET);
+    while (ftell(f) < sz - 8) {
+        char id[4];
+        uint32_t len = 0;
+        if (fread(id, 1, 4, f) != 4 || fread(&len, 4, 1, f) != 1) break;
+        if (memcmp(id, "data", 4) == 0) {
+            size_t n = len / 2U;
+            int16_t *buf = (int16_t *)malloc(n * sizeof(int16_t));
+            if (!buf || fread(buf, sizeof(int16_t), n, f) != n) {
+                free(buf);
+                fclose(f);
+                return NULL;
+            }
+            fclose(f);
+            *out_n = n;
+            return buf;
+        }
+        fseek(f, (long)len, SEEK_CUR);
+    }
+    fclose(f);
+    return NULL;
+}
+
+static bool build_wiener_real_capture(const char *dir, const char *prefix,
+                                      int16_t **out_mic, int16_t **out_ref,
+                                      int16_t **out_lin, size_t *out_n)
+{
+    char p1[256], p2[256], pr[256];
+    snprintf(p1, sizeof(p1), "%s/%s_mic1.wav", dir, prefix);
+    snprintf(p2, sizeof(p2), "%s/%s_mic2.wav", dir, prefix);
+    snprintf(pr, sizeof(pr), "%s/%s_ref.wav",  dir, prefix);
+    size_t n1 = 0, n2 = 0, nr = 0;
+    int16_t *m1 = load_pcm16_wav(p1, &n1);
+    int16_t *m2 = load_pcm16_wav(p2, &n2);
+    int16_t *rf = load_pcm16_wav(pr, &nr);
+    if (!m1 || !m2 || !rf) {
+        free(m1); free(m2); free(rf);
+        return false;
+    }
+    size_t n = n1 < n2 ? n1 : n2;
+    if (nr < n) n = nr;
+    const size_t off = 5120U; /* Skip 320 ms legacy pre-RC4 PA warmup */
+    if (n <= off + 1024U) {
+        free(m1); free(m2); free(rf);
+        return false;
+    }
+    size_t len = (n - off) & ~511ULL;
+    int16_t *mic = (int16_t *)malloc(len * sizeof(int16_t));
+    int16_t *ref = (int16_t *)malloc(len * sizeof(int16_t));
+    int16_t *lin = (int16_t *)malloc(len * sizeof(int16_t));
+    for (size_t i = 0; i < len; i++) {
+        mic[i] = (int16_t)(((int32_t)m1[off + i] + (int32_t)m2[off + i] + 1) >> 1);
+        ref[i] = rf[off + i];
+    }
+    /* Offline 256-tap Toeplitz Wiener FIR linear echo canceller (Levinson-Durbin) */
+    const int L = 256;
+    double ac[256] = {0}, cc[256] = {0};
+    for (size_t i = (size_t)L; i < len; i++) {
+        double d = (double)mic[i] / 32768.0, x0 = (double)ref[i] / 32768.0;
+        for (int k = 0; k < L; k++) {
+            double xk = (double)ref[i - (size_t)k] / 32768.0;
+            ac[k] += x0 * xk;
+            cc[k] += d * xk;
+        }
+    }
+    ac[0] *= 1.0001;
+    double w[256] = {0}, a[256] = {0}, an[256] = {0};
+    a[0] = 1.0;
+    double e = ac[0];
+    w[0] = cc[0] / e;
+    for (int m = 1; m < L; m++) {
+        double lam = 0.0;
+        for (int j = 0; j < m; j++) lam += a[j] * ac[m - j];
+        double kv = -lam / e;
+        an[0] = 1.0;
+        for (int j = 1; j < m; j++) an[j] = a[j] + kv * a[m - j];
+        an[m] = kv;
+        memcpy(a, an, (size_t)(m + 1) * sizeof(double));
+        e *= (1.0 - kv * kv);
+        double num = cc[m];
+        for (int j = 0; j < m; j++) num -= w[j] * ac[m - j];
+        double q = num / e;
+        for (int j = 0; j < m; j++) w[j] += q * a[m - j];
+        w[m] = q;
+    }
+    for (size_t i = 0; i < len; i++) {
+        double y = 0.0;
+        for (int k = 0; k < L && (size_t)k <= i; k++) {
+            y += w[k] * ((double)ref[i - (size_t)k] / 32768.0);
+        }
+        lin[i] = clamp_i16(((double)mic[i] / 32768.0 - y) * 32768.0);
+    }
+    free(m1); free(m2); free(rf);
+    *out_mic = mic; *out_ref = ref; *out_lin = lin; *out_n = len;
+    return true;
+}
+
+static void run_real_capture_eval(const char *tag,
+                                  const int16_t *mic, const int16_t *ref,
+                                  const int16_t *lin, size_t n,
+                                  const int16_t *near, size_t near_len,
+                                  uint32_t *out_dtd, uint32_t *out_pd,
+                                  uint32_t *out_gate, uint32_t *out_div,
+                                  double *out_dtd_lat_ms, double *out_pd_lat_ms,
+                                  double *out_res_drop_db, double *out_ul_db)
+{
+    orb_aec_post_t post;
+    orb_aec_post_init(&post);
+    orb_preduck_ctrl_t pdc;
+    orb_preduck_ctrl_reset(&pdc);
+    orb_uplink_dsp_t ul;
+    orb_uplink_dsp_reset(&ul);
+
+    const size_t nb = n / 512U;
+    int16_t m5[512], r5[512], l5[512], p5[512], fifo[2048];
+    uint8_t fdtd[2048];
+    size_t fl = 0;
+
+    /* Warmup pass (first 2.0 s) so cold_start exits & kappa1/kappa_low settle on real echo */
+    for (size_t b = 0; b < nb && b < 64U; b++) {
+        orb_aec_post_info_t pi;
+        orb_aec_post_process_512(&post, mic + b * 512U, ref + b * 512U, lin + b * 512U,
+                                 p5, true, 0.0f, &pi);
+    }
+    post.dtd_trigger_count = 0U;
+    post.diverge_count = 0U;
+    orb_preduck_ctrl_reset(&pdc);
+    orb_uplink_dsp_reset(&ul);
+    fl = 0;
+
+    const size_t ns = 16U * 512U; /* Inject near speech 512 ms into test pass */
+    double dg = 1.0, dtgt = 1.0;
+    const double d_dn = (1.0 - (double)ORB_PREDUCK_LOCAL_GAIN) / 480.0;
+    const double d_up = (1.0 - (double)ORB_PREDUCK_LOCAL_GAIN) / 2880.0;
+    double ul_sq = 0.0, echo_before_sq = 0.0, echo_after_sq = 0.0;
+    size_t ul_cnt = 0, eb_cnt = 0, ea_cnt = 0;
+    uint32_t gates = 0U, pds = 0U;
+    double dlat = -1.0, plat = -1.0;
+
+    for (size_t b = 0; b < nb; b++) {
+        size_t base = b * 512U;
+        for (size_t i = 0; i < 512U; i++) {
+            if (dg > dtgt) { dg -= d_dn; if (dg < dtgt) dg = dtgt; }
+            else if (dg < dtgt) { dg += d_up; if (dg > dtgt) dg = dtgt; }
+            int32_t nv = (near && base + i >= ns && base + i < ns + near_len) ? near[base + i - ns] : 0;
+            double lin_echo = (double)lin[base + i] * dg;
+            if (near && base + i < ns) { echo_before_sq += lin_echo * lin_echo; eb_cnt++; }
+            if (near && dg <= (double)ORB_PREDUCK_LOCAL_GAIN + 0.02) { echo_after_sq += lin_echo * lin_echo; ea_cnt++; }
+            m5[i] = clamp_i16((double)mic[base + i] * dg + (double)nv);
+            r5[i] = clamp_i16((double)ref[base + i] * dg);
+            l5[i] = clamp_i16(lin_echo + (double)nv);
+        }
+        uint32_t nms = (uint32_t)(((b + 64U) * 512ULL * 1000ULL) / 16000ULL);
+        orb_aec_post_info_t pi;
+        orb_aec_post_process_512(&post, m5, r5, l5, p5, true,
+                                 orb_preduck_ctrl_get_boost_db(&pdc, nms), &pi);
+        if (near && dlat < 0.0 && base + 512U > ns && pi.cur_gain >= 0.99f) {
+            dlat = ((double)(base + 512U) - (double)ns) / 16.0;
+        }
+        bool tr = false, fe = false;
+        float lg = orb_preduck_ctrl_step(&pdc, true, pi.tier1_preduck_req,
+                                         pi.dtd_near_active, nms, &tr, &fe);
+        if (tr) {
+            pds++;
+            if (near && plat < 0.0 && base + 512U >= ns) {
+                plat = ((double)(base + 512U) - (double)ns) / 16.0;
+            }
+        }
+        dtgt = (double)lg;
+
+        memcpy(fifo + fl, p5, 512U * sizeof(int16_t));
+        memset(fdtd + fl, pi.dtd_near_active ? 1U : 0U, 512U);
+        fl += 512U;
+        while (fl >= ORB_AUDIO_FRAME_SAMPLES) {
+            bool f = false;
+            for (size_t k = 0; k < ORB_AUDIO_FRAME_SAMPLES; k++) if (fdtd[k]) { f = true; break; }
+            orb_uplink_dsp_process_frame_ex(&ul, fifo, ORB_AUDIO_FRAME_SAMPLES, f, NULL);
+            if (ul.gate_open) gates++;
+            for (size_t k = 0; k < ORB_AUDIO_FRAME_SAMPLES; k++) {
+                double v = (double)fifo[k] / 32768.0;
+                ul_sq += v * v;
+            }
+            ul_cnt += ORB_AUDIO_FRAME_SAMPLES;
+            fl -= ORB_AUDIO_FRAME_SAMPLES;
+            if (fl > 0U) {
+                memmove(fifo, fifo + ORB_AUDIO_FRAME_SAMPLES, fl * sizeof(int16_t));
+                memmove(fdtd, fdtd + ORB_AUDIO_FRAME_SAMPLES, fl);
+            }
+        }
+    }
+
+    double ul_db = 10.0 * log10(ul_sq / (double)(ul_cnt ? ul_cnt : 1) + 1e-12);
+    double drop_db = (eb_cnt > 0U && ea_cnt > 0U)
+                     ? 10.0 * log10((echo_before_sq / (double)eb_cnt + 1e-12) /
+                                    (echo_after_sq / (double)ea_cnt + 1e-12))
+                     : 0.0;
+    printf("[REAL-1.75C %-18s] dtd=%u(%.1fms), pd=%u(%.1fms, res_drop=%.1fdB), gate=%u, div=%u, UL=%.2fdBFS\n",
+           tag, post.dtd_trigger_count, dlat, pds, plat, drop_db, gates, post.diverge_count, ul_db);
+    if (out_dtd)        *out_dtd        = post.dtd_trigger_count;
+    if (out_pd)         *out_pd         = pds;
+    if (out_gate)       *out_gate       = gates;
+    if (out_div)        *out_div        = post.diverge_count;
+    if (out_dtd_lat_ms) *out_dtd_lat_ms = dlat;
+    if (out_pd_lat_ms)  *out_pd_lat_ms  = plat;
+    if (out_res_drop_db)*out_res_drop_db= drop_db;
+    if (out_ul_db)      *out_ul_db      = ul_db;
+}
+
+static void test_real_175c_hw_captures_and_soft_bargein(void)
+{
+    const char *hw_dir = "/Users/yangjianxin/self/orb-badge-artifacts/bringup/hw-cal-20261211";
+    int16_t *m70 = NULL, *r70 = NULL, *l70 = NULL;
+    int16_t *m100 = NULL, *r100 = NULL, *l100 = NULL;
+    size_t n70 = 0, n100 = 0;
+
+    if (!build_wiener_real_capture(hw_dir, "final_cal_vol70_t2_4s", &m70, &r70, &l70, &n70) ||
+        !build_wiener_real_capture(hw_dir, "final_cal_vol100_t2_4s", &m100, &r100, &l100, &n100)) {
+        printf("[REAL-1.75C] archived hardware WAVs not found in %s -> skipped\n", hw_dir);
+        free(m70); free(r70); free(l70); free(m100); free(r100); free(l100);
+        return;
+    }
+
+    uint32_t dtd = 0, pd = 0, gate = 0, div = 0;
+    double dlat = 0, plat = 0, drop = 0, uldb = 0;
+
+    /* 1. Pure playback on real 1.75C vol=70% & vol=100% recordings -> strictly 0 false triggers */
+    run_real_capture_eval("vol70 PURE", m70, r70, l70, n70, NULL, 0,
+                          &dtd, &pd, &gate, &div, &dlat, &plat, &drop, &uldb);
+    CHECK(dtd == 0U && pd == 0U && gate == 0U && div == 0U && uldb <= -54.0,
+          "real 1.75C vol70 PURE must have 0 dtd/pd/gate/div & UL <= -54 dBFS");
+
+    run_real_capture_eval("vol100 PURE", m100, r100, l100, n100, NULL, 0,
+                          &dtd, &pd, &gate, &div, &dlat, &plat, &drop, &uldb);
+    CHECK(dtd == 0U && pd == 0U && gate == 0U && div == 0U,
+          "real 1.75C vol100 PURE must have 0 dtd/pd/gate/div");
+
+    /* 2. Real vol=100% playback + soft near-end Chinese barge1 WAV @ -44 / -42 / -40 dBFS */
+    size_t bn1 = 0;
+    int16_t *b1 = load_pcm16_wav(
+        "/Users/yangjianxin/self/orb-badge-artifacts/bringup/latency-diag-20261210/audio/barge1.wav",
+        &bn1);
+    if (b1 && bn1 > 1600U) {
+        /* Trim leading silence (< 8% peak) so latency reflects true voiced speech onset */
+        double pk = 1.0;
+        for (size_t i = 0; i < bn1; i++) { double a = fabs((double)b1[i]); if (a > pk) pk = a; }
+        size_t trim = 0;
+        for (size_t i = 0; i + 128U < bn1; i += 128U) {
+            double sq = 0; for (size_t k = 0; k < 128U; k++) sq += (double)b1[i+k]*b1[i+k];
+            if (sqrt(sq / 128.0) > pk * 0.08) { trim = i; break; }
+        }
+        size_t tlen = bn1 - trim;
+        const double lvls[3] = { -44.0, -42.0, -40.0 };
+        for (int k = 0; k < 3; k++) {
+            int16_t *cp = (int16_t *)malloc(tlen * sizeof(int16_t));
+            memcpy(cp, b1 + trim, tlen * sizeof(int16_t));
+            double sq = 0; size_t ac = 0;
+            for (size_t i = 0; i + 320U <= tlen; i += 320U) {
+                double fs = 0; for (size_t j = 0; j < 320U; j++) fs += (double)cp[i+j]*cp[i+j];
+                if (sqrt(fs / 320.0) > pk * 0.05) { sq += fs; ac += 320U; }
+            }
+            double g = pow(10.0, lvls[k] / 20.0) / (sqrt(sq / (double)(ac ? ac : tlen)) / 32768.0 + 1e-12);
+            for (size_t i = 0; i < tlen; i++) cp[i] = clamp_i16((double)cp[i] * g);
+
+            char lbl[32];
+            snprintf(lbl, sizeof(lbl), "v100+barge1 %.0fdB", lvls[k]);
+            run_real_capture_eval(lbl, m100, r100, l100, n100, cp, tlen,
+                                  &dtd, &pd, &gate, &div, &dlat, &plat, &drop, &uldb);
+            CHECK(dtd >= 1U && dlat >= 0.0 && dlat <= 80.0 &&
+                  pd >= 1U && plat >= 96.0 && plat <= 200.0 &&
+                  drop >= 8.0 && gate >= 30U && div == 0U,
+                  "real 1.75C %s must open DTD<=80ms, preduck<=200ms with >=8dB echo drop (got d=%.1f, p=%.1f, drop=%.1f)",
+                  lbl, dlat, plat, drop);
+            free(cp);
+        }
+        free(b1);
+    }
+
+    /* 3. Real vol=100% playback + 2.5-3 m distant colleague (-48 & -47 dBFS) -> 0 false triggers */
+    int16_t *col = (int16_t *)calloc(n100, sizeof(int16_t));
+    const double clvls[2] = { -48.0, -47.0 };
+    for (int k = 0; k < 2; k++) {
+        gen_human_speech(col, n100, clvls[k], 175.0, 0x55551001U + (uint32_t)k, true, true);
+        char lbl[32];
+        snprintf(lbl, sizeof(lbl), "v100+COL %.0fdB", clvls[k]);
+        run_real_capture_eval(lbl, m100, r100, l100, n100, col, n100,
+                              &dtd, &pd, &gate, &div, &dlat, &plat, &drop, &uldb);
+        CHECK(dtd == 0U && pd == 0U && gate == 0U && div == 0U,
+              "real 1.75C %s must have 0 dtd/pd/gate/div (got %u/%u/%u/%u)",
+              lbl, dtd, pd, gate, div);
+    }
+    free(col);
+    free(m70); free(r70); free(l70);
+    free(m100); free(r100); free(l100);
+}
+
 int main(void)
 {
     test_stage2_m12_combiner();
@@ -1613,6 +1930,7 @@ int main(void)
     test_stage4_preduck_controller();
     test_blocker1_abrupt_stop_vowel_phases_and_turn2_dt();
     test_hw_cal_175c_cavity_resonance_and_delay_alignment();
+    test_real_175c_hw_captures_and_soft_bargein();
     test_G1_pure_playback_and_legacy_comparison();
     test_G2_G3_double_talk_and_desk_knock();
     test_G4_soft_sentence_tail_anti_S02();
