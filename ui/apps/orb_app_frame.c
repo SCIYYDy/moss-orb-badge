@@ -268,7 +268,7 @@ static void free_preview_buffers(void)
         s_f.preview_512 = NULL;
     }
     if (s_f.preview_jpeg) {
-        free(s_f.preview_jpeg);
+        orb_frame_psram_free(s_f.preview_jpeg);
         s_f.preview_jpeg = NULL;
         s_f.preview_jpeg_len = 0;
     }
@@ -320,7 +320,10 @@ static void sync_fx_from_player(void)
 {
     if (!s_f.player || !s_f.fx) return;
     s_f.active_meta = *orb_frame_player_meta(s_f.player);
-    orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+    orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
+    if (orb_frame_fx_is_rebuilding(s_f.fx)) {
+        (void)orb_frame_fx_rebuild_step(s_f.fx, 4000u);
+    }
 }
 
 /* ============================================================================
@@ -547,14 +550,23 @@ static void preview_keep_cb(lv_event_t *e)
                                                         s_f.preview_jpeg,
                                                         s_f.preview_jpeg_len);
     if (err == ORB_MEDIA_OK) {
-        (void)orb_frame_player_load_orbm(s_f.player, ORB_MEDIA_CURRENT_PATH);
-        sync_fx_from_player();
+        if (s_f.player) {
+            (void)orb_frame_player_load_orbm(s_f.player, ORB_MEDIA_CURRENT_PATH);
+            sync_fx_from_player();
+        }
         orb_feedback(ORB_FB_SUCCESS, s_f.preview_keep_btn);
     } else {
         /* Keep in-memory image active even if FS write failed */
-        (void)orb_frame_player_load_jpeg_mem(s_f.player, s_f.preview_jpeg, s_f.preview_jpeg_len);
+        if (s_f.player) {
+            (void)orb_frame_player_load_jpeg_mem(s_f.player, s_f.preview_jpeg, s_f.preview_jpeg_len);
+        }
         s_f.active_meta = s_f.preview_meta;
-        orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+        if (s_f.fx) {
+            orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
+            if (orb_frame_fx_is_rebuilding(s_f.fx)) {
+                (void)orb_frame_fx_rebuild_step(s_f.fx, 4000u);
+            }
+        }
         show_error_toast("写入存储失败");
     }
 
@@ -581,7 +593,12 @@ static void preview_touch_cb(lv_event_t *e)
         /* Right swipe discards preview and restores previous artwork */
         if (dx >= 32 && dx * 10 > abs(dy) * 12) {
             free_preview_buffers();
-            orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.active_meta.fx);
+            if (s_f.fx) {
+                orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.active_meta.fx);
+                if (orb_frame_fx_is_rebuilding(s_f.fx)) {
+                    (void)orb_frame_fx_rebuild_step(s_f.fx, 4000u);
+                }
+            }
             orb_feedback(ORB_FB_TICK, NULL);
             enter_state(FRAME_STATE_VIEW);
         }
@@ -1387,7 +1404,7 @@ void orb_frame_push_gen_result(const uint8_t *jpeg_data, size_t jpeg_size)
 
     free_preview_buffers();
     s_f.preview_512 = (uint16_t *)orb_frame_psram_malloc(512u * 512u * sizeof(uint16_t));
-    s_f.preview_jpeg = (uint8_t *)malloc(jpeg_size);
+    s_f.preview_jpeg = (uint8_t *)orb_frame_psram_malloc(jpeg_size);
     if (!s_f.preview_512 || !s_f.preview_jpeg) {
         free_preview_buffers();
         show_error_toast("内存不足，无法预览");
@@ -1412,7 +1429,9 @@ void orb_frame_push_gen_result(const uint8_t *jpeg_data, size_t jpeg_size)
     snprintf(s_f.preview_meta.preset, sizeof(s_f.preview_meta.preset), "%s", p->id);
     orb_frame_preset_apply_fx(s_f.preset_idx, &s_f.preview_meta.fx);
 
-    orb_frame_fx_rebuild_ribbons(s_f.fx, &s_f.preview_meta.fx);
+    if (s_f.fx) {
+        orb_frame_fx_rebuild_ribbons_async(s_f.fx, &s_f.preview_meta.fx);
+    }
     enter_state(FRAME_STATE_PREVIEW);
     orb_feedback(ORB_FB_SUCCESS, s_f.preview_keep_btn);
 }
@@ -1438,6 +1457,8 @@ void orb_frame_push_upload_url(const char *url)
     }
 }
 
+static void render_current_frame(uint32_t dt_ms, float tx, float ty);
+
 void orb_frame_reload_media(void)
 {
     if (!s_f.active || !s_f.player) return;
@@ -1446,6 +1467,10 @@ void orb_frame_reload_media(void)
     } else {
         orb_frame_player_load_fallback(s_f.player);
         sync_fx_from_player();
+    }
+    if (s_f.state == FRAME_STATE_VIEW || s_f.state == FRAME_STATE_INFO ||
+        s_f.state == FRAME_STATE_DRAW_RIBBON) {
+        render_current_frame(0u, 0.0f, 0.0f);
     }
 }
 
@@ -1539,11 +1564,9 @@ static void frame_on_enter(lv_obj_t *parent)
 static void frame_on_exit(void)
 {
     orb_power_hold(ORB_POWER_HOLD_FRAME, false);
-    if (s_f.state == FRAME_STATE_RECORDING ||
-        s_f.state == FRAME_STATE_RECOGNIZING ||
-        s_f.state == FRAME_STATE_GENERATING) {
-        const orb_frame_backend_t *be = get_backend();
-        if (be && be->cancel) be->cancel(be->user_data);
+    const orb_frame_backend_t *be = get_backend();
+    if (be && be->cancel) {
+        be->cancel(be->user_data);
     }
 
 #ifndef ESP_PLATFORM
@@ -1565,6 +1588,9 @@ static void frame_on_exit(void)
 #endif
 
     free_preview_buffers();
+    if (s_f.art_img) {
+        lv_image_set_src(s_f.art_img, NULL);
+    }
     if (s_f.canvas_buf) {
         lv_draw_buf_destroy(s_f.canvas_buf);
         s_f.canvas_buf = NULL;

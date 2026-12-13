@@ -42,6 +42,7 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "afe_feed_task",
     "afe_fetch_task",
     "audio_play_task",
+    "lvgl_worker",
 )
 
 # Prebuilt third-party library functions with known bounded VLAs whose stack cost
@@ -138,6 +139,37 @@ FUNCTION_LIMITS: dict[str, int] = {
     "afe_feed": 160,
     "afe_fetch_with_delay": 128,
     "dios_ssp_aec_res_process": 3072,
+    # LVGL UI / Electronic Frame / orb_media / orb_web (8192 B LVGL & 10240 B HTTPD SRAM stacks)
+    "lvgl_worker": 128,
+    "ui_timer_cb": 128,
+    "orb_ui_tick": 256,
+    "orb_ui_enter_app": 256,
+    "orb_power_tick": 128,
+    "frame_on_enter": 512,
+    "frame_on_tick": 128,
+    "frame_on_exit": 128,
+    "orb_frame_player_create": 128,
+    "orb_frame_player_load_orbm": 128,
+    "orb_frame_player_load_fallback": 256,
+    "orb_frame_fx_create": 128,
+    "build_fog_strip": 128,
+    "orb_frame_fx_render": 512,
+    "render_warp_row": 192,
+    "apply_fog_row": 128,
+    "upsample_fog_span": 128,
+    "prepare_sheen_band": 256,
+    "apply_sheen_band_row": 128,
+    "orb_frame_fx_rebuild_ribbons_async": 256,
+    "orb_frame_fx_rebuild_step": 192,
+    "orb_media_open": 160,
+    "orb_media_verify_file": 160,
+    "verify_file_crc_stream": 160,
+    "orb_media_rewrite_meta": 192,
+    "orb_media_write_frames": 192,
+    "orb_media_parse_meta_json": 320,
+    "orb_media_wipe_all": 128,
+    "handle_api_media_post": 768,
+    "handle_api_info_get": 384,
 }
 
 
@@ -448,6 +480,78 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
         ),
         notes="PSRAM stack (no flash/NVS ops); mixes playback ring + SFX and writes I2S DMA.",
     ),
+    CallChainSpec(
+        name="LVGL Frame enter -> ORBM verify/load (FATFS)",
+        task_name="lvgl",
+        max_static_bytes=1600,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "ui_timer_cb",
+            "orb_ui_tick",
+            "orb_ui_enter_app",
+            "frame_on_enter",
+            "orb_frame_player_load_orbm",
+            "orb_media_open",
+            "orb_media_verify_file",
+            "verify_file_crc_stream",
+        ),
+        notes="Internal SRAM stack; verify_file_crc_stream was 4,160 B before heap-allocating its 4 KB read buffer.",
+    ),
+    CallChainSpec(
+        name="LVGL Frame tick -> FX render (fused SRAM warp/fog/sheen)",
+        task_name="lvgl",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=2560,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "ui_timer_cb",
+            "orb_ui_tick",
+            "frame_on_tick",
+            "orb_frame_fx_render",
+            "prepare_sheen_band",
+        ),
+        notes="Internal SRAM stack; fused scanline working set allocated on heap (fx_sram_t), noinline row loops <= 112 B.",
+    ),
+    CallChainSpec(
+        name="LVGL Frame ribbon save -> orb_media_rewrite_meta",
+        task_name="lvgl",
+        max_static_bytes=960,
+        leaf_reserve_bytes=3584,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "orb_media_rewrite_meta",
+            "orb_media_parse_meta_json",
+        ),
+        notes="Internal SRAM stack; orb_media_rewrite_meta was 8,832 B (> 8,192 B LVGL stack!) before heap-allocating reader/copy buffers.",
+    ),
+    CallChainSpec(
+        name="HTTPD POST /api/media -> verify + atomic write",
+        task_name="orb_web_httpd",
+        max_static_bytes=1280,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "handle_api_media_post",
+            "orb_media_verify_file",
+            "verify_file_crc_stream",
+        ),
+        notes="Internal SRAM stack; previously 5,184 + 4,160 = 9,344 B static before httpd/FATFS frames!",
+    ),
+    CallChainSpec(
+        name="HTTPD GET /api/info -> meta JSON parse",
+        task_name="orb_web_httpd",
+        max_static_bytes=1152,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "handle_api_info_get",
+            "orb_media_open",
+            "orb_media_parse_meta_json",
+        ),
+        notes="Internal SRAM stack; previously handle_api_info_get alone was 4,928 B.",
+    ),
 )
 
 
@@ -550,6 +654,23 @@ def parse_sdkconfig(sdkconfig_path: Path) -> dict[str, str]:
     return vals
 
 
+def _extract_lvgl_task_stack(
+    repo_root: Path, disp_path: Path, lv_adapter_hdr: Path
+) -> tuple[int, str]:
+    if not disp_path.is_file():
+        raise FileNotFoundError(f"Source file not found: {disp_path}")
+    text = disp_path.read_text(encoding="utf-8")
+    sm = re.search(r"task_stack_size\s*=\s*([^;\n,}]+)", text)
+    if sm:
+        expr = _strip_c_comments(sm.group(1))
+        if expr and expr != "0" and expr != "ESP_LV_ADAPTER_DEFAULT_STACK_SIZE":
+            rel = disp_path.relative_to(repo_root).as_posix()
+            return _eval_c_int_expr(expr), f"{rel} (task_stack_size={expr})"
+    fallback = _extract_c_macro(lv_adapter_hdr, "ESP_LV_ADAPTER_DEFAULT_STACK_SIZE")
+    rel = lv_adapter_hdr.relative_to(repo_root).as_posix()
+    return fallback, f"{rel} (ESP_LV_ADAPTER_DEFAULT_STACK_SIZE)"
+
+
 def load_task_stack_budgets(
     repo_root: Path,
     sdkconfig_path: Path | None = None,
@@ -559,9 +680,15 @@ def load_task_stack_budgets(
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
     wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
     audio_src = repo_root / "firmware/components/orb_hal/orb_hal_audio.c"
+    disp_src = repo_root / "firmware/components/orb_hal/orb_hal_display.c"
+    web_src = repo_root / "firmware/components/orb_web/orb_web.c"
     esp_ws_src = (
         repo_root
         / "firmware/managed_components/espressif__esp_websocket_client/esp_websocket_client.c"
+    )
+    lv_adapter_hdr = (
+        repo_root
+        / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h"
     )
 
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
@@ -570,7 +697,9 @@ def load_task_stack_budgets(
     afe_feed_stack = _extract_c_macro(audio_src, "ORB_AFE_FEED_STACK_BYTES")
     afe_fetch_stack = _extract_c_macro(audio_src, "ORB_AFE_FETCH_STACK_BYTES")
     audio_play_stack = _extract_c_macro(audio_src, "ORB_AUDIO_PLAY_STACK_BYTES")
+    httpd_stack = _extract_c_macro(web_src, "ORB_WEB_HTTPD_STACK_BYTES")
     ws_rx_stack, ws_rx_src_desc = _extract_ws_client_task_stack(repo_root, ws_src, esp_ws_src)
+    lvgl_stack, lvgl_src_desc = _extract_lvgl_task_stack(repo_root, disp_src, lv_adapter_hdr)
 
     # Verify PSRAM stack capability and resolve sys_evt stack size from sdkconfig/defaults.
     moss_region = "PSRAM"
@@ -647,6 +776,18 @@ def load_task_stack_budgets(
             stack_bytes=audio_play_stack,
             stack_region="PSRAM",
             source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AUDIO_PLAY_STACK_BYTES)",
+        ),
+        "lvgl": TaskBudget(
+            task_name="lvgl",
+            stack_bytes=lvgl_stack,
+            stack_region="Internal SRAM",
+            source_desc=lvgl_src_desc,
+        ),
+        "orb_web_httpd": TaskBudget(
+            task_name="orb_web_httpd",
+            stack_bytes=httpd_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_web/orb_web.c (ORB_WEB_HTTPD_STACK_BYTES)",
         ),
     }
 

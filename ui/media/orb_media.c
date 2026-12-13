@@ -490,8 +490,12 @@ static bool j_parse_strokes(jcur_t *c, orb_media_fx_t *fx)
 
     for (;;) {
         if (!j_consume(c, '[')) { c->err = true; return false; }
-        orb_media_stroke_t tmp_st;
-        memset(&tmp_st, 0, sizeof(tmp_st));
+        orb_media_stroke_t *dst_st = (fx->ribbons.stroke_count < ORB_MEDIA_MAX_STROKES)
+                                   ? &fx->ribbons.strokes[fx->ribbons.stroke_count]
+                                   : NULL;
+        if (dst_st) {
+            memset(dst_st, 0, sizeof(*dst_st));
+        }
         if (!j_consume(c, ']')) {
             for (;;) {
                 if (!j_consume(c, '[')) { c->err = true; return false; }
@@ -504,10 +508,10 @@ static bool j_parse_strokes(jcur_t *c, orb_media_fx_t *fx)
                     if (!j_skip_value(c, 1)) return false;
                 }
                 if (!j_consume(c, ']')) { c->err = true; return false; }
-                if (tmp_st.count < ORB_MEDIA_MAX_STROKE_PTS) {
-                    tmp_st.pts[tmp_st.count].x = (float)px;
-                    tmp_st.pts[tmp_st.count].y = (float)py;
-                    tmp_st.count++;
+                if (dst_st && dst_st->count < ORB_MEDIA_MAX_STROKE_PTS) {
+                    dst_st->pts[dst_st->count].x = (float)px;
+                    dst_st->pts[dst_st->count].y = (float)py;
+                    dst_st->count++;
                 }
                 if (j_consume(c, ',')) continue;
                 if (j_consume(c, ']')) break;
@@ -515,8 +519,12 @@ static bool j_parse_strokes(jcur_t *c, orb_media_fx_t *fx)
                 return false;
             }
         }
-        if (tmp_st.count >= 2 && fx->ribbons.stroke_count < ORB_MEDIA_MAX_STROKES) {
-            fx->ribbons.strokes[fx->ribbons.stroke_count++] = tmp_st;
+        if (dst_st) {
+            if (dst_st->count >= 2) {
+                fx->ribbons.stroke_count++;
+            } else {
+                dst_st->count = 0;
+            }
         }
         if (j_consume(c, ',')) continue;
         if (j_consume(c, ']')) return true;
@@ -1041,18 +1049,24 @@ static orb_media_err_t verify_file_crc_stream(orb_fs_file_t *f, size_t file_size
         return ORB_MEDIA_ERR_IO;
     }
 
-    uint8_t chunk[4096];
+    const size_t chunk_sz = 4096u;
+    uint8_t *chunk = (uint8_t *)malloc(chunk_sz);
+    if (!chunk) {
+        return ORB_MEDIA_ERR_NOMEM;
+    }
     uint32_t crc = orb_media_crc32_init();
     size_t remain = file_size - ORBM_CRC_SIZE;
     while (remain > 0) {
-        size_t want = remain > sizeof(chunk) ? sizeof(chunk) : remain;
+        size_t want = remain > chunk_sz ? chunk_sz : remain;
         size_t got = orb_platform_fs_read(f, chunk, want);
         if (got != want) {
+            free(chunk);
             return ORB_MEDIA_ERR_IO;
         }
         crc = orb_media_crc32_update(crc, chunk, got);
         remain -= got;
     }
+    free(chunk);
     uint8_t tail[4];
     if (orb_platform_fs_read(f, tail, 4) != 4) {
         return ORB_MEDIA_ERR_IO;
@@ -1296,23 +1310,31 @@ orb_media_err_t orb_media_write_frames(const char *path,
         return ORB_MEDIA_ERR_IO;
     }
 
-    orb_media_meta_t def_meta;
+    orb_media_meta_t *def_meta = NULL;
     if (!meta) {
-        orb_media_meta_defaults(&def_meta);
-        meta = &def_meta;
+        def_meta = (orb_media_meta_t *)malloc(sizeof(*def_meta));
+        if (!def_meta) {
+            media_writer_leave();
+            return ORB_MEDIA_ERR_NOMEM;
+        }
+        orb_media_meta_defaults(def_meta);
+        meta = def_meta;
     }
 
     size_t meta_len = orb_media_format_meta_json(meta, NULL, 0);
     if (meta_len == 0 || meta_len > ORBM_MAX_META_BYTES) {
+        free(def_meta);
         media_writer_leave();
         return ORB_MEDIA_ERR_META;
     }
     char *meta_buf = (char *)malloc(meta_len + 1u);
     if (!meta_buf) {
+        free(def_meta);
         media_writer_leave();
         return ORB_MEDIA_ERR_NOMEM;
     }
     orb_media_format_meta_json(meta, meta_buf, meta_len + 1u);
+    free(def_meta);
 
     orb_fs_file_t *f = orb_platform_fs_open(path, "wb");
     if (!f) {
@@ -1383,34 +1405,54 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
     if (!src_path || !dst_path || !new_meta) return ORB_MEDIA_ERR_IO;
     if (!media_writer_try_enter()) return ORB_MEDIA_ERR_IO;
 
-    orb_media_reader_t r;
-    orb_media_err_t err = orb_media_open(&r, src_path, false);
+    orb_media_reader_t *r = (orb_media_reader_t *)calloc(1, sizeof(*r));
+    if (!r) {
+        media_writer_leave();
+        return ORB_MEDIA_ERR_NOMEM;
+    }
+
+    orb_media_err_t err = orb_media_open(r, src_path, false);
     if (err != ORB_MEDIA_OK) {
+        free(r);
         media_writer_leave();
         return err;
     }
 
     size_t meta_len = orb_media_format_meta_json(new_meta, NULL, 0);
     if (meta_len == 0 || meta_len > ORBM_MAX_META_BYTES) {
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         media_writer_leave();
         return ORB_MEDIA_ERR_META;
     }
     char *meta_buf = (char *)malloc(meta_len + 1u);
     if (!meta_buf) {
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         media_writer_leave();
         return ORB_MEDIA_ERR_NOMEM;
     }
     orb_media_format_meta_json(new_meta, meta_buf, meta_len + 1u);
+
+    const size_t copy_cap = 4096u;
+    uint8_t *copy_buf = (uint8_t *)malloc(copy_cap);
+    if (!copy_buf) {
+        free(meta_buf);
+        orb_media_close(r);
+        free(r);
+        media_writer_leave();
+        return ORB_MEDIA_ERR_NOMEM;
+    }
 
     orb_fs_file_t *fin  = orb_platform_fs_open(src_path, "rb");
     orb_fs_file_t *fout = orb_platform_fs_open(dst_path, "wb");
     if (!fin || !fout) {
         if (fin) orb_platform_fs_close(fin);
         if (fout) orb_platform_fs_close(fout);
+        free(copy_buf);
         free(meta_buf);
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         media_writer_leave();
         return ORB_MEDIA_ERR_IO;
     }
@@ -1421,11 +1463,11 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
     hdr_raw[1] = ORBM_MAGIC_1;
     hdr_raw[2] = ORBM_MAGIC_2;
     hdr_raw[3] = ORBM_MAGIC_3;
-    wr_u16_le(hdr_raw + 4, r.header.version);
-    wr_u16_le(hdr_raw + 6, r.header.frame_count);
-    wr_u16_le(hdr_raw + 8, r.header.width);
-    wr_u16_le(hdr_raw + 10, r.header.height);
-    wr_u16_le(hdr_raw + 12, r.header.fps_x100);
+    wr_u16_le(hdr_raw + 4, r->header.version);
+    wr_u16_le(hdr_raw + 6, r->header.frame_count);
+    wr_u16_le(hdr_raw + 8, r->header.width);
+    wr_u16_le(hdr_raw + 10, r->header.height);
+    wr_u16_le(hdr_raw + 12, r->header.fps_x100);
     wr_u16_le(hdr_raw + 14, 0u);
     wr_u32_le(hdr_raw + 16, (uint32_t)meta_len);
 
@@ -1433,25 +1475,24 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
            && write_and_crc(fout, &crc, meta_buf, meta_len);
     free(meta_buf);
 
-    uint32_t cur_off = (uint32_t)(ORBM_HEADER_SIZE + meta_len + (size_t)r.header.frame_count * 8u);
-    for (uint16_t i = 0; ok && i < r.header.frame_count; i++) {
+    uint32_t cur_off = (uint32_t)(ORBM_HEADER_SIZE + meta_len + (size_t)r->header.frame_count * 8u);
+    for (uint16_t i = 0; ok && i < r->header.frame_count; i++) {
         uint8_t entry[8];
         wr_u32_le(entry, cur_off);
-        wr_u32_le(entry + 4, r.index[i].size);
+        wr_u32_le(entry + 4, r->index[i].size);
         ok = write_and_crc(fout, &crc, entry, 8);
-        cur_off += r.index[i].size;
+        cur_off += r->index[i].size;
     }
 
     /* Stream-copy each frame's raw JPEG payload verbatim */
-    uint8_t copy_buf[4096];
-    for (uint16_t i = 0; ok && i < r.header.frame_count; i++) {
-        if (!orb_platform_fs_seek(fin, (int64_t)r.index[i].offset, ORB_FS_SEEK_SET)) {
+    for (uint16_t i = 0; ok && i < r->header.frame_count; i++) {
+        if (!orb_platform_fs_seek(fin, (int64_t)r->index[i].offset, ORB_FS_SEEK_SET)) {
             ok = false;
             break;
         }
-        size_t rem = r.index[i].size;
+        size_t rem = r->index[i].size;
         while (ok && rem > 0) {
-            size_t want = rem > sizeof(copy_buf) ? sizeof(copy_buf) : rem;
+            size_t want = rem > copy_cap ? copy_cap : rem;
             if (orb_platform_fs_read(fin, copy_buf, want) != want) {
                 ok = false;
                 break;
@@ -1467,9 +1508,11 @@ orb_media_err_t orb_media_rewrite_meta(const char *src_path,
         ok = (orb_platform_fs_write(fout, crc_raw, 4) == 4);
     }
 
+    free(copy_buf);
     orb_platform_fs_close(fin);
     bool closed = orb_platform_fs_close(fout);
-    orb_media_close(&r);
+    orb_media_close(r);
+    free(r);
 
     if (!ok || !closed) {
         orb_platform_fs_remove(dst_path);
@@ -1547,17 +1590,27 @@ bool orb_media_wipe_all(void)
     ok &= orb_platform_fs_remove(ORB_MEDIA_INCOMING_PATH);
     ok &= orb_platform_fs_remove("/media/current.bak");
 
-    char dir_path[512];
+    char *dir_path = (char *)malloc(512);
+    char *vpath    = (char *)malloc(300);
+    if (!dir_path || !vpath) {
+        free(dir_path);
+        free(vpath);
+        return false;
+    }
 #ifdef ESP_PLATFORM
-    snprintf(dir_path, sizeof(dir_path), "%s", ORB_MEDIA_MOUNT_POINT);
+    snprintf(dir_path, 512, "%s", ORB_MEDIA_MOUNT_POINT);
 #else
-    if (!orb_platform_fs_sim_resolve_path(ORB_MEDIA_MOUNT_POINT, dir_path, sizeof(dir_path))) {
+    if (!orb_platform_fs_sim_resolve_path(ORB_MEDIA_MOUNT_POINT, dir_path, 512)) {
+        free(dir_path);
+        free(vpath);
         return false;
     }
 #endif
 
     DIR *dp = opendir(dir_path);
+    free(dir_path);
     if (!dp) {
+        free(vpath);
         return false;
     }
 
@@ -1568,14 +1621,14 @@ bool orb_media_wipe_all(void)
         bool is_orbm = (nlen > 5 && strcmp(name + nlen - 5, ".orbm") == 0);
         bool is_bak  = (nlen > 9 && strcmp(name + nlen - 9, ".orbm.bak") == 0);
         if (is_orbm || is_bak) {
-            char vpath[300];
-            snprintf(vpath, sizeof(vpath), "%s/%s", ORB_MEDIA_MOUNT_POINT, name);
+            snprintf(vpath, 300, "%s/%s", ORB_MEDIA_MOUNT_POINT, name);
             if (!orb_platform_fs_remove(vpath)) {
                 ok = false;
             }
         }
     }
     closedir(dp);
+    free(vpath);
 
     if (orb_platform_fs_exists(ORB_MEDIA_CURRENT_PATH) ||
         orb_platform_fs_exists(ORB_MEDIA_INCOMING_PATH)) {

@@ -195,23 +195,28 @@ static uint8_t *load_probe_sample_jpeg(const char *preset_id, size_t *out_len)
 
 static uint8_t *load_current_orbm_frame0_fallback(size_t *out_len)
 {
-    orb_media_reader_t r;
-    if (orb_media_open(&r, ORB_MEDIA_CURRENT_PATH, false) != ORB_MEDIA_OK) {
+    orb_media_reader_t *r = (orb_media_reader_t *)calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    if (orb_media_open(r, ORB_MEDIA_CURRENT_PATH, false) != ORB_MEDIA_OK) {
+        free(r);
         return NULL;
     }
-    size_t sz = r.index[0].size;
+    size_t sz = r->index[0].size;
     uint8_t *buf = (uint8_t *)malloc(sz);
     if (!buf) {
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         return NULL;
     }
     size_t got = 0;
-    if (orb_media_read_frame(&r, 0, buf, sz, &got) != ORB_MEDIA_OK) {
+    if (orb_media_read_frame(r, 0, buf, sz, &got) != ORB_MEDIA_OK) {
         free(buf);
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         return NULL;
     }
-    orb_media_close(&r);
+    orb_media_close(r);
+    free(r);
     *out_len = got;
     return buf;
 }

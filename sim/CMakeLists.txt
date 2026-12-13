@@ -570,3 +570,34 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Electronic Frame lifecycle, corrupt-media resilience, async ribbons & leak regression tests
+add_executable(test_frame_lifecycle
+    tests/test_frame_lifecycle.c
+    ../ui/apps/orb_app_frame.c
+    ../ui/apps/frame/orb_frame_player.c
+    ../ui/apps/frame/orb_frame_fx.c
+    ../ui/apps/frame/orb_frame_jpeg.c
+    ../ui/apps/frame/orb_frame_fake.c
+    ../ui/media/orb_media.c
+    ../ui/orb_power.c
+    ../ui/orb_theme.c
+    ../ui/orb_orb_art.c
+    ../ui/fonts/orb_fonts.c
+    src/sim_fs.c
+)
+target_include_directories(test_frame_lifecycle PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_frame_lifecycle PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_frame_lifecycle PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME frame_lifecycle COMMAND test_frame_lifecycle WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    frame_lifecycle
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

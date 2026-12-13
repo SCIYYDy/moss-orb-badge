@@ -6,7 +6,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef ESP_PLATFORM
+#include "esp_cpu.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#else
 #include <time.h>
+#endif
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -22,8 +28,11 @@
 #define SIN_N       1024
 #define SIN_MASK    (SIN_N - 1)
 
-#define FOG_W       (FW * 2)           /* 932 px tileable strip */
+#define FOG_W       (FW * 2)           /* 932 px virtual tileable strip */
 #define FOG_H       220
+#define FOG_SCALE   4                  /* 1/4-res L1-cache-resident fog (233x55 = 12.5 KB/strip) */
+#define FOG_TEX_W   (FOG_W / FOG_SCALE)
+#define FOG_TEX_H   (FOG_H / FOG_SCALE)
 #define MAX_PARTS   64
 #define DOT_SZ      24
 
@@ -79,6 +88,7 @@ typedef struct {
     uint16_t   *ll;           /**< bw * bh Q4 */
     uint16_t   *ss;           /**< bw * bh (0=unwritten, 1..32767 -> S in [0,1]) */
     uint16_t   *ww;           /**< bw * bh Q12 */
+    uint16_t    act_segs[V5_MAX_SMOOTH_PTS]; /**< Scanline active-segment scratch (off stack) */
     uint32_t    accum_us;
     uint32_t    chunks;
 } v5_rebuild_job_t;
@@ -90,6 +100,25 @@ typedef struct {
     float ph;
     float d;
 } particle_t;
+
+#if defined(__GNUC__) || defined(__clang__)
+#define FX_NOINLINE __attribute__((noinline))
+#else
+#define FX_NOINLINE
+#endif
+
+/* Hot per-scanline & LUT working set kept in 1-cycle Internal SRAM on ESP32-S3 (~5.4 KB,
+ * freed immediately on Frame exit) to eliminate Octal PSRAM thrashing across warp/fog/sheen. */
+typedef struct {
+    uint16_t line_buf[FW];                /*  932 B */
+    uint8_t  fog_alpha[FW + 8];           /*  474 B: upsampled combined fog alpha [0..255] */
+    uint32_t fog_lut32[256];              /* 1024 B: packed r_q8(9b)<<20 | g_q8(9b)<<10 | b_q8(9b) */
+    uint8_t  fog_scale[256];              /*  256 B: min(255, f * dens_q8 >> 8) */
+    uint8_t  fog_row_a[FOG_TEX_W + 128];  /*  361 B: wrap-extended for branchless row scan */
+    uint8_t  fog_row_b[FOG_TEX_W + 128];  /*  361 B */
+    uint32_t sheen_lut[2][256];           /* 2048 B: packed dr_q5(10b)<<21 | dg_q5(11b)<<10 | db_q5(10b) */
+    uint8_t  bayer8[8][8];                /*   64 B */
+} fx_sram_t;
 
 struct orb_frame_fx {
     /* Shared LUTs */
@@ -113,11 +142,15 @@ struct orb_frame_fx {
     bool             has_ribbons;
     v5_rebuild_job_t rb;           /**< In-flight chunked v5 rebuild state */
 
-    /* Pre-rendered tileable fog alpha maps (PSRAM, 1 byte/px) */
+    /* Pre-rendered tileable fog alpha maps (1/4-res 233x55 = 12.5 KB each, L1-cache resident) */
     uint8_t      *fog_a;
     uint8_t      *fog_b;
 
-    /* Particle sprites (alpha 0..255, 24x24 each, small enough for SRAM) */
+    /* Internal-SRAM hot scratch for fused single-pass warp+fog+sheen */
+    fx_sram_t    *sram;
+    bool          sram_is_internal;
+
+    /* Particle sprites (alpha 0..255, 24x24 each) */
     uint8_t       dot_sprites[5][DOT_SZ * DOT_SZ];
     particle_t    parts[MAX_PARTS];
 
@@ -141,9 +174,13 @@ struct orb_frame_fx {
 
 static inline uint32_t now_us(void)
 {
+#ifdef ESP_PLATFORM
+    return (uint32_t)esp_timer_get_time();
+#else
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint32_t)((uint64_t)ts.tv_sec * 1000000ULL + (uint64_t)ts.tv_nsec / 1000ULL);
+#endif
 }
 
 static inline int32_t sin_q14(const orb_frame_fx_t *fx, int32_t phase_rad_to_u10)
@@ -174,50 +211,17 @@ static inline uint32_t div255_u32(uint32_t x)
     return ((x + 1u) + ((x + 1u) >> 8)) >> 8;
 }
 
-static inline uint16_t pack_rgb565_dither(uint32_t r8, uint32_t g8, uint32_t b8, int x, int y)
+static inline uint16_t rgb565_add_dither_q8(uint16_t dst,
+                                            uint32_t ar_q8, uint32_t ag_q8, uint32_t ab_q8,
+                                            uint32_t d_q8)
 {
-    uint32_t d = (uint32_t)s_bayer8[y & 7][x & 7] << 2; /* 0..252 */
-    uint32_t r5 = div255_u32(r8 * 31u + d);
-    uint32_t g6 = div255_u32(g8 * 63u + d);
-    uint32_t b5 = div255_u32(b8 * 31u + d);
+    uint32_t r5 = ((dst >> 11) & 0x1Fu) + ((ar_q8 + d_q8) >> 8);
+    uint32_t g6 = ((dst >> 5)  & 0x3Fu) + ((ag_q8 + d_q8) >> 8);
+    uint32_t b5 = ( dst        & 0x1Fu) + ((ab_q8 + d_q8) >> 8);
+    if (r5 > 31u) r5 = 31u;
+    if (g6 > 63u) g6 = 63u;
+    if (b5 > 31u) b5 = 31u;
     return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
-}
-
-static inline uint16_t rgb565_add_dither(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t ab, int x, int y)
-{
-    uint32_t r5 = (dst >> 11) & 0x1Fu;
-    uint32_t g6 = (dst >> 5)  & 0x3Fu;
-    uint32_t b5 =  dst        & 0x1Fu;
-    uint32_t r8 = ((r5 << 3) | (r5 >> 2)) + ar;
-    uint32_t g8 = ((g6 << 2) | (g6 >> 4)) + ag;
-    uint32_t b8 = ((b5 << 3) | (b5 >> 2)) + ab;
-    if (r8 > 255u) r8 = 255u;
-    if (g8 > 255u) g8 = 255u;
-    if (b8 > 255u) b8 = 255u;
-    return pack_rgb565_dither(r8, g8, b8, x, y);
-}
-
-static inline uint16_t rgb565_screen_dither(uint16_t dst, uint8_t sr, uint8_t sg, uint8_t sb,
-                                            uint8_t alpha, int x, int y)
-{
-    uint32_t r5 = (dst >> 11) & 0x1Fu;
-    uint32_t g6 = (dst >> 5)  & 0x3Fu;
-    uint32_t b5 =  dst        & 0x1Fu;
-    uint32_t dr = (r5 << 3) | (r5 >> 2);
-    uint32_t dg = (g6 << 2) | (g6 >> 4);
-    uint32_t db = (b5 << 3) | (b5 >> 2);
-
-    uint32_t ar = div255_u32((uint32_t)sr * alpha);
-    uint32_t ag = div255_u32((uint32_t)sg * alpha);
-    uint32_t ab = div255_u32((uint32_t)sb * alpha);
-
-    uint32_t nr = dr + div255_u32(ar * (255u - dr));
-    uint32_t ng = dg + div255_u32(ag * (255u - dg));
-    uint32_t nb = db + div255_u32(ab * (255u - db));
-    if (nr > 255u) nr = 255u;
-    if (ng > 255u) ng = 255u;
-    if (nb > 255u) nb = 255u;
-    return pack_rgb565_dither(nr, ng, nb, x, y);
 }
 
 static inline uint16_t rgb565_add(uint16_t dst, uint8_t ar, uint8_t ag, uint8_t ab)
@@ -296,53 +300,79 @@ static float lcg_next(uint32_t *state)
     return (float)(*state) / 2147483647.0f;
 }
 
-static void add_fog_blob(uint8_t *buf, float cx, float cy, float rad, float base_alpha)
+static void add_fog_blob_q4(uint8_t *buf,
+                            const uint8_t falloff[256],
+                            float cx, float cy, float rad,
+                            uint32_t base_a_q8)
 {
     int x0 = (int)floorf(cx - rad);
     int x1 = (int)ceilf(cx + rad);
     int y0 = (int)floorf(cy - rad);
     int y1 = (int)ceilf(cy + rad);
+    if (x1 < 0 || x0 >= FOG_TEX_W || y1 < 0 || y0 >= FOG_TEX_H) return;
     if (y0 < 0) y0 = 0;
-    if (y1 >= FOG_H) y1 = FOG_H - 1;
+    if (y1 >= FOG_TEX_H) y1 = FOG_TEX_H - 1;
     if (x0 < 0) x0 = 0;
-    if (x1 >= FOG_W) x1 = FOG_W - 1;
+    if (x1 >= FOG_TEX_W) x1 = FOG_TEX_W - 1;
 
-    float inv_r = 1.0f / rad;
+    float r2 = rad * rad;
+    float inv_r2_256 = 256.0f / r2;
     for (int y = y0; y <= y1; y++) {
         float dy = (float)y - cy;
-        uint8_t *row = buf + (size_t)y * FOG_W;
+        float dy2 = dy * dy;
+        uint8_t *row = buf + (size_t)y * FOG_TEX_W;
         for (int x = x0; x <= x1; x++) {
             float dx = (float)x - cx;
-            float d = sqrtf(dx * dx + dy * dy) * inv_r;
-            if (d >= 1.0f) continue;
-            float a = base_alpha * (1.0f - d);
-            /* Source-over alpha accumulation matching HTML canvas draw */
-            float dst_a = (float)row[x] / 255.0f;
-            float out_a = a + dst_a * (1.0f - a);
-            int iv = (int)(out_a * 255.0f + 0.5f);
-            row[x] = (uint8_t)(iv > 255 ? 255 : iv);
+            float d2 = dx * dx + dy2;
+            if (d2 >= r2) continue;
+            int k = (int)(d2 * inv_r2_256);
+            if (k > 255) continue;
+            uint32_t a = (base_a_q8 * (uint32_t)falloff[k]) >> 8;
+            if (a == 0u) continue;
+            uint32_t dst_a = row[x];
+            uint32_t out_a = dst_a + ((a * (255u - dst_a) + 127u) >> 8);
+            row[x] = (uint8_t)(out_a > 255u ? 255u : out_a);
         }
     }
 }
 
 static void build_fog_strip(uint8_t *buf, uint32_t seed, float alpha)
 {
-    memset(buf, 0, (size_t)FOG_W * FOG_H);
+    static uint8_t s_falloff[256];
+    static bool s_falloff_ready = false;
+    if (!s_falloff_ready) {
+        for (int k = 0; k < 256; k++) {
+            float d = sqrtf(((float)k + 0.5f) * (1.0f / 256.0f));
+            float w = (d < 1.0f) ? (1.0f - d) : 0.0f;
+            s_falloff[k] = (uint8_t)lroundf(w * 255.0f);
+        }
+        s_falloff_ready = true;
+    }
+
+    memset(buf, 0, (size_t)FOG_TEX_W * FOG_TEX_H);
+    const float inv_s = 1.0f / (float)FOG_SCALE;
+    const uint32_t base_a_q8 = (uint32_t)lroundf(alpha * 255.0f);
     uint32_t r = seed;
     for (int i = 0; i < 90; i++) {
-        float px = lcg_next(&r) * (float)FOG_W;
-        float py = 60.0f + lcg_next(&r) * 140.0f;
+        float px  = lcg_next(&r) * (float)FOG_W;
+        float py  = 60.0f + lcg_next(&r) * 140.0f;
         float rad = 40.0f + lcg_next(&r) * 90.0f;
-        add_fog_blob(buf, px, py, rad, alpha);
-        add_fog_blob(buf, (px < (float)FW) ? (px + (float)FOG_W) : (px - (float)FOG_W), py, rad, alpha);
+        float px_s  = px * inv_s;
+        float py_s  = py * inv_s;
+        float rad_s = rad * inv_s;
+        add_fog_blob_q4(buf, s_falloff, px_s, py_s, rad_s, base_a_q8);
+        float wrap_x = (px < (float)FW) ? (px_s + (float)FOG_TEX_W) : (px_s - (float)FOG_TEX_W);
+        add_fog_blob_q4(buf, s_falloff, wrap_x, py_s, rad_s, base_a_q8);
     }
-    /* Smoothly feather top edge (y=0..55) to 0 so clipped blobs never leave a horizontal seam at y=250/300 */
-    const float feather_h = 56.0f;
-    for (int y = 0; y < 56 && y < FOG_H; y++) {
-        float t = (float)y / feather_h;
+
+    /* Smoothly feather top edge (0..56 full-res -> 0..14 quarter-res) so no seam appears */
+    const int feather_rows = 56 / FOG_SCALE;
+    const float inv_fh = 1.0f / (float)feather_rows;
+    for (int y = 0; y < feather_rows && y < FOG_TEX_H; y++) {
+        float t = ((float)y + 0.5f) * inv_fh;
         float fade = t * t * (3.0f - 2.0f * t);
-        uint8_t *row = buf + (size_t)y * FOG_W;
-        for (int x = 0; x < FOG_W; x++) {
+        uint8_t *row = buf + (size_t)y * FOG_TEX_W;
+        for (int x = 0; x < FOG_TEX_W; x++) {
             row[x] = (uint8_t)lroundf((float)row[x] * fade);
         }
     }
@@ -413,7 +443,7 @@ static void init_particles(orb_frame_fx_t *fx)
 
 orb_frame_fx_t *orb_frame_fx_create(void)
 {
-    orb_frame_fx_t *fx = (orb_frame_fx_t *)calloc(1, sizeof(orb_frame_fx_t));
+    orb_frame_fx_t *fx = (orb_frame_fx_t *)orb_frame_psram_calloc(1, sizeof(orb_frame_fx_t));
     if (!fx) return NULL;
 
     for (int i = 0; i < SIN_N; i++) {
@@ -442,10 +472,30 @@ orb_frame_fx_t *orb_frame_fx_create(void)
         fx->r_row_x1[y] = -1;
     }
 
-    fx->fog_a = (uint8_t *)orb_frame_psram_malloc((size_t)FOG_W * FOG_H);
-    fx->fog_b = (uint8_t *)orb_frame_psram_malloc((size_t)FOG_W * FOG_H);
+    fx->fog_a = (uint8_t *)orb_frame_psram_malloc((size_t)FOG_TEX_W * FOG_TEX_H);
+    fx->fog_b = (uint8_t *)orb_frame_psram_malloc((size_t)FOG_TEX_W * FOG_TEX_H);
     if (fx->fog_a) build_fog_strip(fx->fog_a, 7u, 0.10f);
     if (fx->fog_b) build_fog_strip(fx->fog_b, 91u, 0.08f);
+
+#ifdef ESP_PLATFORM
+    fx->sram = (fx_sram_t *)heap_caps_malloc(sizeof(fx_sram_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (fx->sram) {
+        fx->sram_is_internal = true;
+    } else {
+        fx->sram = (fx_sram_t *)orb_frame_psram_malloc(sizeof(fx_sram_t));
+        fx->sram_is_internal = false;
+    }
+#else
+    fx->sram = (fx_sram_t *)orb_frame_psram_malloc(sizeof(fx_sram_t));
+    fx->sram_is_internal = false;
+#endif
+    if (fx->sram) {
+        memset(fx->sram, 0, sizeof(fx_sram_t));
+        memcpy(fx->sram->bayer8, s_bayer8, sizeof(s_bayer8));
+    } else {
+        orb_frame_fx_destroy(fx);
+        return NULL;
+    }
 
     build_particle_sprites(fx);
     init_particles(fx);
@@ -458,12 +508,24 @@ void orb_frame_fx_destroy(orb_frame_fx_t *fx)
 {
     if (!fx) return;
     v5_rebuild_cancel(fx);
+    if (fx->sram) {
+#ifdef ESP_PLATFORM
+        if (fx->sram_is_internal) {
+            heap_caps_free(fx->sram);
+        } else {
+            orb_frame_psram_free(fx->sram);
+        }
+#else
+        orb_frame_psram_free(fx->sram);
+#endif
+        fx->sram = NULL;
+    }
     orb_frame_psram_free(fx->r_list);
     orb_frame_psram_free(fx->rdx_map);
     orb_frame_psram_free(fx->rdy_map);
     orb_frame_psram_free(fx->fog_a);
     orb_frame_psram_free(fx->fog_b);
-    free(fx);
+    orb_frame_psram_free(fx);
 }
 
 void orb_frame_fx_reset(orb_frame_fx_t *fx)
@@ -793,10 +855,10 @@ static void v5_rasterize_row(orb_frame_fx_t *fx, const v5_stroke_t *st, int y)
     int sx1 = st->sx1 < cx1 ? st->sx1 : cx1;
     if (sx0 > sx1) return;
 
-    /* Collect only segments whose vertical AABB intersects scanline y */
-    uint16_t act[V5_MAX_SMOOTH_PTS];
+    /* Collect only segments whose vertical AABB intersects scanline y (scratch in PSRAM) */
+    uint16_t *act = jb->act_segs;
     int act_n = 0;
-    for (uint16_t i = 0; i < st->seg_count; i++) {
+    for (uint16_t i = 0; i < st->seg_count && act_n < V5_MAX_SMOOTH_PTS; i++) {
         if (y >= st->segs[i].ymin && y <= st->segs[i].ymax) {
             act[act_n++] = i;
         }
@@ -1198,258 +1260,412 @@ static void compute_ribbons(orb_frame_fx_t *fx, const orb_media_fx_t *cfg)
 }
 
 /* ============================================================================
- * Stage 1C: Combined Single-Pass RGB565 Pixel Warp (512^2 -> 466^2)
+ * Stage 1C + 2 + 4: Single-Pass Internal-SRAM Fused Scanline Pipeline
+ *   Per scanline y (inside circular screen [cx0..cx1]):
+ *     1. Warp src_512 -> 1-cycle SRAM line_buf (or directly to dst if no fog/sheen)
+ *     2. Dual-layer scrolling fog screen-blend in-place in SRAM line_buf
+ *     3. Gyro + auto-sweep sheen additive-blend in-place in SRAM line_buf
+ *     4. Single sequential memcpy(dst_466_row, line_buf) to PSRAM
  * ============================================================================ */
 
-static void render_warp(orb_frame_fx_t *fx,
-                        const uint16_t *src_512,
-                        uint16_t *dst_466,
-                        uint32_t dst_stride_px,
-                        bool wind_on,
-                        bool row_mode,
-                        bool rib_on,
-                        int32_t ox_q8,
-                        int32_t oy_q8)
+static FX_NOINLINE void render_warp_row(orb_frame_fx_t *fx,
+                            const uint16_t *src_512,
+                            uint16_t *out_row,
+                            int y,
+                            int x0,
+                            int x1,
+                            bool wind_on,
+                            bool row_mode,
+                            bool rib_on,
+                            int32_t ox_q8,
+                            int32_t oy_q8)
 {
-    for (int y = 0; y < FH; y++) {
-        int x0 = fx->circle_x0[y];
-        int x1 = fx->circle_x1[y];
-        if (x0 > x1) continue;
+    bool row_has_rib = rib_on && (fx->r_row_x0[y] <= fx->r_row_x1[y]);
 
-        uint16_t *drow = dst_466 + (size_t)y * dst_stride_px;
-        bool row_has_rib = rib_on && (fx->r_row_x0[y] <= fx->r_row_x1[y]);
+    /* Ultra-fast path: no wind (or row-mode wind) and no ribbons on this scanline */
+    if (!row_has_rib && (!wind_on || row_mode)) {
+        int iy = (y + (oy_q8 >> 8));
+        if (iy < 0) iy = 0;
+        else if (iy >= SRC_S) iy = SRC_S - 1;
+        const uint16_t *srow = src_512 + (size_t)iy * SRC_S;
+        int shift_x = (ox_q8 + (wind_on ? fx->row_dx[y] : 0)) >> 8;
 
-        /* Ultra-fast path: no wind (or row-mode wind) and no ribbons on this scanline */
-        if (!row_has_rib && (!wind_on || row_mode)) {
-            int iy = (y + (oy_q8 >> 8));
-            if (iy < 0) iy = 0;
-            else if (iy >= SRC_S) iy = SRC_S - 1;
-            const uint16_t *srow = src_512 + (size_t)iy * SRC_S;
-            int shift_x = (ox_q8 + (wind_on ? fx->row_dx[y] : 0)) >> 8;
+        int sx_start = x0 + shift_x;
+        int sx_end   = x1 + shift_x;
+        if (sx_start >= 0 && sx_end < SRC_S) {
+            memcpy(out_row + x0, srow + sx_start, (size_t)(x1 - x0 + 1) * sizeof(uint16_t));
+        } else {
+            for (int x = x0; x <= x1; x++) {
+                int ix = x + shift_x;
+                if (ix < 0) ix = 0;
+                else if (ix >= SRC_S) ix = SRC_S - 1;
+                out_row[x] = srow[ix];
+            }
+        }
+        return;
+    }
 
-            int sx_start = x0 + shift_x;
-            int sx_end   = x1 + shift_x;
-            if (sx_start >= 0 && sx_end < SRC_S) {
-                memcpy(drow + x0, srow + sx_start, (size_t)(x1 - x0 + 1) * sizeof(uint16_t));
+    /* Row-mode wind (or no wind) + v5 ribbons on this row */
+    if (!wind_on || row_mode) {
+        int shift_y = oy_q8 >> 8;
+        int iy_base = y + shift_y;
+        if (iy_base < 0) iy_base = 0;
+        else if (iy_base >= SRC_S) iy_base = SRC_S - 1;
+        const uint16_t *srow = src_512 + (size_t)iy_base * SRC_S;
+        int shift_x = (ox_q8 + (wind_on ? fx->row_dx[y] : 0)) >> 8;
+
+        int rx0 = fx->r_row_x0[y];
+        int rx1 = fx->r_row_x1[y];
+        if (rx0 < x0) rx0 = x0;
+        if (rx1 > x1) rx1 = x1;
+
+        if (x0 < rx0) {
+            int sx_s = x0 + shift_x;
+            int sx_e = (rx0 - 1) + shift_x;
+            if (sx_s >= 0 && sx_e < SRC_S) {
+                memcpy(out_row + x0, srow + sx_s, (size_t)(rx0 - x0) * sizeof(uint16_t));
             } else {
-                for (int x = x0; x <= x1; x++) {
+                for (int x = x0; x < rx0; x++) {
                     int ix = x + shift_x;
-                    if (ix < 0) ix = 0;
-                    else if (ix >= SRC_S) ix = SRC_S - 1;
-                    drow[x] = srow[ix];
+                    if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                    out_row[x] = srow[ix];
                 }
             }
-            continue;
         }
 
-        /* Row-mode wind (or no wind) + v5 ribbons on this row:
-         * Fast memcpy outside ribbon span; bilinear sampling ONLY on ribbon-influenced pixels. */
-        if (!wind_on || row_mode) {
-            int shift_y = oy_q8 >> 8;
-            int iy_base = y + shift_y;
-            if (iy_base < 0) iy_base = 0;
-            else if (iy_base >= SRC_S) iy_base = SRC_S - 1;
-            const uint16_t *srow = src_512 + (size_t)iy_base * SRC_S;
-            int shift_x = (ox_q8 + (wind_on ? fx->row_dx[y] : 0)) >> 8;
+        int32_t base_x_q8 = shift_x << 8;
+        int32_t base_y_q8 = (y + shift_y) << 8;
+        const int16_t *rdx = fx->rdx_map + (size_t)y * FW;
+        const int16_t *rdy = fx->rdy_map + (size_t)y * FW;
+        for (int x = rx0; x <= rx1; x++) {
+            int16_t dx = rdx[x];
+            int16_t dy = rdy[x];
+            if ((dx | dy) == 0) {
+                int ix = x + shift_x;
+                if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                out_row[x] = srow[ix];
+            } else {
+                out_row[x] = sample_rgb565_bilerp(src_512,
+                                                  (x << 8) + base_x_q8 - dx,
+                                                  base_y_q8 - dy,
+                                                  x, y);
+            }
+        }
 
-            int rx0 = fx->r_row_x0[y];
-            int rx1 = fx->r_row_x1[y];
-            if (rx0 < x0) rx0 = x0;
-            if (rx1 > x1) rx1 = x1;
-
-            /* Left fast span [x0 .. rx0 - 1] */
-            if (x0 < rx0) {
-                int sx_s = x0 + shift_x;
-                int sx_e = (rx0 - 1) + shift_x;
-                if (sx_s >= 0 && sx_e < SRC_S) {
-                    memcpy(drow + x0, srow + sx_s, (size_t)(rx0 - x0) * sizeof(uint16_t));
-                } else {
-                    for (int x = x0; x < rx0; x++) {
-                        int ix = x + shift_x;
-                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                        drow[x] = srow[ix];
-                    }
+        if (rx1 < x1) {
+            int sx_s = (rx1 + 1) + shift_x;
+            int sx_e = x1 + shift_x;
+            if (sx_s >= 0 && sx_e < SRC_S) {
+                memcpy(out_row + rx1 + 1, srow + sx_s, (size_t)(x1 - rx1) * sizeof(uint16_t));
+            } else {
+                for (int x = rx1 + 1; x <= x1; x++) {
+                    int ix = x + shift_x;
+                    if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                    out_row[x] = srow[ix];
                 }
             }
+        }
+        return;
+    }
 
-            /* Middle ribbon span [rx0 .. rx1]: bilinear ONLY where displacement != 0 */
-            int32_t base_x_q8 = shift_x << 8;
-            int32_t base_y_q8 = (y + shift_y) << 8;
-            const int16_t *rdx = fx->rdx_map + (size_t)y * FW;
-            const int16_t *rdy = fx->rdy_map + (size_t)y * FW;
-            for (int x = rx0; x <= rx1; x++) {
+    /* 2D Field Wind with zero-multiply horizontal span stepping (+ optional ribbons) */
+    const int j   = y >> 4;
+    const int fy  = y & 15;
+    const int ify = 16 - fy;
+    const int row_a = j * GRID_N;
+    const int row_c = row_a + GRID_N;
+    const int16_t *rdx = row_has_rib ? (fx->rdx_map + (size_t)y * FW) : NULL;
+    const int16_t *rdy = row_has_rib ? (fx->rdy_map + (size_t)y * FW) : NULL;
+
+    int x = x0;
+    while (x <= x1) {
+        int cell = x >> 4;
+        int cell_end = (cell << 4) + 15;
+        if (cell_end > x1) cell_end = x1;
+
+        int a = row_a + cell, b = a + 1;
+        int c = row_c + cell, d = c + 1;
+
+        int32_t lx = (fx->fdx[a] * ify + fx->fdx[c] * fy) >> 4;
+        int32_t rx = (fx->fdx[b] * ify + fx->fdx[d] * fy) >> 4;
+        int32_t ly = (fx->fdy[a] * ify + fx->fdy[c] * fy) >> 4;
+        int32_t ry = (fx->fdy[b] * ify + fx->fdy[d] * fy) >> 4;
+
+        int32_t step_x_q12 = (rx - lx);
+        int32_t step_y_q12 = (ry - ly);
+        int fx0 = x & 15;
+        int32_t wx_q12 = (lx << 4) + step_x_q12 * fx0;
+        int32_t wy_q12 = (ly << 4) + step_y_q12 * fx0;
+        int32_t by_q8  = (y << 8) + oy_q8;
+
+        if (!row_has_rib) {
+            for (; x <= cell_end; x++) {
+                int ix = ((x << 8) + ox_q8 + (wx_q12 >> 4)) >> 8;
+                int iy = (by_q8 + (wy_q12 >> 4)) >> 8;
+                if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
+                if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
+                out_row[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
+                wx_q12 += step_x_q12;
+                wy_q12 += step_y_q12;
+            }
+        } else {
+            for (; x <= cell_end; x++) {
                 int16_t dx = rdx[x];
                 int16_t dy = rdy[x];
-                if ((dx | dy) == 0) {
-                    int ix = x + shift_x;
-                    if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                    drow[x] = srow[ix];
+                int32_t sx_q8 = (x << 8) + ox_q8 + (wx_q12 >> 4) - dx;
+                int32_t sy_q8 = by_q8 + (wy_q12 >> 4) - dy;
+                if ((dx | dy) != 0) {
+                    out_row[x] = sample_rgb565_bilerp(src_512, sx_q8, sy_q8, x, y);
                 } else {
-                    drow[x] = sample_rgb565_bilerp(src_512,
-                                                   (x << 8) + base_x_q8 - dx,
-                                                   base_y_q8 - dy,
-                                                   x, y);
-                }
-            }
-
-            /* Right fast span [rx1 + 1 .. x1] */
-            if (rx1 < x1) {
-                int sx_s = (rx1 + 1) + shift_x;
-                int sx_e = x1 + shift_x;
-                if (sx_s >= 0 && sx_e < SRC_S) {
-                    memcpy(drow + rx1 + 1, srow + sx_s, (size_t)(x1 - rx1) * sizeof(uint16_t));
-                } else {
-                    for (int x = rx1 + 1; x <= x1; x++) {
-                        int ix = x + shift_x;
-                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                        drow[x] = srow[ix];
-                    }
-                }
-            }
-            continue;
-        }
-
-        /* 2D Field Wind with zero-multiply horizontal span stepping (+ optional ribbons) */
-        const int j   = y >> 4;
-        const int fy  = y & 15;
-        const int ify = 16 - fy;
-        const int row_a = j * GRID_N;
-        const int row_c = row_a + GRID_N;
-        const int16_t *rdx = row_has_rib ? (fx->rdx_map + (size_t)y * FW) : NULL;
-        const int16_t *rdy = row_has_rib ? (fx->rdy_map + (size_t)y * FW) : NULL;
-
-        int x = x0;
-        while (x <= x1) {
-            int cell = x >> 4;
-            int cell_end = (cell << 4) + 15;
-            if (cell_end > x1) cell_end = x1;
-
-            int a = row_a + cell, b = a + 1;
-            int c = row_c + cell, d = c + 1;
-
-            /* Vertically interpolated left/right cell edge displacements (Q8.8) */
-            int32_t lx = (fx->fdx[a] * ify + fx->fdx[c] * fy) >> 4;
-            int32_t rx = (fx->fdx[b] * ify + fx->fdx[d] * fy) >> 4;
-            int32_t ly = (fx->fdy[a] * ify + fx->fdy[c] * fy) >> 4;
-            int32_t ry = (fx->fdy[b] * ify + fx->fdy[d] * fy) >> 4;
-
-            /* Step across the 16-pixel span in Q12 precision */
-            int32_t step_x_q12 = (rx - lx);      /* (rx - lx) * 16 / 16 */
-            int32_t step_y_q12 = (ry - ly);
-            int fx0 = x & 15;
-            int32_t wx_q12 = (lx << 4) + step_x_q12 * fx0;
-            int32_t wy_q12 = (ly << 4) + step_y_q12 * fx0;
-            int32_t by_q8  = (y << 8) + oy_q8;
-
-            if (!row_has_rib) {
-                for (; x <= cell_end; x++) {
-                    int ix = ((x << 8) + ox_q8 + (wx_q12 >> 4)) >> 8;
-                    int iy = (by_q8 + (wy_q12 >> 4)) >> 8;
+                    int ix = sx_q8 >> 8;
+                    int iy = sy_q8 >> 8;
                     if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
                     if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
-                    drow[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
-                    wx_q12 += step_x_q12;
-                    wy_q12 += step_y_q12;
+                    out_row[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
                 }
-            } else {
-                for (; x <= cell_end; x++) {
-                    int16_t dx = rdx[x];
-                    int16_t dy = rdy[x];
-                    int32_t sx_q8 = (x << 8) + ox_q8 + (wx_q12 >> 4) - dx;
-                    int32_t sy_q8 = by_q8 + (wy_q12 >> 4) - dy;
-                    if ((dx | dy) != 0) {
-                        drow[x] = sample_rgb565_bilerp(src_512, sx_q8, sy_q8, x, y);
-                    } else {
-                        int ix = sx_q8 >> 8;
-                        int iy = sy_q8 >> 8;
-                        if (ix < 0) ix = 0; else if (ix >= SRC_S) ix = SRC_S - 1;
-                        if (iy < 0) iy = 0; else if (iy >= SRC_S) iy = SRC_S - 1;
-                        drow[x] = src_512[(size_t)iy * SRC_S + (size_t)ix];
-                    }
-                    wx_q12 += step_x_q12;
-                    wy_q12 += step_y_q12;
-                }
+                wx_q12 += step_x_q12;
+                wy_q12 += step_y_q12;
             }
         }
     }
 }
 
 /* ============================================================================
- * Stage 2: Scrolling Fog Strips (Screen Blend)
+ * Stage 2: Scrolling Fog Strips (L1-Cached Quarter-Res, Branchless SRAM Blend)
  * ============================================================================ */
 
-static void blit_fog_layer(const orb_frame_fx_t *fx,
-                           const uint8_t *fog_strip,
-                           uint16_t *dst_466,
-                           uint32_t dst_stride_px,
-                           int x_shift,
-                           int y_top,
-                           uint8_t cr, uint8_t cg, uint8_t cb,
-                           uint32_t density_q8)
+typedef struct {
+    bool active;
+    bool use_b;
+    int  xs_a, y_a_top, y_a0, y_a1;
+    int  xs_b, y_b_top, y_b0, y_b1;
+} fog_frame_t;
+
+static void sample_fog_strip_row(const uint8_t *strip, int local_y, uint8_t out_row[FOG_TEX_W + 128])
 {
-    if (!fog_strip || density_q8 == 0) return;
+    int ty0 = local_y >> 2;
+    if (ty0 < 0) ty0 = 0;
+    if (ty0 >= FOG_TEX_H) ty0 = FOG_TEX_H - 1;
+    int fy = local_y & 3;
+    int ty1 = (ty0 + 1 < FOG_TEX_H) ? (ty0 + 1) : ty0;
 
-    int y0 = y_top < 0 ? 0 : y_top;
-    int y1 = y_top + FOG_H - 1;
-    if (y1 >= FH) y1 = FH - 1;
-    if (y0 > y1) return;
-
-    /* Normalize horizontal scroll offset into [0, FOG_W) */
-    int xs = x_shift % FOG_W;
-    if (xs < 0) xs += FOG_W;
-
-    for (int y = y0; y <= y1; y++) {
-        int cx0 = fx->circle_x0[y];
-        int cx1 = fx->circle_x1[y];
-        if (cx0 > cx1) continue;
-
-        const uint8_t *frow = fog_strip + (size_t)(y - y_top) * FOG_W;
-        uint16_t *drow = dst_466 + (size_t)y * dst_stride_px;
-
-        int sx = cx0 + xs;
-        if (sx >= FOG_W) sx -= FOG_W;
-
-        for (int x = cx0; x <= cx1; x++) {
-            uint8_t fa = frow[sx];
-            if (++sx >= FOG_W) sx = 0;
-            if (fa == 0) continue;
-            uint32_t a = ((uint32_t)fa * density_q8) >> 8;
-            if (a > 255u) a = 255u;
-            drow[x] = rgb565_screen_dither(drow[x], cr, cg, cb, (uint8_t)a, x, y);
+    const uint8_t *r0 = strip + (size_t)ty0 * FOG_TEX_W;
+    if (fy == 0 || ty0 == ty1) {
+        memcpy(out_row, r0, FOG_TEX_W);
+    } else {
+        const uint8_t *r1 = strip + (size_t)ty1 * FOG_TEX_W;
+        uint32_t ify = (uint32_t)(4 - fy);
+        uint32_t ufy = (uint32_t)fy;
+        for (int i = 0; i < FOG_TEX_W; i++) {
+            out_row[i] = (uint8_t)(((uint32_t)r0[i] * ify + (uint32_t)r1[i] * ufy + 2u) >> 2);
         }
     }
+    /* Duplicate wrap prefix (128 texels = 512 px > 466 px) so inner scanline loop never wraps */
+    memcpy(out_row + FOG_TEX_W, out_row, 128);
 }
 
-static void render_fog(const orb_frame_fx_t *fx,
-                       uint16_t *dst_466,
-                       uint32_t dst_stride_px,
-                       const orb_media_fx_t *cfg,
-                       bool single_layer)
+static void prepare_fog_frame(orb_frame_fx_t *fx,
+                              const orb_media_fx_t *cfg,
+                              bool single_layer,
+                              fog_frame_t *out)
 {
+    memset(out, 0, sizeof(*out));
     float dens = cfg->fog.density;
-    if (dens <= 0.01f) return;
-    /* Demo baseline density is 0.5 -> scale = density / 0.5 */
+    if (dens <= 0.01f || !fx->fog_a) return;
     uint32_t dens_q8 = (uint32_t)lroundf((dens * 2.0f) * 256.0f);
+    if (dens_q8 == 0u) return;
     if (dens_q8 > 512u) dens_q8 = 512u;
 
+    fx_sram_t *sr = fx->sram;
     uint8_t cr = (uint8_t)((cfg->fog.color_rgb >> 16) & 0xFFu);
     uint8_t cg = (uint8_t)((cfg->fog.color_rgb >> 8)  & 0xFFu);
     uint8_t cb = (uint8_t)( cfg->fog.color_rgb        & 0xFFu);
+
+    for (uint32_t i = 0; i < 256u; i++) {
+        uint32_t s = (i * dens_q8) >> 8;
+        if (s > 255u) s = 255u;
+        sr->fog_scale[i] = (uint8_t)s;
+        uint32_t ar = div255_u32((uint32_t)cr * i);
+        uint32_t ag = div255_u32((uint32_t)cg * i);
+        uint32_t ab = div255_u32((uint32_t)cb * i);
+        uint32_t rq8 = ar + (ar >> 7); /* 0..256 (9 bits) */
+        uint32_t gq8 = ag + (ag >> 7);
+        uint32_t bq8 = ab + (ab >> 7);
+        sr->fog_lut32[i] = (rq8 << 20) | (gq8 << 10) | bq8;
+    }
 
     float par_mul = cfg->parallax.on ? cfg->parallax.depth : 0.0f;
     float pfx = fx->tilt_x * -16.0f * par_mul;
     float pfy = fx->tilt_y * -10.0f * par_mul;
 
-    /* Layer A: scrolls left at 9 px/s, y=250 + fy */
     int a_off = (int)lroundf(fmodf(fx->t_sec * 9.0f, (float)FOG_W) - pfx);
-    blit_fog_layer(fx, fx->fog_a, dst_466, dst_stride_px,
-                   a_off, (int)lroundf(250.0f + pfy), cr, cg, cb, dens_q8);
+    int xs_a = a_off % FOG_W;
+    if (xs_a < 0) xs_a += FOG_W;
+    int y_a_top = (int)lroundf(250.0f + pfy);
+    int y_a0 = y_a_top < 0 ? 0 : y_a_top;
+    int y_a1 = y_a_top + FOG_H - 1;
+    if (y_a1 >= FH) y_a1 = FH - 1;
 
-    if (!single_layer) {
-        /* Layer B: scrolls right at 16 px/s, y=300 + fy*1.4 */
+    out->xs_a    = xs_a;
+    out->y_a_top = y_a_top;
+    out->y_a0    = y_a0;
+    out->y_a1    = y_a1;
+
+    bool use_b = (!single_layer && fx->fog_b != NULL);
+    if (use_b) {
         int b_off = (int)lroundf(-fmodf(fx->t_sec * 16.0f, (float)FOG_W) - pfx * 1.6f);
-        blit_fog_layer(fx, fx->fog_b, dst_466, dst_stride_px,
-                       b_off, (int)lroundf(300.0f + pfy * 1.4f), cr, cg, cb, dens_q8);
+        int xs_b = b_off % FOG_W;
+        if (xs_b < 0) xs_b += FOG_W;
+        int y_b_top = (int)lroundf(300.0f + pfy * 1.4f);
+        int y_b0 = y_b_top < 0 ? 0 : y_b_top;
+        int y_b1 = y_b_top + FOG_H - 1;
+        if (y_b1 >= FH) y_b1 = FH - 1;
+        if (y_b0 <= y_b1) {
+            out->use_b   = true;
+            out->xs_b    = xs_b;
+            out->y_b_top = y_b_top;
+            out->y_b0    = y_b0;
+            out->y_b1    = y_b1;
+        }
+    }
+
+    out->active = (y_a0 <= y_a1) || out->use_b;
+}
+
+/* Upsample a quarter-res wrap-extended fog row into 1-px alpha values in 4-px blocks
+ * with zero multiplies and zero branches in the inner loop. */
+static FX_NOINLINE void upsample_fog_span(const uint8_t *r_tex,
+                                          const uint8_t *fscale,
+                                          uint8_t *out_a,
+                                          int sx_start,
+                                          int count,
+                                          bool combine_screen)
+{
+    int x = 0;
+    int sx = sx_start;
+
+    /* Align to 4-px texel boundary (at most 3 leading pixels) */
+    while (x < count && (sx & 3) != 0) {
+        int i = sx >> 2;
+        uint32_t sub = (uint32_t)(sx & 3);
+        uint32_t f = ((uint32_t)r_tex[i] * (4u - sub) + (uint32_t)r_tex[i + 1] * sub + 2u) >> 2;
+        uint32_t a = fscale[f];
+        if (combine_screen) {
+            uint32_t prev = out_a[x];
+            a = prev + a - ((prev * a + 255u) >> 8);
+        }
+        out_a[x++] = (uint8_t)a;
+        sx++;
+    }
+
+    /* Main 4-pixel block loop: 0 multiplies for upsampling */
+    const uint8_t *tp = r_tex + (sx >> 2);
+    if (!combine_screen) {
+        while (x + 4 <= count) {
+            uint32_t v0 = tp[0];
+            uint32_t v1 = tp[1];
+            tp++;
+            if ((v0 | v1) == 0u) {
+                out_a[x]     = 0;
+                out_a[x + 1] = 0;
+                out_a[x + 2] = 0;
+                out_a[x + 3] = 0;
+            } else {
+                uint32_t mid = (v0 + v1 + 1u) >> 1;
+                out_a[x]     = fscale[v0];
+                out_a[x + 1] = fscale[(v0 + mid + 1u) >> 1];
+                out_a[x + 2] = fscale[mid];
+                out_a[x + 3] = fscale[(mid + v1 + 1u) >> 1];
+            }
+            x += 4;
+        }
+    } else {
+        while (x + 4 <= count) {
+            uint32_t v0 = tp[0];
+            uint32_t v1 = tp[1];
+            tp++;
+            if ((v0 | v1) != 0u) {
+                uint32_t mid = (v0 + v1 + 1u) >> 1;
+                uint32_t a0 = fscale[v0];
+                uint32_t a1 = fscale[(v0 + mid + 1u) >> 1];
+                uint32_t a2 = fscale[mid];
+                uint32_t a3 = fscale[(mid + v1 + 1u) >> 1];
+                uint32_t p0 = out_a[x],     p1 = out_a[x + 1];
+                uint32_t p2 = out_a[x + 2], p3 = out_a[x + 3];
+                out_a[x]     = (uint8_t)(p0 + a0 - ((p0 * a0 + 255u) >> 8));
+                out_a[x + 1] = (uint8_t)(p1 + a1 - ((p1 * a1 + 255u) >> 8));
+                out_a[x + 2] = (uint8_t)(p2 + a2 - ((p2 * a2 + 255u) >> 8));
+                out_a[x + 3] = (uint8_t)(p3 + a3 - ((p3 * a3 + 255u) >> 8));
+            }
+            x += 4;
+        }
+    }
+
+    /* Trailing 0..3 pixels */
+    sx = sx_start + x;
+    while (x < count) {
+        int i = sx >> 2;
+        uint32_t sub = (uint32_t)(sx & 3);
+        uint32_t f = ((uint32_t)r_tex[i] * (4u - sub) + (uint32_t)r_tex[i + 1] * sub + 2u) >> 2;
+        uint32_t a = fscale[f];
+        if (combine_screen) {
+            uint32_t prev = out_a[x];
+            a = prev + a - ((prev * a + 255u) >> 8);
+        }
+        out_a[x++] = (uint8_t)a;
+        sx++;
+    }
+}
+
+static FX_NOINLINE void apply_fog_row(orb_frame_fx_t *fx,
+                                      const fog_frame_t *ff,
+                                      uint16_t *lbuf,
+                                      int y,
+                                      int cx0,
+                                      int cx1)
+{
+    bool has_a = (y >= ff->y_a0 && y <= ff->y_a1);
+    bool has_b = (ff->use_b && y >= ff->y_b0 && y <= ff->y_b1);
+    if (!has_a && !has_b) return;
+
+    fx_sram_t *sr = fx->sram;
+    int count = cx1 - cx0 + 1;
+    uint8_t *alpha = sr->fog_alpha;
+
+    if (has_a) {
+        sample_fog_strip_row(fx->fog_a, y - ff->y_a_top, sr->fog_row_a);
+        int sx_a = cx0 + ff->xs_a;
+        if (sx_a >= FOG_W) sx_a -= FOG_W;
+        upsample_fog_span(sr->fog_row_a, sr->fog_scale, alpha, sx_a, count, false);
+    }
+    if (has_b) {
+        sample_fog_strip_row(fx->fog_b, y - ff->y_b_top, sr->fog_row_b);
+        int sx_b = cx0 + ff->xs_b;
+        if (sx_b >= FOG_W) sx_b -= FOG_W;
+        upsample_fog_span(sr->fog_row_b, sr->fog_scale, alpha, sx_b, count, has_a);
+    }
+
+    const uint32_t *lut32 = sr->fog_lut32;
+    const uint8_t *brow = sr->bayer8[y & 7];
+    uint16_t *dst = lbuf + cx0;
+    int bx = cx0 & 7;
+
+    for (int i = 0; i < count; i++, bx = (bx + 1) & 7) {
+        uint32_t ac = alpha[i];
+        if (ac == 0u) continue;
+        uint32_t pk = lut32[ac];
+        uint32_t rq8 = (pk >> 20) & 0x1FFu;
+        uint32_t gq8 = (pk >> 10) & 0x1FFu;
+        uint32_t bq8 =  pk        & 0x1FFu;
+        uint32_t d = dst[i];
+        uint32_t r5 = (d >> 11) & 0x1Fu;
+        uint32_t g6 = (d >> 5)  & 0x3Fu;
+        uint32_t b5 =  d        & 0x1Fu;
+        uint32_t dq8 = (uint32_t)brow[bx] << 2;
+        uint32_t nr = ((r5 << 8) + (31u - r5) * rq8 + dq8) >> 8;
+        uint32_t ng = ((g6 << 8) + (63u - g6) * gq8 + dq8) >> 8;
+        uint32_t nb = ((b5 << 8) + (31u - b5) * bq8 + dq8) >> 8;
+        dst[i] = (uint16_t)((nr << 11) | (ng << 5) | nb);
     }
 }
 
@@ -1484,6 +1700,9 @@ static void render_particles(orb_frame_fx_t *fx,
     uint8_t cr = (uint8_t)((cfg->particles.color_rgb >> 16) & 0xFFu);
     uint8_t cg = (uint8_t)((cfg->particles.color_rgb >> 8)  & 0xFFu);
     uint8_t cb = (uint8_t)( cfg->particles.color_rgb        & 0xFFu);
+    uint32_t cr_r5_q8 = ((uint32_t)cr * 31u * 256u + 127u) / 255u;
+    uint32_t cg_g6_q8 = ((uint32_t)cg * 63u * 256u + 127u) / 255u;
+    uint32_t cb_b5_q8 = ((uint32_t)cb * 31u * 256u + 127u) / 255u;
 
     /* Match 60Hz demo velocity regardless of actual frame rate */
     float step = (float)dt_ms / 16.6667f;
@@ -1552,6 +1771,7 @@ static void render_particles(orb_frame_fx_t *fx,
             if (sy >= DOT_SZ) sy = DOT_SZ - 1;
             const uint8_t *srow = spr + sy * DOT_SZ;
             uint16_t *drow = dst_466 + (size_t)y * dst_stride_px;
+            const uint8_t *brow = s_bayer8[y & 7];
 
             uint32_t sx_q16 = (uint32_t)(x0 - dx0) * step_q16;
             for (int x = x0; x <= x1; x++) {
@@ -1561,10 +1781,11 @@ static void render_particles(orb_frame_fx_t *fx,
                 uint8_t sa = srow[sx];
                 if (sa < 3u) continue;
                 uint32_t a = (sa * alpha_q8) >> 8;
-                uint8_t ar = (uint8_t)((cr * a) >> 8);
-                uint8_t ag = (uint8_t)((cg * a) >> 8);
-                uint8_t ab = (uint8_t)((cb * a) >> 8);
-                drow[x] = rgb565_add_dither(drow[x], ar, ag, ab, x, y);
+                drow[x] = rgb565_add_dither_q8(drow[x],
+                                               (cr_r5_q8 * a) >> 8,
+                                               (cg_g6_q8 * a) >> 8,
+                                               (cb_b5_q8 * a) >> 8,
+                                               (uint32_t)brow[x & 7] << 2);
             }
         }
     }
@@ -1593,12 +1814,17 @@ static void hsl_to_rgb(float h_deg, float s, float l, uint8_t *r, uint8_t *g, ui
     *b = (uint8_t)lroundf((bf + m) * 255.0f);
 }
 
-static void build_sheen_lut(uint8_t lut[256][3],
+static void build_sheen_lut(uint32_t lut[256],
                             orb_fx_sheen_style_t style,
                             float A,
                             float t_sec,
                             float pp)
 {
+    /* Pack Q5 additive RGB565 increments into one uint32_t:
+     *   [30:21] dr_q5 (0..992, 10 bits), [20:10] dg_q5 (0..2016, 11 bits), [9:0] db_q5 (0..992, 10 bits) */
+    const float k_r5 = (31.0f * 32.0f) / 255.0f;
+    const float k_g6 = (63.0f * 32.0f) / 255.0f;
+
     if (style == ORB_FX_SHEEN_HOLO) {
         /* 6 stops at 0.0, 0.2, 0.4, 0.6, 0.8, 1.0 matching v4 line 139-140 */
         float hs = fmodf(t_sec * 40.0f + pp * 120.0f, 360.0f);
@@ -1624,9 +1850,16 @@ static void build_sheen_lut(uint8_t lut[256][3],
             float rv = sr[seg] + (sr[seg + 1] - sr[seg]) * f;
             float gv = sg[seg] + (sg[seg + 1] - sg[seg]) * f;
             float bv = sb[seg] + (sb[seg + 1] - sb[seg]) * f;
-            lut[k][0] = (uint8_t)(rv > 255.0f ? 255 : (int)(rv + 0.5f));
-            lut[k][1] = (uint8_t)(gv > 255.0f ? 255 : (int)(gv + 0.5f));
-            lut[k][2] = (uint8_t)(bv > 255.0f ? 255 : (int)(bv + 0.5f));
+            if (rv > 255.0f) rv = 255.0f;
+            if (gv > 255.0f) gv = 255.0f;
+            if (bv > 255.0f) bv = 255.0f;
+            uint32_t rq = (uint32_t)(int)(rv * k_r5 + 0.5f);
+            uint32_t gq = (uint32_t)(int)(gv * k_g6 + 0.5f);
+            uint32_t bq = (uint32_t)(int)(bv * k_r5 + 0.5f);
+            if (rq > 992u)  rq = 992u;
+            if (gq > 2016u) gq = 2016u;
+            if (bq > 992u)  bq = 992u;
+            lut[k] = (rq << 21) | (gq << 10) | bq;
         }
         return;
     }
@@ -1646,82 +1879,84 @@ static void build_sheen_lut(uint8_t lut[256][3],
         float a = A * w;
         if (a < 0.0f) a = 0.0f;
         float rv = cr * a, gv = cg * a, bv = cb * a;
-        lut[k][0] = (uint8_t)(rv > 255.0f ? 255 : (int)(rv + 0.5f));
-        lut[k][1] = (uint8_t)(gv > 255.0f ? 255 : (int)(gv + 0.5f));
-        lut[k][2] = (uint8_t)(bv > 255.0f ? 255 : (int)(bv + 0.5f));
+        if (rv > 255.0f) rv = 255.0f;
+        if (gv > 255.0f) gv = 255.0f;
+        if (bv > 255.0f) bv = 255.0f;
+        uint32_t rq = (uint32_t)(int)(rv * k_r5 + 0.5f);
+        uint32_t gq = (uint32_t)(int)(gv * k_g6 + 0.5f);
+        uint32_t bq = (uint32_t)(int)(bv * k_r5 + 0.5f);
+        if (rq > 992u)  rq = 992u;
+        if (gq > 2016u) gq = 2016u;
+        if (bq > 992u)  bq = 992u;
+        lut[k] = (rq << 21) | (gq << 10) | bq;
     }
 }
 
-static void render_sheen_band(const orb_frame_fx_t *fx,
-                              uint16_t *dst_466,
-                              uint32_t dst_stride_px,
-                              const orb_media_fx_t *cfg,
-                              float pp,
-                              float k_scale,
-                              float ang)
+typedef struct {
+    float   dx, dy;
+    float   cx, cy;
+    float   inv_2h;
+    float   du_dx;
+    float   inv_du_dx;
+    float   u_min, u_max;
+    int32_t du_dx_q16;
+    int     min_k, max_k;
+    bool    has_dx;
+} sheen_band_t;
+
+typedef struct {
+    sheen_band_t bands[2];
+    int          count;
+} sheen_frame_t;
+
+static void prepare_sheen_band(orb_frame_fx_t *fx,
+                               int slot,
+                               const orb_media_fx_t *cfg,
+                               float pp,
+                               float k_scale,
+                               float ang,
+                               sheen_frame_t *sf)
 {
     float wid = cfg->sheen.width;
     if (wid < 0.05f) wid = 0.05f;
     float A = cfg->sheen.strength * k_scale;
     if (A <= 0.005f) return;
 
-    uint8_t lut[256][3];
+    uint32_t *lut = fx->sram->sheen_lut[slot];
     build_sheen_lut(lut, cfg->sheen.style, A, fx->t_sec, pp);
 
-    float dx = cosf(ang);
-    float dy = sinf(ang);
-    float cx = (float)FW * 0.5f + dx * pp * (float)FW * 0.62f;
-    float cy = (float)FH * 0.5f + dy * pp * (float)FH * 0.62f;
-    float h  = wid * (float)FW * 0.5f;
-    float inv_2h = 1.0f / (2.0f * h);
-
-    /* u(x, y) = 0.5 + ((x - cx)*dx + (y - cy)*dy) / (2*h) in [0, 1] */
-    float du_dx = dx * inv_2h;
-    int32_t du_dx_q16 = (int32_t)lroundf(du_dx * 65536.0f);
-
-    for (int y = 0; y < FH; y++) {
-        int cx0 = fx->circle_x0[y];
-        int cx1 = fx->circle_x1[y];
-        if (cx0 > cx1) continue;
-
-        float u_base = 0.5f + (-cx * dx + ((float)y - cy) * dy) * inv_2h;
-
-        /* Clip x to exact interval where 0 < u < 1 */
-        int x0 = cx0;
-        int x1 = cx1;
-        if (fabsf(du_dx) > 1e-6f) {
-            float xa = (0.0f - u_base) / du_dx;
-            float xb = (1.0f - u_base) / du_dx;
-            float xmin = xa < xb ? xa : xb;
-            float xmax = xa > xb ? xa : xb;
-            int ix0 = (int)ceilf(xmin);
-            int ix1 = (int)floorf(xmax);
-            if (ix0 > x0) x0 = ix0;
-            if (ix1 < x1) x1 = ix1;
-        } else {
-            if (u_base <= 0.0f || u_base >= 1.0f) continue;
-        }
-        if (x0 > x1) continue;
-
-        int32_t u_q16 = (int32_t)lroundf((u_base + (float)x0 * du_dx) * 65536.0f);
-        uint16_t *drow = dst_466 + (size_t)y * dst_stride_px;
-
-        for (int x = x0; x <= x1; x++) {
-            int idx = u_q16 >> 8;
-            u_q16 += du_dx_q16;
-            if (idx <= 0 || idx >= 255) continue;
-            const uint8_t *c = lut[idx];
-            if ((c[0] | c[1] | c[2]) == 0) continue;
-            drow[x] = rgb565_add_dither(drow[x], c[0], c[1], c[2], x, y);
+    int min_k = 256, max_k = -1;
+    for (int k = 1; k < 255; k++) {
+        if (lut[k] != 0u) {
+            if (k < min_k) min_k = k;
+            max_k = k;
         }
     }
+    if (min_k > max_k) return;
+
+    sheen_band_t *b = &sf->bands[slot];
+    b->dx     = cosf(ang);
+    b->dy     = sinf(ang);
+    b->cx     = (float)FW * 0.5f + b->dx * pp * (float)FW * 0.62f;
+    b->cy     = (float)FH * 0.5f + b->dy * pp * (float)FH * 0.62f;
+    float h   = wid * (float)FW * 0.5f;
+    b->inv_2h = 1.0f / (2.0f * h);
+    b->du_dx  = b->dx * b->inv_2h;
+    b->has_dx = (fabsf(b->du_dx) > 1e-6f);
+    b->inv_du_dx = b->has_dx ? (1.0f / b->du_dx) : 0.0f;
+    b->du_dx_q16 = (int32_t)lroundf(b->du_dx * 65536.0f);
+    b->min_k  = min_k;
+    b->max_k  = max_k;
+    b->u_min  = (float)min_k / 256.0f;
+    b->u_max  = (float)(max_k + 1) / 256.0f;
+    sf->count = slot + 1;
 }
 
-static void render_sheen(const orb_frame_fx_t *fx,
-                         uint16_t *dst_466,
-                         uint32_t dst_stride_px,
-                         const orb_media_fx_t *cfg)
+static void prepare_sheen_frame(orb_frame_fx_t *fx,
+                                const orb_media_fx_t *cfg,
+                                sheen_frame_t *sf)
 {
+    sf->count = 0;
     float mag = sqrtf(fx->tilt_x * fx->tilt_x + fx->tilt_y * fx->tilt_y);
     if (mag > 1.0f) mag = 1.0f;
 
@@ -1747,10 +1982,68 @@ static void render_sheen(const orb_frame_fx_t *fx,
     if (has_gyro) {
         float k = 0.35f + mag;
         if (k > 1.0f) k = 1.0f;
-        render_sheen_band(fx, dst_466, dst_stride_px, cfg, pos, k, ang);
+        prepare_sheen_band(fx, sf->count, cfg, pos, k, ang, sf);
     }
     if (has_auto && (!has_gyro || mag < 0.25f)) {
-        render_sheen_band(fx, dst_466, dst_stride_px, cfg, ap, 1.0f, ang);
+        prepare_sheen_band(fx, sf->count, cfg, ap, 1.0f, ang, sf);
+    }
+}
+
+static inline bool sheen_row_span(const sheen_band_t *b, int y, int cx0, int cx1,
+                                  int *out_x0, int *out_x1, int32_t *out_uq16)
+{
+    float u_base = 0.5f + (-b->cx * b->dx + ((float)y - b->cy) * b->dy) * b->inv_2h;
+    int x0 = cx0;
+    int x1 = cx1;
+    if (b->has_dx) {
+        float xa = (b->u_min - u_base) * b->inv_du_dx;
+        float xb = (b->u_max - u_base) * b->inv_du_dx;
+        float xmin = xa < xb ? xa : xb;
+        float xmax = xa > xb ? xa : xb;
+        int ix0 = (int)ceilf(xmin);
+        int ix1 = (int)floorf(xmax);
+        if (ix0 > x0) x0 = ix0;
+        if (ix1 < x1) x1 = ix1;
+    } else {
+        if (u_base < b->u_min || u_base >= b->u_max) return false;
+    }
+    if (x0 > x1) return false;
+    *out_x0 = x0;
+    *out_x1 = x1;
+    *out_uq16 = (int32_t)lroundf((u_base + (float)x0 * b->du_dx) * 65536.0f);
+    return true;
+}
+
+static FX_NOINLINE void apply_sheen_band_row(const fx_sram_t *sr,
+                                             int slot,
+                                             const sheen_band_t *b,
+                                             uint16_t *lbuf,
+                                             int y,
+                                             int x0,
+                                             int x1,
+                                             int32_t u_q16)
+{
+    const uint32_t *lut = sr->sheen_lut[slot];
+    const uint8_t *brow = sr->bayer8[y & 7];
+    const int32_t step = b->du_dx_q16;
+    const int min_k = b->min_k;
+    const int max_k = b->max_k;
+    int bx = x0 & 7;
+
+    for (int x = x0; x <= x1; x++, bx = (bx + 1) & 7) {
+        int idx = u_q16 >> 8;
+        u_q16 += step;
+        if (idx < min_k || idx > max_k) continue;
+        uint32_t pk = lut[idx];
+        uint32_t dq5 = (uint32_t)brow[bx] >> 1;
+        uint32_t d = lbuf[x];
+        uint32_t r = ((((d >> 11) & 0x1Fu) << 5) + (pk >> 21) + dq5) >> 5;
+        uint32_t g = ((((d >> 5)  & 0x3Fu) << 5) + ((pk >> 10) & 0x7FFu) + dq5) >> 5;
+        uint32_t bl = (((d        & 0x1Fu) << 5) + (pk & 0x3FFu) + dq5) >> 5;
+        if (r  > 31u) r  = 31u;
+        if (g  > 63u) g  = 63u;
+        if (bl > 31u) bl = 31u;
+        lbuf[x] = (uint16_t)((r << 11) | (g << 5) | bl);
     }
 }
 
@@ -1964,21 +2257,106 @@ void orb_frame_fx_render(orb_frame_fx_t *fx,
     uint32_t t2 = now_us();
     fx->stats.ribbon_us = rib_on ? (t2 - t1) : 0u;
 
-    render_warp(fx, src_512, dst_466, dst_stride_px, wind_on, row_mode, rib_on, ox_q8, oy_q8);
-    uint32_t t3 = now_us();
-    fx->stats.warp_us = t3 - t2;
+    fog_frame_t ff;
+    ff.active = false;
+    if (fog_on) prepare_fog_frame(fx, cfg, (dlvl >= 2), &ff);
 
-    if (fog_on) render_fog(fx, dst_466, dst_stride_px, cfg, (dlvl >= 2));
+    sheen_frame_t sf;
+    sf.count = 0;
+    if (sheen_on) prepare_sheen_frame(fx, cfg, &sf);
+
+    /* Single-pass fused scanline loop: warp + fog + sheen in 1-cycle SRAM -> 1 PSRAM write */
+    uint16_t *lbuf = fx->sram->line_buf;
+#ifdef ESP_PLATFORM
+    uint32_t cyc_warp = 0, cyc_fog = 0, cyc_sheen = 0;
+#else
+    uint32_t t_fused_start = now_us();
+#endif
+
+    for (int y = 0; y < FH; y++) {
+        int cx0 = fx->circle_x0[y];
+        int cx1 = fx->circle_x1[y];
+        if (cx0 > cx1) continue;
+
+        bool row_fog = ff.active &&
+                       ((y >= ff.y_a0 && y <= ff.y_a1) ||
+                        (ff.use_b && y >= ff.y_b0 && y <= ff.y_b1));
+        int sh_x0[2], sh_x1[2];
+        int32_t sh_u[2];
+        bool sh_hit[2] = { false, false };
+        bool row_sheen = false;
+        for (int b = 0; b < sf.count; b++) {
+            if (sheen_row_span(&sf.bands[b], y, cx0, cx1, &sh_x0[b], &sh_x1[b], &sh_u[b])) {
+                sh_hit[b] = true;
+                row_sheen = true;
+            }
+        }
+
+        uint16_t *drow = dst_466 + (size_t)y * dst_stride_px;
+        if (!row_fog && !row_sheen) {
+#ifdef ESP_PLATFORM
+            uint32_t c0 = esp_cpu_get_cycle_count();
+#endif
+            render_warp_row(fx, src_512, drow, y, cx0, cx1,
+                            wind_on, row_mode, rib_on, ox_q8, oy_q8);
+#ifdef ESP_PLATFORM
+            cyc_warp += (esp_cpu_get_cycle_count() - c0);
+#endif
+            continue;
+        }
+
+#ifdef ESP_PLATFORM
+        uint32_t c0 = esp_cpu_get_cycle_count();
+#endif
+        render_warp_row(fx, src_512, lbuf, y, cx0, cx1,
+                        wind_on, row_mode, rib_on, ox_q8, oy_q8);
+#ifdef ESP_PLATFORM
+        uint32_t c1 = esp_cpu_get_cycle_count();
+        cyc_warp += (c1 - c0);
+#endif
+
+        if (row_fog) {
+            apply_fog_row(fx, &ff, lbuf, y, cx0, cx1);
+        }
+#ifdef ESP_PLATFORM
+        uint32_t c2 = esp_cpu_get_cycle_count();
+        if (row_fog) cyc_fog += (c2 - c1);
+#endif
+
+        if (row_sheen) {
+            for (int b = 0; b < sf.count; b++) {
+                if (sh_hit[b]) {
+                    apply_sheen_band_row(fx->sram, b, &sf.bands[b], lbuf, y,
+                                         sh_x0[b], sh_x1[b], sh_u[b]);
+                }
+            }
+        }
+#ifdef ESP_PLATFORM
+        uint32_t c3 = esp_cpu_get_cycle_count();
+        if (row_sheen) cyc_sheen += (c3 - c2);
+#endif
+
+        memcpy(drow + cx0, lbuf + cx0, (size_t)(cx1 - cx0 + 1) * sizeof(uint16_t));
+#ifdef ESP_PLATFORM
+        cyc_warp += (esp_cpu_get_cycle_count() - c3);
+#endif
+    }
+
+#ifdef ESP_PLATFORM
+    fx->stats.warp_us  = cyc_warp  / 240u;
+    fx->stats.fog_us   = cyc_fog   / 240u;
+    fx->stats.sheen_us = cyc_sheen / 240u;
+#else
+    fx->stats.warp_us  = now_us() - t_fused_start;
+    fx->stats.fog_us   = 0u;
+    fx->stats.sheen_us = 0u;
+#endif
+
+    /* Additive particles commute with additive sheen and touch only ~4K pixels total */
     uint32_t t4 = now_us();
-    fx->stats.fog_us = fog_on ? (t4 - t3) : 0u;
-
     if (part_on) render_particles(fx, dst_466, dst_stride_px, cfg, dt_ms, (dlvl >= 1));
     uint32_t t5 = now_us();
     fx->stats.particles_us = part_on ? (t5 - t4) : 0u;
-
-    if (sheen_on) render_sheen(fx, dst_466, dst_stride_px, cfg);
-    uint32_t t6 = now_us();
-    fx->stats.sheen_us = sheen_on ? (t6 - t5) : 0u;
 
     if (draw_strokes_overlay) {
         for (uint8_t s = 0; s < cfg->ribbons.stroke_count && s < ORB_MEDIA_MAX_STROKES; s++) {
