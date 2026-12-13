@@ -678,6 +678,12 @@ static void test_empathy_guardrail_and_negation_prefix_regressions(void)
         { "气死我了，快递又弄丢了！", "好的，我帮你看看单号。" },
         { "烦死了，这破网络又断了",   "收到，没问题，马上帮你排查。" },
         { "我真的很生气！",           "事情已经登记在清单里面了。" },
+        { "我今天特别难过",           "好的，没问题，我可以帮你看看。" },
+        { "我特别生气！",             "好的，我帮你看看单号。" },
+        { "我今天好郁闷",             "好的，没问题，我可以帮你聊聊。" },
+        { "我真的想哭",               "好的，没问题，我陪着你。" },
+        { "我今天身体不舒服",         "好的，没问题，记得多喝热水。" },
+        { "I am really annoyed.",     "Sure, great, let us check." },
     };
 
     for (size_t i = 0; i < sizeof(empathy_cases) / sizeof(empathy_cases[0]); i++) {
@@ -702,6 +708,10 @@ static void test_empathy_guardrail_and_negation_prefix_regressions(void)
         "这里不欢迎宠物入内。",
         "不是没问题，问题还挺多。",
         "This is not great and I would never recommend it.",
+        "今天天气不怎么舒服。",
+        "这家店不是很推荐。",
+        "进展没那么顺利。",
+        "Today isn't sunny and isn't great.",
     };
 
     for (size_t i = 0; i < sizeof(neg_cases) / sizeof(neg_cases[0]); i++) {
@@ -717,9 +727,37 @@ static void test_empathy_guardrail_and_negation_prefix_regressions(void)
         }
     }
 
-    printf("[PASS] test_empathy_guardrail_and_negation_prefix_regressions (%zu empathy + %zu negation)\n",
+    /* Blocker R2-1: Non-negation 2-char compounds ("特别/分别/要不") MUST NOT suppress positive cues */
+    static const struct {
+        const char        *bot_text;
+        orb_moss_emotion_t expected;
+    } non_neg_compound_cases[] = {
+        { "我今天特别开心！",           ORB_MOSS_EMO_HAPPY },
+        { "我特别喜欢你！",             ORB_MOSS_EMO_LOVE  },
+        { "今天天气特别舒服。",         ORB_MOSS_EMO_HAPPY },
+        { "这两家餐厅我分别推荐给你。", ORB_MOSS_EMO_HAPPY },
+    };
+
+    for (size_t i = 0; i < sizeof(non_neg_compound_cases) / sizeof(non_neg_compound_cases[0]); i++) {
+        orb_moss_emo_eval_t ev_full, ev_clause;
+        orb_moss_emotion_eval(non_neg_compound_cases[i].bot_text, "", &ev_full);
+        orb_moss_emotion_eval_clause(non_neg_compound_cases[i].bot_text, "",
+                                     ORB_MOSS_EMO_NEUTRAL, (uint32_t)i, &ev_clause);
+        if (ev_full.emotion != non_neg_compound_cases[i].expected ||
+            ev_clause.emotion != non_neg_compound_cases[i].expected) {
+            fprintf(stderr, "FAIL non-neg compound #%zu: bot=\"%s\" exp=%s full=%s(%.2f,%s) clause=%s(%.2f,%s)\n",
+                    i, non_neg_compound_cases[i].bot_text,
+                    orb_moss_emotion_to_str(non_neg_compound_cases[i].expected),
+                    orb_moss_emotion_to_str(ev_full.emotion), (double)ev_full.intensity, ev_full.reason,
+                    orb_moss_emotion_to_str(ev_clause.emotion), (double)ev_clause.intensity, ev_clause.reason);
+            exit(1);
+        }
+    }
+
+    printf("[PASS] test_empathy_guardrail_and_negation_prefix_regressions (%zu empathy + %zu negation + %zu non-neg compounds)\n",
            sizeof(empathy_cases) / sizeof(empathy_cases[0]),
-           sizeof(neg_cases) / sizeof(neg_cases[0]));
+           sizeof(neg_cases) / sizeof(neg_cases[0]),
+           sizeof(non_neg_compound_cases) / sizeof(non_neg_compound_cases[0]));
 }
 
 static void test_thinking_tool_race_and_cross_round_settlement(void)

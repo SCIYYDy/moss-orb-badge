@@ -468,9 +468,9 @@ static const orb_moss_emo_rule_t s_emo_rules[] = {
  * (e.g., user "我好难过" -> bot comforting leans SAD/LOVE and suppresses HAPPY).
  */
 static const emo_context_rule_t s_ctx_rules[] = {
-    { ORB_MOSS_EMO_SAD,       0.38f, ORB_MOSS_EMO_SAD,       +0.64f, true  },
-    { ORB_MOSS_EMO_SAD,       0.38f, ORB_MOSS_EMO_LOVE,      +0.48f, false },
-    { ORB_MOSS_EMO_ANGRY,     0.40f, ORB_MOSS_EMO_ANGRY,     +0.28f, true  },
+    { ORB_MOSS_EMO_SAD,       0.31f, ORB_MOSS_EMO_SAD,       +0.64f, true  },
+    { ORB_MOSS_EMO_SAD,       0.31f, ORB_MOSS_EMO_LOVE,      +0.48f, false },
+    { ORB_MOSS_EMO_ANGRY,     0.36f, ORB_MOSS_EMO_ANGRY,     +0.28f, true  },
     { ORB_MOSS_EMO_LOVE,      0.65f, ORB_MOSS_EMO_LOVE,      +0.35f, false },
     { ORB_MOSS_EMO_SLEEPY,    0.65f, ORB_MOSS_EMO_SLEEPY,    +0.35f, false },
     { ORB_MOSS_EMO_HAPPY,     0.75f, ORB_MOSS_EMO_HAPPY,     +0.25f, false },
@@ -549,8 +549,21 @@ static bool has_negation_prefix_at(const char *text, size_t pos, const char *pat
         return false;
     }
 
+    /* Exclude non-negation 2-character compounds ending in "别/不/非" (e.g. "特别开心",
+     * "分别推荐", "要不帮你", "我特别难过") before checking single-character negation prefixes. */
+    static const char *const k_non_neg_compounds_zh[] = {
+        "特别", "分别", "个别", "告别", "识别", "差别", "区别", "级别", "类别",
+        "要不", "岂不", "莫非", "无非", "是非", "除非",
+    };
+    for (size_t k = 0; k < sizeof(k_non_neg_compounds_zh) / sizeof(k_non_neg_compounds_zh[0]); k++) {
+        if (ends_with_literal_at(text, pos, k_non_neg_compounds_zh[k], false)) {
+            return false;
+        }
+    }
+
     /* General Chinese negation prefixes immediately preceding a positive cue */
     static const char *const k_neg_zh[] = {
+        "不是很", "不怎么", "不那么", "没那么", "没什么",
         "不太", "不是", "还没", "并不", "不算", "不够", "并非",
         "没有", "不要", "不再",
         "不", "没", "未", "别", "非",
@@ -561,9 +574,12 @@ static bool has_negation_prefix_at(const char *text, size_t pos, const char *pat
         }
     }
 
-    /* English negation prefixes ("not ", "no ", "never ") */
+    /* English negation prefixes ("not ", "no ", "never ", and common contractions) */
     static const char *const k_neg_en[] = {
         "not ", "no ", "never ",
+        "isn't ", "aren't ", "wasn't ",
+        "don't ", "doesn't ", "didn't ",
+        "can't ", "cannot ", "won't ",
     };
     for (size_t k = 0; k < sizeof(k_neg_en) / sizeof(k_neg_en[0]); k++) {
         if (ends_with_literal_at(text, pos, k_neg_en[k], true)) {
@@ -898,7 +914,7 @@ static void eval_emotion_core(const char *bot_text, const char *user_text,
 
     /* When user is distressed (sad), empathetic concern outranks everyday questioning ("怎么了？")
      * unless bot explicitly says strong analytical cues ("让我想想"). */
-    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.38f && !bot_explicit_laugh) {
+    if (user_scores[ORB_MOSS_EMO_SAD] >= 0.31f && !bot_explicit_laugh) {
         if (bot_scores[ORB_MOSS_EMO_THINKING] < 1.10f) {
             bot_scores[ORB_MOSS_EMO_THINKING] *= 0.45f;
         }
