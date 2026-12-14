@@ -1,6 +1,6 @@
 # moss-orb-badge Electronic Frame Deterministic Screenshot Script
 # Run from repo root:
-#   ./sim/build/orb_sim --script sim/scripts/frame_capture.txt --out docs/screenshots/p1/frame
+#   ./sim/build/orb_sim --fake --script sim/scripts/frame_capture.txt --out docs/screenshots/p1/frame
 
 # 1. Boot on Home (pos 0: MOSS), swipe left to pos 1 (电子挂画), tap to enter
 wait 64
@@ -14,83 +14,161 @@ wait 420
 assert_app frame
 assert_state awake non_black
 
-# 2. Pure full-bleed artwork view (zero visible controls)
+# 2. Pure full-bleed built-in sunset artwork view (zero visible controls)
 shot 01_view_default.png
 
-# 3. Tap -> 3.5-second circular HUD overlay (2 symmetric buttons: 语音生图 + 扫码传图)
+# 3. Tap -> 3.5-second circular HUD overlay (3 symmetric buttons: 语音生图 + 描绘飘带 + 扫码传图)
 tap 233 233 64
 wait 96
 shot 02_info_overlay.png
 
-# 4. Tap Upload QR button (right button at 304, 312) -> placeholder QR sheet
-tap 304 312 64
+# 4. Tap Draw Ribbon button (center at 233, 290) -> enter ribbon drawing mode (static paused canvas)
+tap 233 290 64
+wait 120
+assert_app frame
+assert_state awake non_black
+shot 03_ribbon_draw_empty.png
+
+# 5. Hand-draw 2 smooth flow paths (sky clouds + shimmering twilight lake ripples)
+down 95 178
+drag_to 233 168 110
+drag_to 365 180 110
+up
+wait 80
+down 105 344
+drag_to 233 348 110
+drag_to 360 342 110
+up
 wait 96
-shot 03_qr_placeholder.png
+assert_app frame
+assert_state awake non_black
+shot 04_ribbon_draw_paths.png
+
+# 6. Tap Done (295, 388) -> instant sparse build & live pure pixel flow on fallback sunset (t0 vs t1)
+tap 295 388 64
+wait 96
+assert_app frame
+assert_state awake non_black
+shot 05_ribbon_flow_t0.png
+wait 380
+assert_app frame
+assert_state awake non_black
+shot 06_ribbon_flow_t1.png
+
+# 7. Tap center -> 3-button HUD shows restrained active highlight on 描绘飘带
+tap 233 233 64
+wait 96
+shot 07_hud_ribbon_active.png
+
+# 8. Enter Draw Ribbon -> clear both strokes (two taps on Undo/Clear at 171, 388) -> Done -> static view
+tap 233 290 64
+wait 96
+tap 171 388 64
+wait 80
+tap 171 388 64
+wait 80
+tap 295 388 64
+wait 120
+assert_app frame
+assert_state awake non_black
+shot 08_ribbon_cleared_static.png
+
+# 9. Tap HUD -> tap Upload QR button (right button at 340, 296) -> placeholder QR sheet
+tap 233 233 64
+wait 96
+tap 340 296 64
+wait 96
+shot 09_qr_placeholder.png
 # Tap to dismiss QR back to View
 tap 233 233 64
 wait 96
 
-# 5. Open HUD again -> tap Voice Generate button (left button at 162, 312) -> tap-mode recording
+# 10. Open HUD again -> tap Voice Generate button (left button at 126, 296) -> tap-mode recording
 tap 233 233 64
 wait 96
-tap 162 312 64
+tap 126 296 64
 wait 320
 assert_app frame
 assert_state awake non_black
-shot 04_voice_recording_tap.png
+shot 10_voice_recording_tap.png
 # Tap center to stop recording -> short ASR delay (~350ms) -> Preset Picker (国风仙侠)
 tap 233 233 64
 wait 520
 assert_app frame
 assert_state awake non_black
-shot 05_preset_xianxia.png
+shot 11_preset_xianxia.png
 
-# 6. Swipe left to select Preset 2 (赛博霓虹)
+# 11. Swipe left to select Preset 2 (赛博霓虹)
 down 350 233
 drag_to 120 233 140
 up
 wait 200
 assert_app frame
 assert_state awake non_black
-shot 06_preset_cyber.png
+shot 12_preset_cyber.png
 
-# 7. Tap Generate button (233, 398) -> ~10s Waiting Animation
+# 12. Tap Generate button (233, 398) -> ~10s Waiting Animation
 tap 233 398 64
 wait 2400
 assert_app frame
 assert_state awake non_black
-shot 07_generating_early.png
+shot 13_generating_early.png
 wait 4800
 assert_app frame
 assert_state awake non_black
-shot 08_generating_late.png
+shot 14_generating_late.png
 
-# 8. Wait for fake backend to complete (~9.6s total) -> Clean Preview
+# 13. Wait for fake backend to complete (~9.6s total) -> Clean Preview
 wait 3200
 assert_app frame
 assert_state awake non_black
-shot 09_preview_generated.png
+shot 15_preview_generated.png
 
-# 9. Tap Keep button (233, 374) -> atomic write to current.orbm & return to pure View
+# 14. Tap Keep button (233, 374) -> atomic write to current.orbm & return to pure View
 tap 233 374 64
 wait 320
 assert_app frame
 assert_state awake non_black
-shot 10_saved_new_art.png
+shot 16_saved_new_art.png
 
-# 10. Verify long-press directly on View also opens hold-to-speak recording
+# 15. Draw ribbons along flowing cape & hair on persisted AI .orbm artwork -> verify live flow t0 vs t1
+tap 233 233 64
+wait 96
+tap 233 290 64
+wait 96
+down 195 112
+drag_to 120 118 90
+drag_to 68 140 90
+up
+wait 64
+down 278 216
+drag_to 342 234 90
+drag_to 400 246 90
+up
+wait 80
+tap 295 388 64
+wait 96
+assert_app frame
+assert_state awake non_black
+shot 17_orbm_ribbon_t0.png
+wait 380
+assert_app frame
+assert_state awake non_black
+shot 18_orbm_ribbon_t1.png
+
+# 16. Verify long-press directly on View also opens hold-to-speak recording
 down 233 233
 wait 720
 assert_app frame
 assert_state awake non_black
-shot 11_voice_recording_hold.png
+shot 19_voice_recording_hold.png
 up
 wait 520
 assert_app frame
 assert_state awake non_black
-shot 12_preset_from_hold.png
+shot 20_preset_from_hold.png
 
-# 11. Press PWR (H) to cleanly exit Frame back to Home
+# 17. Press PWR (H) to cleanly exit Frame back to Home
 key H
 wait 320
 assert_app home

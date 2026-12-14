@@ -34,6 +34,14 @@ static int           s_ops_off_count = 0;
 static int           s_ops_on_count  = 0;
 static uint8_t       s_brightness    = 0;
 
+/* Simulated pointer & flush-area instrumentation for partial dirty-rect verification */
+static int32_t       s_ptr_x         = TEST_W / 2;
+static int32_t       s_ptr_y         = TEST_H / 2;
+static bool          s_ptr_down      = false;
+static uint32_t      s_flush_calls   = 0;
+static uint64_t      s_flush_px      = 0;
+static bool          s_flush_oob     = false;
+
 /* Minimal 16x16 solid warm-orange baseline JPEG (4:2:0, valid JFIF for tjpgd) */
 static const uint8_t k_valid_jpeg[] = {
     0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0x01,
@@ -93,17 +101,34 @@ static const uint8_t k_valid_jpeg[] = {
 
 static void disp_flush_dummy(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
-    (void)area;
     (void)px_map;
+    if (area) {
+        if (area->x1 < 0 || area->y1 < 0 || area->x2 >= TEST_W || area->y2 >= TEST_H) {
+            s_flush_oob = true;
+        }
+        int32_t w = area->x2 - area->x1 + 1;
+        int32_t h = area->y2 - area->y1 + 1;
+        if (w > 0 && h > 0) {
+            s_flush_px += (uint64_t)w * (uint64_t)h;
+        }
+    }
+    s_flush_calls++;
     lv_display_flush_ready(disp);
+}
+
+static void reset_flush_counters(void)
+{
+    s_flush_calls = 0;
+    s_flush_px    = 0;
+    s_flush_oob   = false;
 }
 
 static void ptr_read_cb(lv_indev_t *indev, lv_indev_data_t *data)
 {
     (void)indev;
-    data->point.x = TEST_W / 2;
-    data->point.y = TEST_H / 2;
-    data->state = LV_INDEV_STATE_RELEASED;
+    data->point.x = s_ptr_x;
+    data->point.y = s_ptr_y;
+    data->state = s_ptr_down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
 }
 
 static uint32_t test_tick_cb(void) { return s_now_ms; }
@@ -191,6 +216,10 @@ static void reset_fs_and_ui(void)
     s_ops_on_count = 0;
     s_be_cancel_calls = 0;
     s_back_enabled = true;
+    s_ptr_x = TEST_W / 2;
+    s_ptr_y = TEST_H / 2;
+    s_ptr_down = false;
+    reset_flush_counters();
 
     lv_obj_clean(lv_screen_active());
     lv_obj_clean(lv_layer_top());
@@ -226,6 +255,31 @@ static void tick_frame(int frames, float tilt_x, float tilt_y)
         orb_power_tick(s_now_ms);
         lv_timer_handler();
     }
+}
+
+static void sim_tap(int32_t x, int32_t y)
+{
+    s_ptr_x = x;
+    s_ptr_y = y;
+    s_ptr_down = true;
+    tick_frame(2, 0.0f, 0.0f);
+    s_ptr_down = false;
+    tick_frame(2, 0.0f, 0.0f);
+}
+
+static void sim_drag(int32_t x0, int32_t y0, int32_t x1, int32_t y1, int steps)
+{
+    s_ptr_x = x0;
+    s_ptr_y = y0;
+    s_ptr_down = true;
+    tick_frame(1, 0.0f, 0.0f);
+    for (int i = 1; i <= steps; i++) {
+        s_ptr_x = x0 + ((x1 - x0) * i) / steps;
+        s_ptr_y = y0 + ((y1 - y0) * i) / steps;
+        tick_frame(1, 0.0f, 0.0f);
+    }
+    s_ptr_down = false;
+    tick_frame(2, 0.0f, 0.0f);
 }
 
 /* ---- Test Cases ---- */
@@ -383,6 +437,12 @@ static void test_multiframe_orbm_playback_and_burnin_shift(void)
     orb_power_tick(s_now_ms);
     tick_frame(5, 0.0f, 0.0f);
     ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+
+    /* Multi-frame ORBM must guard against overlaying ribbons (stays out of DRAW_RIBBON) */
+    sim_tap(233, 233);
+    sim_tap(233, 290);
+    ORB_TEST_CHECK(orb_app_is_back_gesture_enabled());
+
     g_orb_app_frame.on_exit();
     lv_obj_delete(cont);
 }
@@ -491,6 +551,162 @@ static void test_error_recovery_and_corrupt_preview_zero_leak(void)
     lv_obj_delete(cont);
 }
 
+static void test_ribbon_fallback_draw_partial_flush_and_clear_to_static(void)
+{
+    reset_fs_and_ui();
+    orb_frame_set_backend(&s_spy_backend);
+
+    /* 1. Built-in fallback sunset (no /media/current.orbm): idle must flush 0 px */
+    lv_obj_t *cont = make_app_container();
+    g_orb_app_frame.on_enter(cont);
+    tick_frame(3, 0.0f, 0.0f);
+
+    reset_flush_counters();
+    tick_frame(6, 0.0f, 0.0f);
+    ORB_TEST_EQ_INT((int)s_flush_calls, 0);
+    ORB_TEST_EQ_INT((int)s_flush_px, 0);
+
+    /* 2. Open 3-button HUD -> tap center Draw Ribbon button (233, 290) */
+    sim_tap(233, 233);
+    sim_tap(233, 290);
+    ORB_TEST_CHECK(!orb_app_is_back_gesture_enabled());
+
+    /* 3. Draw one horizontal stroke across clouds and tap Done (295, 388) */
+    sim_drag(105, 180, 355, 185, 8);
+    sim_tap(295, 388);
+    ORB_TEST_CHECK(orb_app_is_back_gesture_enabled());
+
+    /* Let first transition settle, then audit steady-state partial dirty flushing */
+    tick_frame(2, 0.0f, 0.0f);
+    reset_flush_counters();
+    tick_frame(5, 0.0f, 0.0f);
+    ORB_TEST_CHECK(!s_flush_oob);
+    ORB_TEST_CHECK(s_flush_calls > 0u);
+    /* Strictly partial refresh: average flushed pixels/tick MUST be far below full screen (217,156 px) */
+    uint64_t avg_px_per_tick = s_flush_px / 5u;
+    ORB_TEST_CHECK(avg_px_per_tick > 4000u);
+    ORB_TEST_CHECK(avg_px_per_tick < (uint64_t)(TEST_W * TEST_H) / 3u);
+
+    /* 4. Re-enter Draw Ribbon -> tap Clear (171, 388) -> tap Done (295, 388) -> back to 0-flush static! */
+    sim_tap(233, 233);
+    sim_tap(233, 290);
+    sim_tap(171, 388);
+    sim_tap(295, 388);
+    tick_frame(2, 0.0f, 0.0f);
+
+    reset_flush_counters();
+    tick_frame(6, 0.0f, 0.0f);
+    ORB_TEST_EQ_INT((int)s_flush_calls, 0);
+    ORB_TEST_EQ_INT((int)s_flush_px, 0);
+
+    g_orb_app_frame.on_exit();
+    lv_obj_delete(cont);
+}
+
+static void test_ribbon_orbm_persistence_restore_and_burnin_shift(void)
+{
+    reset_fs_and_ui();
+    orb_frame_set_backend(&s_spy_backend);
+
+    orb_media_meta_t init_meta;
+    orb_media_meta_defaults(&init_meta);
+    init_meta.fx.enabled = false;
+    init_meta.fx.ribbons.on = false;
+    init_meta.fx.ribbons.stroke_count = 0;
+    snprintf(init_meta.title, sizeof(init_meta.title), "Ribbon Persist Test");
+    ORB_TEST_CHECK(orb_media_write_single(ORB_MEDIA_CURRENT_PATH, &init_meta,
+                                          k_valid_jpeg, sizeof(k_valid_jpeg)) == ORB_MEDIA_OK);
+
+    /* Session 1: draw 1 ribbon stroke and tap Done -> persisted into /media/current.orbm */
+    lv_obj_t *cont = make_app_container();
+    g_orb_app_frame.on_enter(cont);
+    tick_frame(2, 0.0f, 0.0f);
+    sim_tap(233, 233);
+    sim_tap(233, 290);
+    sim_drag(115, 210, 345, 225, 8);
+    sim_tap(295, 388);
+    tick_frame(4, 0.0f, 0.0f);
+    g_orb_app_frame.on_exit();
+    lv_obj_delete(cont);
+
+    /* Verify ORBM file metadata on disk contains the saved stroke */
+    orb_media_reader_t rd;
+    memset(&rd, 0, sizeof(rd));
+    ORB_TEST_CHECK(orb_media_open(&rd, ORB_MEDIA_CURRENT_PATH, true) == ORB_MEDIA_OK);
+    ORB_TEST_CHECK(rd.meta.fx.ribbons.on);
+    ORB_TEST_EQ_INT((int)rd.meta.fx.ribbons.stroke_count, 1);
+    ORB_TEST_CHECK(rd.meta.fx.ribbons.strokes[0].count >= 2u);
+    orb_media_close(&rd);
+
+    /* Session 2: re-enter Frame -> ribbons auto-restore & align cleanly across OLED burn-in shift */
+    cont = make_app_container();
+    g_orb_app_frame.on_enter(cont);
+    tick_frame(3, 0.0f, 0.0f);
+
+    /* Advance 5.2 min to trigger burn-in shift (+4, +2) */
+    s_now_ms += 312000u;
+    orb_power_tick(s_now_ms);
+    tick_frame(3, 0.0f, 0.0f);
+
+    reset_flush_counters();
+    tick_frame(5, 0.0f, 0.0f);
+    ORB_TEST_CHECK(!s_flush_oob);
+    ORB_TEST_CHECK(s_flush_calls > 0u);
+    ORB_TEST_CHECK(s_flush_px / 5u < (uint64_t)(TEST_W * TEST_H) / 3u);
+
+    g_orb_app_frame.on_exit();
+    lv_obj_delete(cont);
+}
+
+static void test_repeated_enter_exit_10x_with_active_ribbons_no_leak(void)
+{
+    reset_fs_and_ui();
+    orb_frame_set_backend(&s_spy_backend);
+
+    orb_media_meta_t meta;
+    orb_media_meta_defaults(&meta);
+    meta.fx.enabled = true;
+    meta.fx.ribbons.on = true;
+    meta.fx.ribbons.stroke_count = 2;
+    meta.fx.ribbons.strokes[0].count = 2;
+    meta.fx.ribbons.strokes[0].pts[0] = (orb_media_pt_t){ 110.0f, 175.0f };
+    meta.fx.ribbons.strokes[0].pts[1] = (orb_media_pt_t){ 350.0f, 185.0f };
+    meta.fx.ribbons.strokes[1].count = 2;
+    meta.fx.ribbons.strokes[1].pts[0] = (orb_media_pt_t){ 120.0f, 320.0f };
+    meta.fx.ribbons.strokes[1].pts[1] = (orb_media_pt_t){ 340.0f, 310.0f };
+    ORB_TEST_CHECK(orb_media_write_single(ORB_MEDIA_CURRENT_PATH, &meta,
+                                          k_valid_jpeg, sizeof(k_valid_jpeg)) == ORB_MEDIA_OK);
+
+    /* Warm up once */
+    {
+        lv_obj_t *cont = make_app_container();
+        g_orb_app_frame.on_enter(cont);
+        tick_frame(4, 0.0f, 0.0f);
+        g_orb_app_frame.on_exit();
+        lv_obj_delete(cont);
+        lv_timer_handler();
+    }
+
+    lv_mem_monitor_t mon_before;
+    lv_mem_monitor(&mon_before);
+
+    for (int i = 0; i < 10; i++) {
+        lv_obj_t *cont = make_app_container();
+        g_orb_app_frame.on_enter(cont);
+        tick_frame(5, 0.0f, 0.0f);
+        g_orb_app_frame.on_exit();
+        lv_obj_delete(cont);
+        lv_timer_handler();
+    }
+
+    lv_mem_monitor_t mon_after;
+    lv_mem_monitor(&mon_after);
+    size_t diff = (mon_before.free_size > mon_after.free_size)
+                      ? (mon_before.free_size - mon_after.free_size)
+                      : (mon_after.free_size - mon_before.free_size);
+    ORB_TEST_CHECK(diff <= 256u);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/orb_frame_test_XXXXXX";
@@ -523,6 +739,9 @@ int main(void)
     ORB_TEST_RUN(test_repeated_enter_exit_10x_no_lvgl_heap_leak);
     ORB_TEST_RUN(test_player_fallback_pixels_non_black);
     ORB_TEST_RUN(test_error_recovery_and_corrupt_preview_zero_leak);
+    ORB_TEST_RUN(test_ribbon_fallback_draw_partial_flush_and_clear_to_static);
+    ORB_TEST_RUN(test_ribbon_orbm_persistence_restore_and_burnin_shift);
+    ORB_TEST_RUN(test_repeated_enter_exit_10x_with_active_ribbons_no_leak);
 
     orb_media_wipe_all();
     rmdir(s_media_dir);
