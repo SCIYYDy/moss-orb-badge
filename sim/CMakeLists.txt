@@ -641,3 +641,28 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Circular 360-deg Nokia monochrome pixel Snake engine, dirty-rect diff & app lifecycle tests
+add_executable(test_snake_engine
+    tests/test_snake_engine.c
+    ../ui/apps/orb_app_snake.c
+    ../ui/apps/snake/snake_engine.c
+    ../ui/orb_power.c
+    ../ui/orb_theme.c
+    ../ui/fonts/orb_fonts.c
+)
+target_include_directories(test_snake_engine PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_snake_engine PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_snake_engine PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME snake_engine COMMAND test_snake_engine WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    snake_engine
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

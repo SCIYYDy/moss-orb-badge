@@ -299,7 +299,7 @@ jobs:
               "p1_moss_capture": 16,
               "p2_ota_setup_capture": 18,
               "p2_power_capture": 14,
-              "readme_capture": 92,
+              "readme_capture": 201,
           }
           # Intentional same-frame dual-name aliases or animation frames
           alias_shots = {
