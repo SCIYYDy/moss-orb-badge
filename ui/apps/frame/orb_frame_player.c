@@ -424,7 +424,7 @@ static FB_NOINLINE void render_fallback_sunset_512_dither(uint16_t *dst_512)
                     }
                     p0_q10  = f0 << 2;
                     p0_step = p0_next - f0;
-                    p1_q10  = d0 << 2;
+                    p1_q10  = d0 * 4;
                     p1_step = p1_next - d0;
                 } else if (row_has_water) {
                     int32_t a0 = p0_next;
