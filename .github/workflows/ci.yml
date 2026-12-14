@@ -290,7 +290,7 @@ jobs:
           from pathlib import Path
 
           expected_counts = {
-              "frame_capture": 12,
+              "frame_capture": 20,
               "meeting_capture": 6,
               "moss_ticker_capture": 14,
               "p1_capture": 14,

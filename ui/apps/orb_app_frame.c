@@ -9,6 +9,7 @@
 #include "apps/frame/orb_frame.h"
 #include "apps/frame/orb_frame_jpeg.h"
 #include "apps/frame/orb_frame_player.h"
+#include "apps/frame/orb_frame_ribbon.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -20,8 +21,9 @@
  * ============================================================================ */
 
 typedef enum {
-    FRAME_STATE_VIEW = 0,     /**< Pure artwork (static or multi-frame ORBM), zero visible controls */
-    FRAME_STATE_INFO,         /**< 3.5s circular HUD overlay: Voice Generate + Upload QR */
+    FRAME_STATE_VIEW = 0,     /**< Pure artwork (+ sparse ribbon flow if drawn), zero visible controls */
+    FRAME_STATE_INFO,         /**< 3.5s circular HUD overlay: Voice + Draw Ribbon + Upload QR */
+    FRAME_STATE_DRAW_RIBBON,  /**< Paused static artwork + finger ribbon path drawing + Undo/Clear & Done */
     FRAME_STATE_QR,           /**< Upload QR code (or placeholder if URL empty) */
     FRAME_STATE_RECORDING,    /**< Mic halo + real-time volume (hold-release or tap-to-stop) */
     FRAME_STATE_RECOGNIZING,  /**< Waiting briefly for ASR transcript after release/tap */
@@ -37,14 +39,23 @@ typedef struct {
     uint32_t info_hide_ms;
     uint32_t error_hide_ms;
 
-    /* Zero-copy 512x512 RGB565 artwork pipeline */
+    /* Zero-copy 512x512 RGB565 artwork + sparse ribbon flow pipeline */
     orb_frame_player_t *player;
+    orb_frame_ribbon_t *ribbon;
+    orb_media_meta_t   *active_meta;   /**< PSRAM-allocated metadata (0 B internal DIRAM .bss) */
+    uint32_t            ribbon_accum_ms;
     lv_image_dsc_t      art_dsc;
     const uint16_t     *bound_src;
     bool                art_bound;
     bool                pos_inited;
     int32_t             crop_x;
     int32_t             crop_y;
+
+    /* Ribbon drawing draft state (PSRAM stroke array allocated while active) */
+    orb_media_stroke_t *edit_strokes;
+    uint8_t             edit_stroke_count;
+    bool                drawing_stroke;
+    orb_media_stroke_t  cur_stroke;
 
     /* Preview state (held separately so right-swipe cleanly restores previous art) */
     uint16_t           *preview_512;
@@ -86,10 +97,19 @@ typedef struct {
     lv_obj_t *root;
     lv_obj_t *art_img;
 
-    /* Info overlay (2 symmetric circular glass buttons + crisp bottom labels) */
+    /* Info overlay (3 symmetric circular glass buttons + crisp bottom labels) */
     lv_obj_t *info_layer;
     lv_obj_t *btn_voice;
+    lv_obj_t *btn_ribbon;
     lv_obj_t *btn_qr;
+
+    /* Ribbon draw overlay */
+    lv_obj_t *ribbon_layer;
+    lv_obj_t *ribbon_canvas;
+    lv_obj_t *ribbon_hint_lbl;
+    lv_obj_t *ribbon_undo_btn;
+    lv_obj_t *ribbon_undo_lbl;
+    lv_obj_t *ribbon_done_btn;
 
     /* QR overlay */
     lv_obj_t *qr_layer;
@@ -154,13 +174,63 @@ static void set_obj_visible(lv_obj_t *obj, bool vis)
     else     lv_obj_add_flag(obj, LV_OBJ_FLAG_HIDDEN);
 }
 
+static bool is_multiframe_media(void)
+{
+    return s_f.player && orb_frame_player_frame_count(s_f.player) > 1u;
+}
+
+static bool has_active_ribbons(void)
+{
+    return !is_multiframe_media() && s_f.ribbon && orb_frame_ribbon_is_active(s_f.ribbon);
+}
+
+static void unbind_art_if_src(const uint16_t *src)
+{
+    if (src && s_f.bound_src == src && s_f.art_img) {
+        lv_image_set_src(s_f.art_img, NULL);
+        s_f.art_bound = false;
+        s_f.bound_src = NULL;
+    }
+}
+
+static void rebuild_ribbon_from_active_meta(void)
+{
+    if (!s_f.ribbon || !s_f.player || !s_f.active_meta) return;
+
+    const uint16_t *old_rb_buf = orb_frame_ribbon_get_frame(s_f.ribbon);
+    unbind_art_if_src(old_rb_buf);
+
+    if (is_multiframe_media() ||
+        !s_f.active_meta->fx.ribbons.on ||
+        s_f.active_meta->fx.ribbons.stroke_count == 0u) {
+        orb_frame_ribbon_clear(s_f.ribbon);
+        s_f.ribbon_accum_ms = 0;
+        return;
+    }
+
+    const uint16_t *src = orb_frame_player_get_frame(s_f.player);
+    if (!orb_frame_ribbon_build(s_f.ribbon, src, s_f.active_meta)) {
+        orb_frame_ribbon_clear(s_f.ribbon);
+    }
+    s_f.ribbon_accum_ms = 0;
+}
+
 static void sync_art_display(bool force_invalidate)
 {
     if (!s_f.art_img) return;
 
-    const uint16_t *src = (s_f.state == FRAME_STATE_PREVIEW && s_f.preview_512)
-                        ? s_f.preview_512
-                        : (s_f.player ? orb_frame_player_get_frame(s_f.player) : NULL);
+    const uint16_t *src = NULL;
+    if (s_f.state == FRAME_STATE_PREVIEW && s_f.preview_512) {
+        src = s_f.preview_512;
+    } else if (s_f.state == FRAME_STATE_DRAW_RIBBON) {
+        /* Pause flow & display clean static base image during finger drawing */
+        src = s_f.player ? orb_frame_player_get_frame(s_f.player) : NULL;
+    } else if (has_active_ribbons()) {
+        src = orb_frame_ribbon_get_frame(s_f.ribbon);
+    } else {
+        src = s_f.player ? orb_frame_player_get_frame(s_f.player) : NULL;
+    }
+
     if (!src) {
         const void *fb_art = orb_art_get_frame_sunset();
         if (s_f.art_bound || lv_image_get_src(s_f.art_img) != fb_art) {
@@ -210,6 +280,92 @@ static void sync_art_display(bool force_invalidate)
 
     if (force_invalidate || (src_changed && !pos_changed)) {
         lv_obj_invalidate(s_f.art_img);
+    }
+}
+
+static void invalidate_ribbon_dirty_rects(void)
+{
+    if (!s_f.art_img || !s_f.root || !has_active_ribbons()) return;
+
+    uint32_t rect_count = 0;
+    const orb_ribbon_rect_t *rects = orb_frame_ribbon_dirty_rects(s_f.ribbon, &rect_count);
+    if (!rects || rect_count == 0u) return;
+
+    lv_area_t root_coords;
+    lv_obj_get_coords(s_f.root, &root_coords);
+    int32_t base_x = root_coords.x1 - s_f.crop_x;
+    int32_t base_y = root_coords.y1 - s_f.crop_y;
+
+    int32_t clip_x1 = root_coords.x1 > 0 ? root_coords.x1 : 0;
+    int32_t clip_y1 = root_coords.y1 > 0 ? root_coords.y1 : 0;
+    int32_t clip_x2 = root_coords.x2 < (ORB_SCREEN_W - 1) ? root_coords.x2 : (ORB_SCREEN_W - 1);
+    int32_t clip_y2 = root_coords.y2 < (ORB_SCREEN_H - 1) ? root_coords.y2 : (ORB_SCREEN_H - 1);
+
+    for (uint32_t i = 0; i < rect_count; i++) {
+        int32_t sx1 = base_x + (int32_t)rects[i].x1;
+        int32_t sy1 = base_y + (int32_t)rects[i].y1;
+        int32_t sx2 = base_x + (int32_t)rects[i].x2;
+        int32_t sy2 = base_y + (int32_t)rects[i].y2;
+        if (sx2 < clip_x1 || sy2 < clip_y1 || sx1 > clip_x2 || sy1 > clip_y2) {
+            continue;
+        }
+        if (sx1 < clip_x1) sx1 = clip_x1;
+        if (sy1 < clip_y1) sy1 = clip_y1;
+        if (sx2 > clip_x2) sx2 = clip_x2;
+        if (sy2 > clip_y2) sy2 = clip_y2;
+        lv_area_t scr_a = { .x1 = sx1, .y1 = sy1, .x2 = sx2, .y2 = sy2 };
+        lv_obj_invalidate_area(s_f.art_img, &scr_a);
+    }
+}
+
+static void refresh_ribbon_hud_btn(void)
+{
+    if (!s_f.btn_ribbon) return;
+    bool mf = is_multiframe_media();
+    bool active = has_active_ribbons();
+
+    if (mf) {
+        lv_obj_set_style_bg_color(s_f.btn_ribbon, orb_color_hex(0x14141A), 0);
+        lv_obj_set_style_bg_opa(s_f.btn_ribbon, 0xA8, 0);
+        lv_obj_set_style_border_color(s_f.btn_ribbon, orb_color_hex(0x4E4E5E), 0);
+        lv_obj_set_style_border_opa(s_f.btn_ribbon, 0x80, 0);
+    } else if (active) {
+        lv_obj_set_style_bg_color(s_f.btn_ribbon, orb_color_hex(0x102530), 0);
+        lv_obj_set_style_bg_opa(s_f.btn_ribbon, 0xEC, 0);
+        lv_obj_set_style_border_color(s_f.btn_ribbon, orb_color_hex(0x78DCFF), 0);
+        lv_obj_set_style_border_opa(s_f.btn_ribbon, 0xF2, 0);
+    } else {
+        lv_obj_set_style_bg_color(s_f.btn_ribbon, orb_color_hex(0x161822), 0);
+        lv_obj_set_style_bg_opa(s_f.btn_ribbon, 0xE0, 0);
+        lv_obj_set_style_border_color(s_f.btn_ribbon, orb_color_hex(ORB_ACCENT_FRAME_2), 0);
+        lv_obj_set_style_border_opa(s_f.btn_ribbon, 0xCC, 0);
+    }
+    lv_obj_invalidate(s_f.btn_ribbon);
+}
+
+static void refresh_ribbon_draw_ui(void)
+{
+    if (!s_f.ribbon_layer) return;
+    uint8_t n = s_f.edit_stroke_count;
+    if (n == 0u) {
+        lv_label_set_text(s_f.ribbon_hint_lbl, "沿水流或云纹划出流动方向");
+    } else if (n >= ORB_RIBBON_UI_MAX_STROKES) {
+        lv_label_set_text(s_f.ribbon_hint_lbl, "已达 5 条上限 · 可撤销或完成");
+    } else {
+        char buf[64];
+        snprintf(buf, sizeof(buf), "已描 %u/%u 条 · 长按撤销清空",
+                 (unsigned)n, (unsigned)ORB_RIBBON_UI_MAX_STROKES);
+        lv_label_set_text(s_f.ribbon_hint_lbl, buf);
+    }
+
+    if (s_f.ribbon_undo_lbl) {
+        lv_label_set_text(s_f.ribbon_undo_lbl, (n <= 1u) ? "清除" : "撤销");
+    }
+    if (s_f.ribbon_undo_btn) {
+        lv_obj_set_style_opa(s_f.ribbon_undo_btn, (n > 0u) ? LV_OPA_COVER : LV_OPA_40, 0);
+    }
+    if (s_f.ribbon_canvas) {
+        lv_obj_invalidate(s_f.ribbon_canvas);
     }
 }
 
@@ -299,12 +455,15 @@ static void free_preview_buffers(void)
 static void enter_state(frame_state_t st)
 {
     s_f.state = st;
+    s_f.drawing_stroke = false;
+    s_f.cur_stroke.count = 0;
     if (st != FRAME_STATE_RECORDING) {
         s_f.rec_tap_mode = false;
     }
-    orb_app_set_back_gesture_enabled(st != FRAME_STATE_PREVIEW);
+    orb_app_set_back_gesture_enabled(st != FRAME_STATE_PREVIEW && st != FRAME_STATE_DRAW_RIBBON);
 
     set_obj_visible(s_f.info_layer,    st == FRAME_STATE_INFO);
+    set_obj_visible(s_f.ribbon_layer,  st == FRAME_STATE_DRAW_RIBBON);
     set_obj_visible(s_f.qr_layer,      st == FRAME_STATE_QR);
     set_obj_visible(s_f.rec_layer,     st == FRAME_STATE_RECORDING || st == FRAME_STATE_RECOGNIZING);
     set_obj_visible(s_f.preset_layer,  st == FRAME_STATE_PRESET);
@@ -313,6 +472,21 @@ static void enter_state(frame_state_t st)
 
     if (st == FRAME_STATE_INFO) {
         s_f.info_hide_ms = s_f.elapsed_ms + 3500u;
+        refresh_ribbon_hud_btn();
+    } else if (st == FRAME_STATE_DRAW_RIBBON) {
+        /* Copy current strokes into draft buffer and pause flow on static artwork */
+        s_f.edit_stroke_count = 0;
+        if (s_f.edit_strokes && s_f.active_meta && s_f.active_meta->fx.ribbons.on) {
+            uint8_t n = s_f.active_meta->fx.ribbons.stroke_count;
+            if (n > ORB_RIBBON_UI_MAX_STROKES) n = ORB_RIBBON_UI_MAX_STROKES;
+            if (n > 0u) {
+                memcpy(s_f.edit_strokes, s_f.active_meta->fx.ribbons.strokes,
+                       (size_t)n * sizeof(orb_media_stroke_t));
+                s_f.edit_stroke_count = n;
+            }
+        }
+        refresh_ribbon_draw_ui();
+        sync_art_display(true);
     } else if (st == FRAME_STATE_QR) {
         refresh_qr_ui();
     } else if (st == FRAME_STATE_RECORDING) {
@@ -358,6 +532,32 @@ static void start_voice_recording(bool tap_mode)
  * Event Callbacks
  * ============================================================================ */
 
+static void invalidate_ribbon_seg_area(float ax0, float ay0, float ax1, float ay1)
+{
+    if (!s_f.ribbon_canvas || !s_f.root) return;
+    int32_t shift_x = s_f.crop_x - (int32_t)(ORBM_CANVAS_W - ORB_SCREEN_W) / 2;
+    int32_t shift_y = s_f.crop_y - (int32_t)(ORBM_CANVAS_H - ORB_SCREEN_H) / 2;
+    float sx0 = ax0 - (float)shift_x;
+    float sy0 = ay0 - (float)shift_y;
+    float sx1 = ax1 - (float)shift_x;
+    float sy1 = ay1 - (float)shift_y;
+
+    lv_area_t root_coords;
+    lv_obj_get_coords(s_f.root, &root_coords);
+    int32_t x1 = root_coords.x1 + (int32_t)floorf(sx0 < sx1 ? sx0 : sx1) - 20;
+    int32_t y1 = root_coords.y1 + (int32_t)floorf(sy0 < sy1 ? sy0 : sy1) - 20;
+    int32_t x2 = root_coords.x1 + (int32_t)ceilf(sx0 > sx1 ? sx0 : sx1)  + 20;
+    int32_t y2 = root_coords.y1 + (int32_t)ceilf(sy0 > sy1 ? sy0 : sy1)  + 20;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 >= ORB_SCREEN_W) x2 = ORB_SCREEN_W - 1;
+    if (y2 >= ORB_SCREEN_H) y2 = ORB_SCREEN_H - 1;
+    if (x2 >= x1 && y2 >= y1) {
+        lv_area_t a = { .x1 = x1, .y1 = y1, .x2 = x2, .y2 = y2 };
+        lv_obj_invalidate_area(s_f.ribbon_canvas, &a);
+    }
+}
+
 static void art_touch_cb(lv_event_t *e)
 {
     lv_event_code_t code = lv_event_get_code(e);
@@ -366,6 +566,63 @@ static void art_touch_cb(lv_event_t *e)
 
     lv_point_t pt;
     lv_indev_get_point(indev, &pt);
+
+    /* ---- Ribbon Path Drawing Mode (60 Hz static canvas, zero heavy FX) ---- */
+    if (s_f.state == FRAME_STATE_DRAW_RIBBON) {
+        const int32_t shift_x = s_f.crop_x - (int32_t)(ORBM_CANVAS_W - ORB_SCREEN_W) / 2;
+        const int32_t shift_y = s_f.crop_y - (int32_t)(ORBM_CANVAS_H - ORB_SCREEN_H) / 2;
+        float ax = (float)(pt.x + shift_x);
+        float ay = (float)(pt.y + shift_y);
+        if (ax < 0.0f) ax = 0.0f;
+        else if (ax > (float)(ORB_SCREEN_W - 1)) ax = (float)(ORB_SCREEN_W - 1);
+        if (ay < 0.0f) ay = 0.0f;
+        else if (ay > (float)(ORB_SCREEN_H - 1)) ay = (float)(ORB_SCREEN_H - 1);
+
+        if (code == LV_EVENT_PRESSED) {
+            /* Keep top hint pill & bottom capsule bar free from accidental strokes */
+            if (pt.y < 76 || pt.y > 350) return;
+            if (s_f.edit_stroke_count >= ORB_RIBBON_UI_MAX_STROKES) {
+                refresh_ribbon_draw_ui();
+                orb_feedback(ORB_FB_WARN, s_f.ribbon_hint_lbl);
+                return;
+            }
+            s_f.drawing_stroke = true;
+            s_f.cur_stroke.count = 1;
+            s_f.cur_stroke.pts[0].x = ax;
+            s_f.cur_stroke.pts[0].y = ay;
+            invalidate_ribbon_seg_area(ax, ay, ax, ay);
+        } else if (code == LV_EVENT_PRESSING && s_f.drawing_stroke) {
+            if (s_f.cur_stroke.count < ORB_MEDIA_MAX_STROKE_PTS) {
+                orb_media_pt_t last = s_f.cur_stroke.pts[s_f.cur_stroke.count - 1u];
+                float dx = ax - last.x;
+                float dy = ay - last.y;
+                if (dx * dx + dy * dy >= 36.0f) { /* >= 6 px spacing */
+                    s_f.cur_stroke.pts[s_f.cur_stroke.count].x = ax;
+                    s_f.cur_stroke.pts[s_f.cur_stroke.count].y = ay;
+                    s_f.cur_stroke.count++;
+                    invalidate_ribbon_seg_area(last.x, last.y, ax, ay);
+                }
+            }
+        } else if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && s_f.drawing_stroke) {
+            s_f.drawing_stroke = false;
+            if (s_f.cur_stroke.count >= 2u && s_f.edit_strokes &&
+                s_f.edit_stroke_count < ORB_RIBBON_UI_MAX_STROKES) {
+                float total_len = 0.0f;
+                for (uint16_t i = 0; i + 1u < s_f.cur_stroke.count; i++) {
+                    float dx = s_f.cur_stroke.pts[i + 1u].x - s_f.cur_stroke.pts[i].x;
+                    float dy = s_f.cur_stroke.pts[i + 1u].y - s_f.cur_stroke.pts[i].y;
+                    total_len += sqrtf(dx * dx + dy * dy);
+                }
+                if (total_len >= 14.0f) {
+                    s_f.edit_strokes[s_f.edit_stroke_count++] = s_f.cur_stroke;
+                    orb_feedback(ORB_FB_TICK, s_f.ribbon_hint_lbl);
+                }
+            }
+            s_f.cur_stroke.count = 0;
+            refresh_ribbon_draw_ui();
+        }
+        return;
+    }
 
     /* ---- Viewing & Recording Hold/Tap ---- */
     if (s_f.state == FRAME_STATE_VIEW || s_f.state == FRAME_STATE_RECORDING) {
@@ -425,11 +682,92 @@ static void btn_voice_click_cb(lv_event_t *e)
     start_voice_recording(true);
 }
 
+static void btn_ribbon_click_cb(lv_event_t *e)
+{
+    (void)e;
+    if (is_multiframe_media()) {
+        show_error_toast("动图暂不支持飘带");
+        enter_state(FRAME_STATE_VIEW);
+        return;
+    }
+    orb_feedback(ORB_FB_TICK, s_f.btn_ribbon);
+    enter_state(FRAME_STATE_DRAW_RIBBON);
+}
+
 static void btn_qr_click_cb(lv_event_t *e)
 {
     (void)e;
     orb_feedback(ORB_FB_TICK, s_f.btn_qr);
     enter_state(FRAME_STATE_QR);
+}
+
+static void ribbon_undo_short_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_f.edit_stroke_count > 0u) {
+        s_f.edit_stroke_count--;
+        refresh_ribbon_draw_ui();
+        orb_feedback(ORB_FB_TICK, s_f.ribbon_undo_btn);
+    }
+}
+
+static void ribbon_undo_long_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_f.edit_stroke_count > 0u) {
+        s_f.edit_stroke_count = 0u;
+        refresh_ribbon_draw_ui();
+        orb_feedback(ORB_FB_TICK, s_f.ribbon_undo_btn);
+    }
+}
+
+static void ribbon_done_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_f.active_meta || !s_f.ribbon || !s_f.player) {
+        enter_state(FRAME_STATE_VIEW);
+        return;
+    }
+
+    uint8_t n = s_f.edit_stroke_count;
+    if (n > ORB_RIBBON_UI_MAX_STROKES) n = ORB_RIBBON_UI_MAX_STROKES;
+
+    s_f.active_meta->fx.ribbons.stroke_count = n;
+    if (n > 0u && s_f.edit_strokes) {
+        memcpy(s_f.active_meta->fx.ribbons.strokes, s_f.edit_strokes,
+               (size_t)n * sizeof(orb_media_stroke_t));
+    }
+    s_f.active_meta->fx.ribbons.on = (n > 0u);
+    s_f.active_meta->fx.enabled    = (n > 0u);
+    if (s_f.active_meta->fx.ribbons.radius < 4.0f) s_f.active_meta->fx.ribbons.radius = 12.0f;
+    if (s_f.active_meta->fx.ribbons.amp < 0.5f)    s_f.active_meta->fx.ribbons.amp    = 8.0f;
+    if (s_f.active_meta->fx.ribbons.speed < 0.05f) s_f.active_meta->fx.ribbons.speed  = 0.5f;
+
+    /* Zero-latency synchronous sparse build (< 15 ms) or immediate PSRAM release if cleared */
+    const uint16_t *old_rb_buf = orb_frame_ribbon_get_frame(s_f.ribbon);
+    unbind_art_if_src(old_rb_buf);
+    if (n > 0u) {
+        const uint16_t *src = orb_frame_player_get_frame(s_f.player);
+        if (!orb_frame_ribbon_build(s_f.ribbon, src, s_f.active_meta)) {
+            orb_frame_ribbon_clear(s_f.ribbon);
+            show_error_toast("内存不足，无法生成飘带");
+        }
+    } else {
+        orb_frame_ribbon_clear(s_f.ribbon);
+    }
+    s_f.ribbon_accum_ms = 0u;
+
+    /* Persist to ORBM metadata when backed by /media/current.orbm; fallback stays live in RAM */
+    if (orb_frame_player_has_file(s_f.player)) {
+        *orb_frame_player_meta(s_f.player) = *s_f.active_meta;
+        if (orb_media_update_current_meta(s_f.active_meta) != ORB_MEDIA_OK) {
+            show_error_toast("保存飘带失败");
+        }
+    }
+
+    orb_feedback(ORB_FB_SUCCESS, s_f.ribbon_done_btn);
+    enter_state(FRAME_STATE_VIEW);
+    sync_art_display(true);
 }
 
 static void qr_dismiss_cb(lv_event_t *e)
@@ -504,12 +842,20 @@ static void preview_keep_cb(lv_event_t *e)
     if (err == ORB_MEDIA_OK) {
         if (s_f.player) {
             (void)orb_frame_player_load_orbm(s_f.player, ORB_MEDIA_CURRENT_PATH);
+            if (s_f.active_meta) {
+                *s_f.active_meta = *orb_frame_player_meta(s_f.player);
+            }
+            rebuild_ribbon_from_active_meta();
         }
         orb_feedback(ORB_FB_SUCCESS, s_f.preview_keep_btn);
     } else {
         /* Keep in-memory image active even if FS write failed */
         if (s_f.player) {
             (void)orb_frame_player_load_jpeg_mem(s_f.player, s_f.preview_jpeg, s_f.preview_jpeg_len);
+            if (s_f.active_meta) {
+                *s_f.active_meta = s_f.preview_meta;
+            }
+            rebuild_ribbon_from_active_meta();
         }
         show_error_toast("写入存储失败");
     }
@@ -617,6 +963,85 @@ static void draw_btn_voice_cb(lv_event_t *e)
     lv_draw_line(layer, &ln);
 }
 
+static void draw_btn_ribbon_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+    int32_t cx = (a.x1 + a.x2) / 2;
+    int32_t cy = (a.y1 + a.y2) / 2;
+
+    bool mf     = is_multiframe_media();
+    bool active = has_active_ribbons();
+    lv_color_t main_col = orb_color_hex(mf ? 0x6E6E80 : (active ? 0x78DCFF : 0xFFFFFF));
+    lv_color_t sub_col  = orb_color_hex(mf ? 0x555566 : (active ? 0xE6FBFF : ORB_ACCENT_FRAME_2));
+
+    /* Primary flowing silk S-wave formed by two tangent circular arcs */
+    lv_draw_arc_dsc_t arc;
+    lv_draw_arc_dsc_init(&arc);
+    arc.color   = main_col;
+    arc.width   = 3;
+    arc.radius  = 10;
+    arc.rounded = 1;
+    arc.opa     = LV_OPA_COVER;
+
+    arc.center.x = cx - 9;
+    arc.center.y = cy + 2;
+    arc.start_angle = 205;
+    arc.end_angle   = 340;
+    lv_draw_arc(layer, &arc);
+
+    arc.center.x = cx + 7;
+    arc.center.y = cy - 7;
+    arc.start_angle = 20;
+    arc.end_angle   = 155;
+    lv_draw_arc(layer, &arc);
+
+    /* Companion subtle parallel lower stream wave */
+    arc.color   = sub_col;
+    arc.width   = 2;
+    arc.radius  = 9;
+    arc.opa     = active ? 0xE6 : 0xB8;
+    arc.center.x = cx - 8;
+    arc.center.y = cy + 11;
+    arc.start_angle = 210;
+    arc.end_angle   = 335;
+    lv_draw_arc(layer, &arc);
+
+    arc.center.x = cx + 7;
+    arc.center.y = cy + 3;
+    arc.start_angle = 25;
+    arc.end_angle   = 150;
+    lv_draw_arc(layer, &arc);
+
+    /* Sleek directional arrowhead cleanly detached at right wave tip */
+    lv_draw_line_dsc_t ln;
+    lv_draw_line_dsc_init(&ln);
+    ln.color       = main_col;
+    ln.width       = 2;
+    ln.round_start = 1;
+    ln.round_end   = 1;
+    ln.opa         = LV_OPA_COVER;
+    ln.p1.x = cx + 15; ln.p1.y = cy - 7;
+    ln.p2.x = cx + 21; ln.p2.y = cy - 3;
+    lv_draw_line(layer, &ln);
+    ln.p1.x = cx + 15; ln.p1.y = cy + 1;
+    ln.p2.x = cx + 21; ln.p2.y = cy - 3;
+    lv_draw_line(layer, &ln);
+
+    /* Restrained active dot when ribbons are currently flowing */
+    if (active) {
+        lv_draw_rect_dsc_t dot;
+        lv_draw_rect_dsc_init(&dot);
+        dot.radius   = LV_RADIUS_CIRCLE;
+        dot.bg_color = orb_color_hex(0x78DCFF);
+        dot.bg_opa   = LV_OPA_COVER;
+        lv_area_t pip = { cx + 16, cy - 22, cx + 22, cy - 16 };
+        lv_draw_rect(layer, &dot, &pip);
+    }
+}
+
 static void draw_btn_qr_cb(lv_event_t *e)
 {
     lv_obj_t *obj = lv_event_get_target_obj(e);
@@ -674,8 +1099,8 @@ static lv_obj_t *make_info_caption(lv_obj_t *parent, int32_t cx, int32_t cy, con
     lv_obj_t *pill = lv_obj_create(parent);
     orb_theme_style_clean(pill);
     lv_obj_set_size(pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_set_style_pad_hor(pill, 12, 0);
-    lv_obj_set_style_pad_ver(pill, 3, 0);
+    lv_obj_set_style_pad_hor(pill, 8, 0);
+    lv_obj_set_style_pad_ver(pill, 2, 0);
     lv_obj_set_style_radius(pill, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(pill, orb_color_hex(0x000000), 0);
     lv_obj_set_style_bg_opa(pill, 0x8C, 0);
@@ -700,24 +1125,241 @@ static void build_info_overlay(lv_obj_t *parent)
     lv_obj_add_flag(s_f.info_layer, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_f.info_layer, info_backdrop_click_cb, LV_EVENT_CLICKED, NULL);
 
-    /* Two balanced circular glass buttons centered horizontally inside the lower circular chord */
-    const int32_t btn_cy = 312;
-    const int32_t left_cx  = 162;
-    const int32_t right_cx = 304;
+    /* Three symmetric frosted-glass circular buttons comfortably inside lower circular chord (R=215) */
+    const int32_t side_cy  = 296;
+    const int32_t mid_cy   = 290;
+    const int32_t left_cx  = 126;
+    const int32_t mid_cx   = 233;
+    const int32_t right_cx = 340;
+    const int32_t cap_y    = 342;
 
     /* 1. Voice-to-Image AI Generation (Left) */
-    s_f.btn_voice = make_circle_btn(s_f.info_layer, 78, left_cx, btn_cy,
+    s_f.btn_voice = make_circle_btn(s_f.info_layer, 70, left_cx, side_cy,
                                     0x261512, ORB_ACCENT_FRAME_1, btn_voice_click_cb);
     lv_obj_add_event_cb(s_f.btn_voice, draw_btn_voice_cb, LV_EVENT_DRAW_MAIN_END, NULL);
-    (void)make_info_caption(s_f.info_layer, left_cx, btn_cy + 48, "语音生图");
+    (void)make_info_caption(s_f.info_layer, left_cx, cap_y, "语音生图");
 
-    /* 2. LAN Upload QR Code (Right) */
-    s_f.btn_qr = make_circle_btn(s_f.info_layer, 78, right_cx, btn_cy,
+    /* 2. Draw Flow Ribbon (Center primary) */
+    s_f.btn_ribbon = make_circle_btn(s_f.info_layer, 76, mid_cx, mid_cy,
+                                     0x161822, ORB_ACCENT_FRAME_2, btn_ribbon_click_cb);
+    lv_obj_add_event_cb(s_f.btn_ribbon, draw_btn_ribbon_cb, LV_EVENT_DRAW_MAIN_END, NULL);
+    (void)make_info_caption(s_f.info_layer, mid_cx, cap_y, "描绘飘带");
+
+    /* 3. LAN Upload QR Code (Right) */
+    s_f.btn_qr = make_circle_btn(s_f.info_layer, 70, right_cx, side_cy,
                                  0x16161E, 0x7A7A90, btn_qr_click_cb);
     lv_obj_add_event_cb(s_f.btn_qr, draw_btn_qr_cb, LV_EVENT_DRAW_MAIN_END, NULL);
-    (void)make_info_caption(s_f.info_layer, right_cx, btn_cy + 48, "扫码传图");
+    (void)make_info_caption(s_f.info_layer, right_cx, cap_y, "扫码传图");
 
     lv_obj_add_flag(s_f.info_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void draw_single_ribbon_guide(lv_layer_t *layer,
+                                     const orb_media_stroke_t *st,
+                                     int32_t off_x, int32_t off_y,
+                                     bool is_live)
+{
+    if (!st || st->count == 0u) return;
+
+    float sx0 = st->pts[0].x + (float)off_x;
+    float sy0 = st->pts[0].y + (float)off_y;
+
+    /* Root start marker (subtle mint dot) */
+    {
+        lv_draw_rect_dsc_t dot;
+        lv_draw_rect_dsc_init(&dot);
+        dot.radius   = LV_RADIUS_CIRCLE;
+        dot.bg_color = orb_color_hex(0x7CFFB2);
+        dot.bg_opa   = 0xE8;
+        lv_area_t d_area = {
+            (int32_t)lroundf(sx0) - 4, (int32_t)lroundf(sy0) - 4,
+            (int32_t)lroundf(sx0) + 4, (int32_t)lroundf(sy0) + 4
+        };
+        lv_draw_rect(layer, &dot, &d_area);
+    }
+
+    if (st->count < 2u) return;
+
+    lv_draw_line_dsc_t ln;
+    lv_draw_line_dsc_init(&ln);
+    ln.round_start = 1;
+    ln.round_end   = 1;
+
+    /* Pass 1: soft translucent outer ribbon band (avoid overlapping round endcaps on interior joints) */
+    ln.color = orb_color_hex(0x78DCFF);
+    ln.width = 14;
+    ln.opa   = is_live ? 0x42 : 0x30;
+
+    float total_len = 0.0f;
+    for (uint16_t i = 0; i + 1u < st->count; i++) {
+        float x0 = st->pts[i].x + (float)off_x;
+        float y0 = st->pts[i].y + (float)off_y;
+        float x1 = st->pts[i + 1u].x + (float)off_x;
+        float y1 = st->pts[i + 1u].y + (float)off_y;
+        float dx = x1 - x0, dy = y1 - y0;
+        total_len += sqrtf(dx * dx + dy * dy);
+
+        ln.round_start = (i == 0u) ? 1 : 0;
+        ln.round_end   = (i + 2u == st->count) ? 1 : 0;
+        ln.p1.x = (lv_value_precise_t)lroundf(x0);
+        ln.p1.y = (lv_value_precise_t)lroundf(y0);
+        ln.p2.x = (lv_value_precise_t)lroundf(x1);
+        ln.p2.y = (lv_value_precise_t)lroundf(y1);
+        lv_draw_line(layer, &ln);
+    }
+
+    /* Pass 2: crisp continuous core directional curve */
+    ln.color       = orb_color_hex(is_live ? 0xFFFFFF : 0xE6FAFF);
+    ln.width       = 3;
+    ln.opa         = LV_OPA_COVER;
+    ln.round_start = 1;
+    ln.round_end   = 1;
+    for (uint16_t i = 0; i + 1u < st->count; i++) {
+        ln.p1.x = (lv_value_precise_t)lroundf(st->pts[i].x + (float)off_x);
+        ln.p1.y = (lv_value_precise_t)lroundf(st->pts[i].y + (float)off_y);
+        ln.p2.x = (lv_value_precise_t)lroundf(st->pts[i + 1u].x + (float)off_x);
+        ln.p2.y = (lv_value_precise_t)lroundf(st->pts[i + 1u].y + (float)off_y);
+        lv_draw_line(layer, &ln);
+    }
+
+    /* Pass 3: sleek directional arrowheads (midpoint on longer strokes + tip) */
+    ln.color = orb_color_hex(0xFFFFFF);
+    ln.width = 3;
+    ln.opa   = 0xF0;
+
+    uint16_t arrow_indices[2];
+    int arrow_n = 0;
+    if (total_len >= 90.0f && st->count >= 4u) {
+        arrow_indices[arrow_n++] = (uint16_t)(st->count / 2u);
+    }
+    arrow_indices[arrow_n++] = (uint16_t)(st->count - 1u);
+
+    for (int a = 0; a < arrow_n; a++) {
+        uint16_t idx = arrow_indices[a];
+        uint16_t prev = (idx >= 2u) ? (uint16_t)(idx - 2u) : (uint16_t)(idx - 1u);
+        float tx = st->pts[idx].x - st->pts[prev].x;
+        float ty = st->pts[idx].y - st->pts[prev].y;
+        float tlen = sqrtf(tx * tx + ty * ty);
+        if (tlen < 1.0f) continue;
+        tx /= tlen;
+        ty /= tlen;
+        float nx = -ty;
+        float ny = tx;
+
+        float tip_x = st->pts[idx].x + (float)off_x;
+        float tip_y = st->pts[idx].y + (float)off_y;
+        float back_x = tip_x - tx * 10.0f;
+        float back_y = tip_y - ty * 10.0f;
+
+        ln.p1.x = (lv_value_precise_t)lroundf(back_x + nx * 6.5f);
+        ln.p1.y = (lv_value_precise_t)lroundf(back_y + ny * 6.5f);
+        ln.p2.x = (lv_value_precise_t)lroundf(tip_x);
+        ln.p2.y = (lv_value_precise_t)lroundf(tip_y);
+        lv_draw_line(layer, &ln);
+
+        ln.p1.x = (lv_value_precise_t)lroundf(back_x - nx * 6.5f);
+        ln.p1.y = (lv_value_precise_t)lroundf(back_y - ny * 6.5f);
+        lv_draw_line(layer, &ln);
+    }
+}
+
+static void draw_ribbon_paths_cb(lv_event_t *e)
+{
+    lv_obj_t *obj = lv_event_get_target_obj(e);
+    lv_layer_t *layer = lv_event_get_layer(e);
+    lv_area_t a;
+    lv_obj_get_coords(obj, &a);
+
+    const int32_t shift_x = s_f.crop_x - (int32_t)(ORBM_CANVAS_W - ORB_SCREEN_W) / 2;
+    const int32_t shift_y = s_f.crop_y - (int32_t)(ORBM_CANVAS_H - ORB_SCREEN_H) / 2;
+    int32_t off_x = a.x1 - shift_x;
+    int32_t off_y = a.y1 - shift_y;
+
+    if (s_f.edit_strokes) {
+        for (uint8_t s = 0; s < s_f.edit_stroke_count && s < ORB_RIBBON_UI_MAX_STROKES; s++) {
+            draw_single_ribbon_guide(layer, &s_f.edit_strokes[s], off_x, off_y, false);
+        }
+    }
+    if (s_f.drawing_stroke && s_f.cur_stroke.count > 0u) {
+        draw_single_ribbon_guide(layer, &s_f.cur_stroke, off_x, off_y, true);
+    }
+}
+
+static void build_ribbon_overlay(lv_obj_t *parent)
+{
+    /* Non-blocking transparent overlay so art_img underneath handles finger path drawing */
+    s_f.ribbon_layer = lv_obj_create(parent);
+    orb_theme_style_clean(s_f.ribbon_layer);
+    lv_obj_set_size(s_f.ribbon_layer, ORB_SCREEN_W, ORB_SCREEN_H);
+    lv_obj_remove_flag(s_f.ribbon_layer, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Lightweight vector path layer (0 extra framebuffer RAM) */
+    s_f.ribbon_canvas = lv_obj_create(s_f.ribbon_layer);
+    orb_theme_style_clean(s_f.ribbon_canvas);
+    lv_obj_set_size(s_f.ribbon_canvas, ORB_SCREEN_W, ORB_SCREEN_H);
+    lv_obj_remove_flag(s_f.ribbon_canvas, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_f.ribbon_canvas, draw_ribbon_paths_cb, LV_EVENT_DRAW_MAIN, NULL);
+
+    /* Top floating frosted-glass hint pill inside upper safe chord */
+    lv_obj_t *hint_pill = lv_obj_create(s_f.ribbon_layer);
+    orb_theme_style_clean(hint_pill);
+    lv_obj_set_size(hint_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_pad_hor(hint_pill, 16, 0);
+    lv_obj_set_style_pad_ver(hint_pill, 7, 0);
+    lv_obj_set_style_radius(hint_pill, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(hint_pill, orb_color_hex(0x000000), 0);
+    lv_obj_set_style_bg_opa(hint_pill, 0xB8, 0);
+    lv_obj_set_style_border_width(hint_pill, 1, 0);
+    lv_obj_set_style_border_color(hint_pill, orb_color_hex(0x78DCFF), 0);
+    lv_obj_set_style_border_opa(hint_pill, 0x70, 0);
+    lv_obj_align(hint_pill, LV_ALIGN_TOP_MID, 0, 32);
+    lv_obj_remove_flag(hint_pill, LV_OBJ_FLAG_CLICKABLE);
+
+    s_f.ribbon_hint_lbl = lv_label_create(hint_pill);
+    lv_obj_set_style_text_font(s_f.ribbon_hint_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_f.ribbon_hint_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(s_f.ribbon_hint_lbl, "沿水流或云纹划出流动方向");
+
+    /* Bottom two minimalist capsules strictly inside R=215 safe chord (y=366..410, x=117..349) */
+    s_f.ribbon_undo_btn = lv_obj_create(s_f.ribbon_layer);
+    orb_theme_style_clean(s_f.ribbon_undo_btn);
+    lv_obj_set_size(s_f.ribbon_undo_btn, 108, 44);
+    lv_obj_set_style_radius(s_f.ribbon_undo_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_f.ribbon_undo_btn, orb_color_hex(0x16161E), 0);
+    lv_obj_set_style_bg_opa(s_f.ribbon_undo_btn, 0xE6, 0);
+    lv_obj_set_style_border_width(s_f.ribbon_undo_btn, 1, 0);
+    lv_obj_set_style_border_color(s_f.ribbon_undo_btn, orb_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_border_opa(s_f.ribbon_undo_btn, 0x48, 0);
+    lv_obj_set_pos(s_f.ribbon_undo_btn, 117, 366);
+    lv_obj_add_flag(s_f.ribbon_undo_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_f.ribbon_undo_btn, ribbon_undo_short_cb, LV_EVENT_SHORT_CLICKED, NULL);
+    lv_obj_add_event_cb(s_f.ribbon_undo_btn, ribbon_undo_long_cb, LV_EVENT_LONG_PRESSED, NULL);
+
+    s_f.ribbon_undo_lbl = lv_label_create(s_f.ribbon_undo_btn);
+    lv_obj_set_style_text_font(s_f.ribbon_undo_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_f.ribbon_undo_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(s_f.ribbon_undo_lbl, "清除");
+    lv_obj_center(s_f.ribbon_undo_lbl);
+
+    s_f.ribbon_done_btn = lv_obj_create(s_f.ribbon_layer);
+    orb_theme_style_clean(s_f.ribbon_done_btn);
+    lv_obj_set_size(s_f.ribbon_done_btn, 108, 44);
+    lv_obj_set_style_radius(s_f.ribbon_done_btn, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_bg_color(s_f.ribbon_done_btn, orb_color_hex(ORB_ACCENT_FRAME_1), 0);
+    lv_obj_set_style_bg_opa(s_f.ribbon_done_btn, 0xF2, 0);
+    lv_obj_set_style_border_width(s_f.ribbon_done_btn, 1, 0);
+    lv_obj_set_style_border_color(s_f.ribbon_done_btn, orb_color_hex(ORB_ACCENT_FRAME_2), 0);
+    lv_obj_set_pos(s_f.ribbon_done_btn, 241, 366);
+    lv_obj_add_flag(s_f.ribbon_done_btn, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(s_f.ribbon_done_btn, ribbon_done_cb, LV_EVENT_CLICKED, NULL);
+
+    lv_obj_t *d_lbl = lv_label_create(s_f.ribbon_done_btn);
+    lv_obj_set_style_text_font(d_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(d_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(d_lbl, "完成");
+    lv_obj_center(d_lbl);
+
+    lv_obj_add_flag(s_f.ribbon_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 static void build_qr_overlay(lv_obj_t *parent)
@@ -1278,7 +1920,14 @@ void orb_frame_reload_media(void)
     if (!orb_frame_player_load_orbm(s_f.player, ORB_MEDIA_CURRENT_PATH)) {
         orb_frame_player_load_fallback(s_f.player);
     }
-    if (s_f.state == FRAME_STATE_VIEW || s_f.state == FRAME_STATE_INFO) {
+    if (s_f.active_meta) {
+        *s_f.active_meta = *orb_frame_player_meta(s_f.player);
+    }
+    rebuild_ribbon_from_active_meta();
+    if (s_f.state == FRAME_STATE_DRAW_RIBBON) {
+        enter_state(FRAME_STATE_VIEW);
+        sync_art_display(true);
+    } else if (s_f.state == FRAME_STATE_VIEW || s_f.state == FRAME_STATE_INFO) {
         sync_art_display(true);
     }
 }
@@ -1296,11 +1945,22 @@ static void frame_on_enter(lv_obj_t *parent)
 
     orb_platform_fs_init();
 
+    s_f.active_meta  = (orb_media_meta_t *)orb_frame_psram_calloc(1, sizeof(orb_media_meta_t));
+    s_f.edit_strokes = (orb_media_stroke_t *)orb_frame_psram_calloc(ORB_MEDIA_MAX_STROKES, sizeof(orb_media_stroke_t));
+    if (s_f.active_meta) {
+        orb_media_meta_defaults(s_f.active_meta);
+    }
+
     s_f.player = orb_frame_player_create();
+    s_f.ribbon = orb_frame_ribbon_create();
     if (s_f.player) {
         if (!orb_frame_player_load_orbm(s_f.player, ORB_MEDIA_CURRENT_PATH)) {
             orb_frame_player_load_fallback(s_f.player);
         }
+        if (s_f.active_meta) {
+            *s_f.active_meta = *orb_frame_player_meta(s_f.player);
+        }
+        rebuild_ribbon_from_active_meta();
     }
 
     /* Full-bleed zero-copy 512x512 artwork cropped to 466x466 by parent container */
@@ -1313,6 +1973,7 @@ static void frame_on_enter(lv_obj_t *parent)
     lv_obj_add_event_cb(s_f.art_img, art_touch_cb, LV_EVENT_PRESS_LOST, NULL);
 
     build_info_overlay(parent);
+    build_ribbon_overlay(parent);
     build_qr_overlay(parent);
     build_recording_overlay(parent);
     build_preset_overlay(parent);
@@ -1338,11 +1999,34 @@ static void frame_on_exit(void)
         lv_image_set_src(s_f.art_img, NULL);
     }
     free_preview_buffers();
+    if (s_f.ribbon) {
+        orb_frame_ribbon_destroy(s_f.ribbon);
+        s_f.ribbon = NULL;
+    }
     if (s_f.player) {
         orb_frame_player_destroy(s_f.player);
         s_f.player = NULL;
     }
+    orb_frame_psram_free(s_f.active_meta);
+    orb_frame_psram_free(s_f.edit_strokes);
     memset(&s_f, 0, sizeof(s_f));
+}
+
+static void tick_ribbon_flow(uint32_t dt_ms)
+{
+    if (!has_active_ribbons()) return;
+    if (s_f.state != FRAME_STATE_VIEW && s_f.state != FRAME_STATE_INFO) return;
+
+    s_f.ribbon_accum_ms += dt_ms;
+    uint32_t interval = orb_frame_ribbon_target_interval_ms(s_f.ribbon);
+    if (s_f.ribbon_accum_ms < interval) return;
+
+    uint32_t step_ms = s_f.ribbon_accum_ms;
+    s_f.ribbon_accum_ms = 0u;
+    const uint16_t *src = orb_frame_player_get_frame(s_f.player);
+    if (orb_frame_ribbon_step(s_f.ribbon, src, step_ms)) {
+        invalidate_ribbon_dirty_rects();
+    }
 }
 
 static void frame_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
@@ -1403,9 +2087,11 @@ static void frame_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
 
     bool art_visible = (s_f.state == FRAME_STATE_VIEW ||
                         s_f.state == FRAME_STATE_INFO ||
+                        s_f.state == FRAME_STATE_DRAW_RIBBON ||
                         s_f.state == FRAME_STATE_PREVIEW);
     if (art_visible) {
         sync_art_display(frame_changed);
+        tick_ribbon_flow(dt_ms);
     }
 }
 

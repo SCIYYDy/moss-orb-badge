@@ -181,6 +181,71 @@ static inline float fb_fast_expf_neg(float x)
     return p * scale.f;
 }
 
+/* 256-entry sin LUT in Flash (.rodata, 0 B stack/RAM) for fast procedural clouds & ripples */
+static const int16_t k_fb_sin256[256] = {
+         0,    804,   1608,   2410,   3212,   4011,   4808,   5602,
+      6393,   7179,   7962,   8739,   9512,  10278,  11039,  11793,
+     12539,  13279,  14010,  14732,  15446,  16151,  16846,  17530,
+     18204,  18868,  19519,  20159,  20787,  21403,  22005,  22594,
+     23170,  23731,  24279,  24811,  25329,  25832,  26319,  26790,
+     27245,  27683,  28105,  28510,  28898,  29268,  29621,  29956,
+     30273,  30571,  30852,  31113,  31356,  31580,  31785,  31971,
+     32137,  32285,  32412,  32521,  32609,  32678,  32728,  32757,
+     32767,  32757,  32728,  32678,  32609,  32521,  32412,  32285,
+     32137,  31971,  31785,  31580,  31356,  31113,  30852,  30571,
+     30273,  29956,  29621,  29268,  28898,  28510,  28105,  27683,
+     27245,  26790,  26319,  25832,  25329,  24811,  24279,  23731,
+     23170,  22594,  22005,  21403,  20787,  20159,  19519,  18868,
+     18204,  17530,  16846,  16151,  15446,  14732,  14010,  13279,
+     12539,  11793,  11039,  10278,   9512,   8739,   7962,   7179,
+      6393,   5602,   4808,   4011,   3212,   2410,   1608,    804,
+         0,   -804,  -1608,  -2410,  -3212,  -4011,  -4808,  -5602,
+     -6393,  -7179,  -7962,  -8739,  -9512, -10278, -11039, -11793,
+    -12539, -13279, -14010, -14732, -15446, -16151, -16846, -17530,
+    -18204, -18868, -19519, -20159, -20787, -21403, -22005, -22594,
+    -23170, -23731, -24279, -24811, -25329, -25832, -26319, -26790,
+    -27245, -27683, -28105, -28510, -28898, -29268, -29621, -29956,
+    -30273, -30571, -30852, -31113, -31356, -31580, -31785, -31971,
+    -32137, -32285, -32412, -32521, -32609, -32678, -32728, -32757,
+    -32767, -32757, -32728, -32678, -32609, -32521, -32412, -32285,
+    -32137, -31971, -31785, -31580, -31356, -31113, -30852, -30571,
+    -30273, -29956, -29621, -29268, -28898, -28510, -28105, -27683,
+    -27245, -26790, -26319, -25832, -25329, -24811, -24279, -23731,
+    -23170, -22594, -22005, -21403, -20787, -20159, -19519, -18868,
+    -18204, -17530, -16846, -16151, -15446, -14732, -14010, -13279,
+    -12539, -11793, -11039, -10278,  -9512,  -8739,  -7962,  -7179,
+     -6393,  -5602,  -4808,  -4011,  -3212,  -2410,  -1608,   -804,
+};
+
+static inline float fb_sin_u8(uint32_t idx)
+{
+    return (float)k_fb_sin256[idx & 255u] * (1.0f / 32767.0f);
+}
+
+static inline float fb_hash2(int32_t ix, int32_t iy)
+{
+    uint32_t h = (uint32_t)ix * 374761393u + (uint32_t)iy * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return (float)((h ^ (h >> 16)) & 0xFFFFu) * (1.0f / 65535.0f);
+}
+
+static inline float fb_vnoise(float x, float y)
+{
+    int32_t ix = (int32_t)floorf(x);
+    int32_t iy = (int32_t)floorf(y);
+    float fx = x - (float)ix;
+    float fy = y - (float)iy;
+    float ux = fx * fx * (3.0f - 2.0f * fx);
+    float uy = fy * fy * (3.0f - 2.0f * fy);
+    float a  = fb_hash2(ix,     iy);
+    float b  = fb_hash2(ix + 1, iy);
+    float c  = fb_hash2(ix,     iy + 1);
+    float d  = fb_hash2(ix + 1, iy + 1);
+    float ab = a + (b - a) * ux;
+    float cd = c + (d - c) * ux;
+    return ab + (cd - ab) * uy;
+}
+
 static void render_fallback_sunset_512_dither(uint16_t *dst_512)
 {
     static const uint8_t bayer8[8][8] = {
@@ -193,118 +258,156 @@ static void render_fallback_sunset_512_dither(uint16_t *dst_512)
         { 15, 47,  7, 39, 13, 45,  5, 37 },
         { 63, 31, 55, 23, 61, 29, 53, 21 },
     };
-    const float s0[3] = { 1.000f, 0.494f, 0.373f }; /* #FF7E5F */
-    const float s1[3] = { 0.996f, 0.706f, 0.482f }; /* #FEB47B */
-    const float s2[3] = { 0.784f, 0.427f, 0.843f }; /* #C86DD7 */
-    const float s3[3] = { 0.227f, 0.110f, 0.443f }; /* #3A1C71 */
+    const float s0[3] = { 0.890f, 0.376f, 0.388f }; /* Deep warm coral twilight zenith */
+    const float s1[3] = { 0.992f, 0.659f, 0.451f }; /* Luminous sunset peach-gold */
+    const float s2[3] = { 0.725f, 0.376f, 0.745f }; /* Soft evening orchid */
+    const float s3[3] = { 0.212f, 0.118f, 0.384f }; /* Deep twilight indigo */
 
     const float inv_511     = 1.0f / 511.0f;
-    const float sun_r_in2   = 0.085f * 0.085f;
-    const float sun_r_out2  = 0.095f * 0.095f;
-    const float sun_glow_r2 = 0.25f; /* exp(-28 * 0.25) * 0.35 < 0.0004 (sub-LSB) */
-    const float m1_inv_rx   = 1.0f / 0.52f;
-    const float m1_inv_ry   = 1.0f / 0.38f;
-    const float m2_inv_rx   = 1.0f / 0.58f;
-    const float m2_inv_ry   = 1.0f / 0.36f;
-    const float ridge_in2   = 0.98f * 0.98f;
-    const float ridge_out2  = 1.01f * 1.01f;
+    const float sun_cx      = 0.67f;
+    const float sun_cy      = 0.31f;
+    const float sun_r_in2   = 0.072f * 0.072f;
+    const float sun_r_out2  = 0.082f * 0.082f;
+    const float sun_glow_r2 = 0.28f;
 
     for (uint32_t y = 0; y < 512u; y++) {
         uint16_t *drow = dst_512 + (size_t)y * 512u;
         const uint8_t *brow = bayer8[y & 7u];
         float ty = (float)y * inv_511;
+
+        /* Base twilight sky gradient */
         float sky[3];
-        if (ty < 0.38f) {
-            float u = ty * (1.0f / 0.38f);
+        if (ty < 0.34f) {
+            float u = ty * (1.0f / 0.34f);
             for (int c = 0; c < 3; c++) sky[c] = s0[c] + (s1[c] - s0[c]) * u;
-        } else if (ty < 0.70f) {
-            float u = (ty - 0.38f) * (1.0f / 0.32f);
+        } else if (ty < 0.62f) {
+            float u = (ty - 0.34f) * (1.0f / 0.28f);
             for (int c = 0; c < 3; c++) sky[c] = s1[c] + (s2[c] - s1[c]) * u;
         } else {
-            float u = (ty - 0.70f) * (1.0f / 0.30f);
+            float u = (ty - 0.62f) * (1.0f / 0.38f);
             for (int c = 0; c < 3; c++) sky[c] = s2[c] + (s3[c] - s2[c]) * u;
         }
 
-        float sdy  = ty - 0.30f;
+        float sdy  = ty - sun_cy;
         float sdy2 = sdy * sdy;
-        bool row_has_glow = (sdy2 < sun_glow_r2);
-        bool row_has_sun  = (sdy2 < sun_r_out2);
+        bool row_has_glow   = (sdy2 < sun_glow_r2);
+        bool row_has_sun    = (sdy2 < sun_r_out2);
+        float cloud_env     = fb_smoothstep(0.05f, 0.17f, ty) * (1.0f - fb_smoothstep(0.50f, 0.66f, ty));
+        bool row_has_clouds = (cloud_env > 0.005f);
+        bool row_has_mtn    = (ty >= 0.50f && ty <= 0.72f);
+        bool row_has_water  = (ty >= 0.655f);
 
-        float e1y  = (ty - 1.08f) * m1_inv_ry;
-        float e1y2 = e1y * e1y;
-        bool row_has_m1 = (e1y2 < ridge_out2);
-
-        float e2y  = (ty - 1.15f) * m2_inv_ry;
-        float e2y2 = e2y * e2y;
-        bool row_has_m2 = (e2y2 < ridge_out2);
-
-        if (!row_has_glow && !row_has_m1 && !row_has_m2) {
-            uint16_t pat[8];
-            for (uint32_t k = 0; k < 8u; k++) {
-                float d = (float)brow[k] * (1.0f / 64.0f);
-                uint32_t r5 = (uint32_t)(fb_clamp01(sky[0]) * 31.0f + d);
-                uint32_t g6 = (uint32_t)(fb_clamp01(sky[1]) * 63.0f + d);
-                uint32_t b5 = (uint32_t)(fb_clamp01(sky[2]) * 31.0f + d);
-                if (r5 > 31u) r5 = 31u;
-                if (g6 > 63u) g6 = 63u;
-                if (b5 > 31u) b5 = 31u;
-                pat[k] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
-            }
-            for (uint32_t x = 0; x < 512u; x += 8u) {
-                memcpy(drow + x, pat, sizeof(pat));
-            }
-            continue;
-        }
+        float cy1 = ty * 13.5f + 1.7f;
+        float cy2 = ty * 27.0f + 4.3f;
+        float cy3 = ty * 54.0f + 9.1f;
 
         for (uint32_t x = 0; x < 512u; x++) {
             float tx = (float)x * inv_511;
             float r = sky[0], g = sky[1], b = sky[2];
 
-            /* Glowing sun at (70%, 30%) */
-            if (row_has_glow) {
-                float sdx = tx - 0.70f;
-                float sdist2 = sdx * sdx + sdy2;
-                if (sdist2 < sun_glow_r2) {
-                    float glow = fb_fast_expf_neg(sdist2 * 28.0f) * 0.35f;
-                    r += 1.000f * glow;
-                    g += 0.851f * glow;
-                    b += 0.627f * glow;
-                    if (row_has_sun && sdist2 < sun_r_out2) {
-                        float sun = (sdist2 <= sun_r_in2)
-                                  ? 1.0f
-                                  : (1.0f - fb_smoothstep(0.085f, 0.095f, sqrtf(sdist2)));
-                        r = r + (1.000f - r) * sun;
-                        g = g + (0.878f - g) * sun;
-                        b = b + (0.659f - b) * sun;
-                    }
+            /* 1. Radiant sunset glow & sun disc */
+            float sdx = tx - sun_cx;
+            float sdist2 = sdx * sdx + sdy2;
+            if (row_has_glow && sdist2 < sun_glow_r2) {
+                float glow = fb_fast_expf_neg(sdist2 * 20.0f) * 0.42f;
+                r += 1.000f * glow;
+                g += 0.855f * glow;
+                b += 0.580f * glow;
+                if (row_has_sun && sdist2 < sun_r_out2) {
+                    float sun = (sdist2 <= sun_r_in2)
+                              ? 1.0f
+                              : (1.0f - fb_smoothstep(0.072f, 0.082f, sqrtf(sdist2)));
+                    r = r + (1.000f - r) * sun;
+                    g = g + (0.918f - g) * sun;
+                    b = b + (0.720f - b) * sun;
                 }
             }
 
-            /* Back mountain ridge */
-            if (row_has_m1) {
-                float e1x = (tx - 0.20f) * m1_inv_rx;
-                float e1d2 = e1x * e1x + e1y2;
-                if (e1d2 < ridge_out2) {
-                    float e1 = (e1d2 <= ridge_in2)
-                             ? 1.0f
-                             : (1.0f - fb_smoothstep(0.98f, 1.01f, sqrtf(e1d2)));
-                    r = r + (0.169f - r) * e1;
-                    g = g + (0.102f - g) * e1;
-                    b = b + (0.310f - b) * e1;
+            /* 2. Horizontally stretched organic 3-octave fBm sunset cloud ribbons */
+            if (row_has_clouds) {
+                float cx1 = tx * 6.8f + 2.1f;
+                float n1  = fb_vnoise(cx1, cy1);
+                float n2  = fb_vnoise(cx1 * 2.1f + 3.7f + 0.55f * n1, cy2);
+                float n3  = fb_vnoise(cx1 * 4.2f + 7.9f, cy3);
+                float fbm = 0.48f * n1 + 0.34f * n2 + 0.18f * n3;
+                float density = fb_smoothstep(0.38f, 0.68f, fbm) * cloud_env;
+                /* Keep bright sun disc clear & softly veiled rather than occluded */
+                if (sdist2 < 0.030f) {
+                    density *= (0.30f + 0.70f * fb_smoothstep(0.005f, 0.030f, sdist2));
+                }
+                if (density > 0.003f) {
+                    /* Sunlit golden-cream rim vs rich dusk coral-plum underside for crisp cloud drift */
+                    float n_above  = fb_vnoise(cx1 * 2.1f + 3.7f, cy2 - 0.60f);
+                    float sun_prox = fb_fast_expf_neg(sdist2 * 4.0f);
+                    float rim_lit  = fb_clamp01(0.36f + 0.68f * (n2 - n_above + 0.22f) + 0.40f * sun_prox);
+                    float cr = 0.44f + 0.56f * rim_lit;
+                    float cg = 0.19f + 0.75f * rim_lit;
+                    float cb = 0.46f + 0.36f * rim_lit;
+                    float a  = density * 0.84f;
+                    r += (cr - r) * a;
+                    g += (cg - g) * a;
+                    b += (cb - b) * a;
                 }
             }
 
-            /* Front mountain ridge */
-            if (row_has_m2) {
-                float e2x = (tx - 0.56f) * m2_inv_rx;
-                float e2d2 = e2x * e2x + e2y2;
-                if (e2d2 < ridge_out2) {
-                    float e2 = (e2d2 <= ridge_in2)
-                             ? 1.0f
-                             : (1.0f - fb_smoothstep(0.98f, 1.01f, sqrtf(e2d2)));
-                    r = r + (0.114f - r) * e2;
-                    g = g + (0.071f - g) * e2;
-                    b = b + (0.220f - b) * e2;
+            /* 3. Layered twilight mountain silhouettes with warm sunset rim & mist */
+            if (row_has_mtn) {
+                float h_back = 0.600f
+                             - 0.056f * fb_sin_u8((x * 3u) >> 2)
+                             - 0.024f * fb_sin_u8((x * 2u) + 88u)
+                             - 0.016f * (fb_vnoise(tx * 11.0f + 1.4f, 0.5f) - 0.5f);
+                if (ty > h_back - 0.009f) {
+                    float m1  = fb_smoothstep(h_back - 0.007f, h_back + 0.006f, ty);
+                    float rim = fb_clamp01(1.0f - (ty - h_back) * 32.0f) * m1;
+                    float mr  = 0.205f + 0.24f * rim;
+                    float mg  = 0.122f + 0.12f * rim;
+                    float mb  = 0.365f + 0.07f * rim;
+                    r += (mr - r) * m1;
+                    g += (mg - g) * m1;
+                    b += (mb - b) * m1;
+                }
+
+                float h_front = 0.642f
+                              - 0.044f * fb_sin_u8(((x * 7u) >> 3) + 150u)
+                              - 0.020f * (fb_vnoise(tx * 9.0f + 4.2f, 2.5f) - 0.5f);
+                if (ty > h_front - 0.009f) {
+                    float m2   = fb_smoothstep(h_front - 0.006f, h_front + 0.006f, ty);
+                    float mist = fb_smoothstep(0.625f, 0.675f, ty) * 0.20f;
+                    float mr   = 0.125f + 0.35f * mist;
+                    float mg   = 0.082f + 0.20f * mist;
+                    float mb   = 0.245f + 0.32f * mist;
+                    r += (mr - r) * m2;
+                    g += (mg - g) * m2;
+                    b += (mb - b) * m2;
+                }
+            }
+
+            /* 4. Serene twilight lake with organic horizontal golden water ripples */
+            if (row_has_water) {
+                float shore = 0.672f + 0.003f * fb_sin_u8((x * 3u) >> 1);
+                if (ty > shore - 0.006f) {
+                    float wm    = fb_smoothstep(shore - 0.005f, shore + 0.008f, ty);
+                    float depth = fb_clamp01((ty - shore) * 3.1f);
+                    /* Perspective-foreshortened horizontal ripple bands (wide in X, crisp in Y) */
+                    float wy = depth * (24.0f - 8.0f * depth);
+                    float w1 = fb_vnoise(tx * 6.5f + 1.3f,  wy * 1.1f + 0.7f);
+                    float w2 = fb_vnoise(tx * 15.0f + 5.7f, wy * 2.4f + 3.1f);
+                    float rip = 0.60f * w1 + 0.40f * w2;
+
+                    /* Shimmering golden sunset path reflected vertically under the sun */
+                    float wobble  = (w1 - 0.5f) * 0.055f;
+                    float sun_dx  = (tx - sun_cx + wobble) / (0.11f + 0.22f * depth);
+                    float sun_col = fb_fast_expf_neg(sun_dx * sun_dx * 2.6f);
+                    float glint   = sun_col * fb_smoothstep(0.36f, 0.76f, rip);
+
+                    /* Soft coral-orchid sky reflection ribbons across entire lake width */
+                    float sky_ref = fb_smoothstep(0.40f, 0.80f, rip) * (1.0f - 0.45f * depth);
+                    float wr = 0.128f + 0.310f * sky_ref + 0.84f * glint;
+                    float wg = 0.080f + 0.165f * sky_ref + 0.62f * glint;
+                    float wb = 0.258f + 0.235f * sky_ref + 0.26f * glint;
+                    r += (wr - r) * wm;
+                    g += (wg - g) * wm;
+                    b += (wb - b) * wm;
                 }
             }
 

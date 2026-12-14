@@ -22,6 +22,7 @@ set(ORB_UI_SRCS
     "media/orb_media.c"
     "apps/frame/orb_frame_jpeg.c"
     "apps/frame/orb_frame_player.c"
+    "apps/frame/orb_frame_ribbon.c"
     "apps/frame/orb_frame_fake.c"
     "sys/orb_sys_prov.c"
     "apps/orb_live_async.c"

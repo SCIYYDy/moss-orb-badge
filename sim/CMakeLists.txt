@@ -559,6 +559,7 @@ add_executable(test_frame_lifecycle
     tests/test_frame_lifecycle.c
     ../ui/apps/orb_app_frame.c
     ../ui/apps/frame/orb_frame_player.c
+    ../ui/apps/frame/orb_frame_ribbon.c
     ../ui/apps/frame/orb_frame_jpeg.c
     ../ui/apps/frame/orb_frame_fake.c
     ../ui/media/orb_media.c
@@ -580,6 +581,32 @@ endif()
 add_test(NAME frame_lifecycle COMMAND test_frame_lifecycle WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set_tests_properties(
     frame_lifecycle
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)
+
+# P4: Pure sparse ribbon dual-phase flow-map advection, dirty-rect coverage & OOM budget tests
+add_executable(test_frame_ribbon
+    tests/test_frame_ribbon.c
+    ../ui/apps/frame/orb_frame_ribbon.c
+    ../ui/apps/frame/orb_frame_player.c
+    ../ui/apps/frame/orb_frame_jpeg.c
+    ../ui/media/orb_media.c
+    ../ui/orb_orb_art.c
+    src/sim_fs.c
+)
+target_include_directories(test_frame_ribbon PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_frame_ribbon PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_frame_ribbon PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME frame_ribbon COMMAND test_frame_ribbon WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    frame_ribbon
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
