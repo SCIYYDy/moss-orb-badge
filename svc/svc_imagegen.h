@@ -69,18 +69,30 @@ typedef struct {
     uint32_t            dl_timeout_ms;      /**< Default 60000 */
 } svc_imagegen_req_t;
 
+typedef enum {
+    SVC_IMG_STAGE_NONE = 0,
+    SVC_IMG_STAGE_CONFIG,
+    SVC_IMG_STAGE_API,
+    SVC_IMG_STAGE_PARSE,
+    SVC_IMG_STAGE_DOWNLOAD,
+    SVC_IMG_STAGE_TRANSCODE,
+    SVC_IMG_STAGE_ORBM,
+} svc_img_stage_t;
+
 typedef struct {
-    int      http_status;
-    int      err;
-    uint32_t api_ms;
-    uint32_t download_ms;
-    uint32_t transcode_ms;
-    size_t   png_bytes;
-    uint8_t *jpeg_data;     /**< 512x512 baseline 4:2:0 JPEG (orb_net_malloc) */
-    size_t   jpeg_len;
-    char    *metadata_json; /**< ORBM v1 metadata JSON UTF-8 (orb_net_malloc) */
-    size_t   orbm_bytes;    /**< Non-zero if out_orbm_path was written */
-    char    *error_msg;     /**< Optional error details */
+    int             http_status;    /**< HTTP status code of /v1/images/generations POST */
+    int             dl_http_status; /**< HTTP status code of image asset GET */
+    int             err;
+    svc_img_stage_t fail_stage;     /**< Pipeline stage where failure occurred (NONE on success) */
+    uint32_t        api_ms;
+    uint32_t        download_ms;
+    uint32_t        transcode_ms;
+    size_t          png_bytes;
+    uint8_t        *jpeg_data;     /**< 512x512 baseline 4:2:0 JPEG (orb_net_malloc) */
+    size_t          jpeg_len;
+    char           *metadata_json; /**< ORBM v1 metadata JSON UTF-8 (orb_net_malloc) */
+    size_t          orbm_bytes;    /**< Non-zero if out_orbm_path was written */
+    char           *error_msg;     /**< Optional sanitized error details */
 } svc_imagegen_result_t;
 
 /** Query metadata & template for one of the 6 presets. */

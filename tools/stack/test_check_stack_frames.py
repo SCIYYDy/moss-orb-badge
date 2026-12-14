@@ -270,6 +270,7 @@ class StackAuditHardeningTests(unittest.TestCase):
     def test_reads_task_stack_size_from_source_and_fails_when_reduced(self) -> None:
         fake_repo = self.tmp_dir / "repo"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
+        (fake_repo / "ui/apps/frame").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
@@ -277,6 +278,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         (fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include").mkdir(parents=True)
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "ui/apps/frame/orb_frame_live.c", fake_repo / "ui/apps/frame/orb_frame_live.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c", fake_repo / "firmware/components/orb_hal/orb_hal_audio.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
@@ -484,6 +486,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         fail the stack audit against ESP-SR AEC's 2672 B dios_ssp_aec_res_process frame."""
         fake_repo = self.tmp_dir / "repo_afe"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
+        (fake_repo / "ui/apps/frame").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
@@ -491,6 +494,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         (fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include").mkdir(parents=True)
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "ui/apps/frame/orb_frame_live.c", fake_repo / "ui/apps/frame/orb_frame_live.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c", fake_repo / "firmware/components/orb_net/orb_net_ws.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
@@ -573,6 +577,20 @@ class StackAuditHardeningTests(unittest.TestCase):
         res = self._run_cli(objdump_path=mock)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("orb_media_write_frames", res.stderr)
+
+    def test_rejects_bloated_svc_imagegen_generate_on_frame_worker_stack(self) -> None:
+        """Regression guard: placing prompt_buf/auth_val/key_buf back onto
+        svc_imagegen_generate's stack frame must fail the stack audit."""
+        mock = self.tmp_dir / "frame_imagegen_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"svc_imagegen_generate": 2240}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("svc_imagegen_generate", res.stderr)
 
 
 if __name__ == "__main__":

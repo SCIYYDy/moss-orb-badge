@@ -583,3 +583,34 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Electronic Frame HTTP transport, ImageGen, ASR file, error mapping & JPEG decoder tests
+add_executable(test_frame_imagegen
+    tests/test_frame_imagegen.c
+    ../firmware/components/orb_net/orb_net_http.c
+    ../svc/svc_imagegen.c
+    ../svc/svc_asr_file.c
+    ../svc/svc_base64.c
+    ../ui/apps/frame/orb_frame_live.c
+    ../ui/apps/frame/orb_frame_jpeg.c
+)
+target_compile_definitions(test_frame_imagegen PRIVATE ORB_NET_HTTP_HOST_TEST)
+target_include_directories(test_frame_imagegen PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../firmware/components/orb_net"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_frame_imagegen PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_frame_imagegen PRIVATE lvgl ${CJSON_LIBRARIES} Threads::Threads m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_frame_imagegen PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME frame_imagegen COMMAND test_frame_imagegen WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    frame_imagegen
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

@@ -7,6 +7,11 @@
 
 #ifdef ESP_PLATFORM
 #include "esp_heap_caps.h"
+#include "esp_log.h"
+static const char *TAG = "orb_frame_jpeg";
+#define FJPG_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
+#else
+#define FJPG_LOGW(fmt, ...) ((void)0)
 #endif
 
 void *orb_frame_psram_malloc(size_t size)
@@ -242,6 +247,8 @@ bool orb_frame_jpeg_decode_512(const uint8_t *jpeg_data, size_t jpeg_size, uint1
     JDEC jd;
     JRESULT res = jd_prepare(&jd, jpeg_in_cb, pool, pool_sz, &ctx);
     if (res != JDR_OK || jd.width == 0 || jd.height == 0) {
+        FJPG_LOGW("jd_prepare failed: res=%d w=%u h=%u len=%u",
+                  (int)res, (unsigned)jd.width, (unsigned)jd.height, (unsigned)jpeg_size);
         free(pool);
         return false;
     }
@@ -250,6 +257,7 @@ bool orb_frame_jpeg_decode_512(const uint8_t *jpeg_data, size_t jpeg_size, uint1
     uint16_t *tmp_565 = NULL;
     if (jd.width != 512u || jd.height != 512u) {
         if (jd.width > 1024u || jd.height > 1024u) {
+            FJPG_LOGW("JPEG dimensions unsupported: %ux%u", (unsigned)jd.width, (unsigned)jd.height);
             free(pool);
             return false;
         }
@@ -263,6 +271,7 @@ bool orb_frame_jpeg_decode_512(const uint8_t *jpeg_data, size_t jpeg_size, uint1
         } else {
             tmp_565 = (uint16_t *)orb_frame_psram_malloc((size_t)jd.width * (size_t)jd.height * sizeof(uint16_t));
             if (!tmp_565) {
+                FJPG_LOGW("JPEG resize staging OOM (%ux%u)", (unsigned)jd.width, (unsigned)jd.height);
                 free(pool);
                 return false;
             }
@@ -276,6 +285,8 @@ bool orb_frame_jpeg_decode_512(const uint8_t *jpeg_data, size_t jpeg_size, uint1
     free(pool);
 
     if (res != JDR_OK) {
+        FJPG_LOGW("jd_decomp failed: res=%d (%ux%u len=%u)",
+                  (int)res, (unsigned)jd.width, (unsigned)jd.height, (unsigned)jpeg_size);
         orb_frame_psram_free(tmp_rgb);
         orb_frame_psram_free(tmp_565);
         return false;

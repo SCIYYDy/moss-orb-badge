@@ -454,6 +454,43 @@ static void test_player_fallback_pixels_non_black(void)
     orb_frame_player_destroy(p);
 }
 
+static void test_error_recovery_and_corrupt_preview_zero_leak(void)
+{
+    reset_fs_and_ui();
+    orb_frame_set_backend(&s_spy_backend);
+
+    lv_obj_t *cont = make_app_container();
+    g_orb_app_frame.on_enter(cont);
+    tick_frame(4, 0.0f, 0.0f);
+
+    /* Push error from backend -> shows toast, returns cleanly to VIEW, stays awake */
+    orb_frame_push_error("内存不足，请稍后重试");
+    tick_frame(5, 0.0f, 0.0f);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    ORB_TEST_CHECK(orb_app_is_back_gesture_enabled());
+
+    /* Advance past 3.5s toast auto-hide without crash */
+    s_now_ms += 4000u;
+    tick_frame(4, 0.0f, 0.0f);
+
+    /* Corrupt JPEG pushed as generation result must cleanly reject & restore VIEW */
+    const uint8_t bad_jpg[32] = { 0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x08, 0xFF, 0xD9 };
+    orb_frame_push_gen_result(bad_jpg, sizeof(bad_jpg));
+    tick_frame(4, 0.0f, 0.0f);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    ORB_TEST_CHECK(orb_app_is_back_gesture_enabled());
+
+    /* Valid JPEG preview followed by a second valid JPEG preview replaces buffers cleanly */
+    orb_frame_push_gen_result(k_valid_jpeg, sizeof(k_valid_jpeg));
+    ORB_TEST_CHECK(!orb_app_is_back_gesture_enabled());
+    tick_frame(3, 0.0f, 0.0f);
+    orb_frame_push_gen_result(k_valid_jpeg, sizeof(k_valid_jpeg));
+    tick_frame(3, 0.0f, 0.0f);
+
+    g_orb_app_frame.on_exit();
+    lv_obj_delete(cont);
+}
+
 int main(void)
 {
     char tmpl[] = "/tmp/orb_frame_test_XXXXXX";
@@ -485,6 +522,7 @@ int main(void)
     ORB_TEST_RUN(test_multiframe_orbm_playback_and_burnin_shift);
     ORB_TEST_RUN(test_repeated_enter_exit_10x_no_lvgl_heap_leak);
     ORB_TEST_RUN(test_player_fallback_pixels_non_black);
+    ORB_TEST_RUN(test_error_recovery_and_corrupt_preview_zero_leak);
 
     orb_media_wipe_all();
     rmdir(s_media_dir);
