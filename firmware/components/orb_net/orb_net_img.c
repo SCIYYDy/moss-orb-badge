@@ -411,6 +411,12 @@ static int transcode_png_full_fallback(const uint8_t *png_data,
         return (je == JPEG_ERR_NO_MEM) ? ORB_NET_ERR_NOMEM : ORB_NET_ERR_IO;
     }
 
+    if (max_jpeg_bytes > 0 && (size_t)enc_len > max_jpeg_bytes) {
+        ESP_LOGW(TAG, "jpeg_enc_process exceeded max_jpeg_bytes (%d > %u)",
+                 enc_len, (unsigned)max_jpeg_bytes);
+        return ORB_NET_ERR_NOMEM;
+    }
+
     *out_len = enc_len;
     return ORB_NET_OK;
 }

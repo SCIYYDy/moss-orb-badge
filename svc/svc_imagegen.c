@@ -181,13 +181,18 @@ static bool is_valid_baseline_jpeg_512(const uint8_t *data, size_t len)
 
     size_t pos = 2U;
     bool found_sof0 = false;
+    bool found_sos = false;
     while (pos + 1U < len) {
         if (data[pos] != 0xFF) return false;
         while (pos < len && data[pos] == 0xFF) pos++;
         if (pos >= len) return false;
         uint8_t marker = data[pos++];
 
-        if (marker == 0xD9 || marker == 0xDA) { /* EOI / SOS */
+        if (marker == 0xDA) { /* SOS */
+            found_sos = true;
+            break;
+        }
+        if (marker == 0xD9) { /* EOI */
             break;
         }
         if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
@@ -217,7 +222,7 @@ static bool is_valid_baseline_jpeg_512(const uint8_t *data, size_t len)
         }
         pos += seg_len;
     }
-    return found_sof0;
+    return found_sof0 && found_sos;
 }
 
 static void put_le16(uint8_t *p, uint16_t v)

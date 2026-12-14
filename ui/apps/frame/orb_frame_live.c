@@ -656,6 +656,9 @@ static __attribute__((noinline)) void frm_worker_loop(void)
         s_fl.work_key[0] = '\0';
         if (cmd == FRM_CMD_STOP_REC_ASR || cmd == FRM_CMD_GENERATE) {
             snprintf(s_fl.work_key, sizeof(s_fl.work_key), "%s", s_fl.api_key);
+            secure_zero(s_fl.api_key, sizeof(s_fl.api_key));
+        } else if (cmd == FRM_CMD_CANCEL || shut) {
+            secure_zero(s_fl.api_key, sizeof(s_fl.api_key));
         }
         if (cmd == FRM_CMD_GENERATE) {
             snprintf(s_fl.work_text, sizeof(s_fl.work_text), "%s", s_fl.gen_text);
@@ -893,6 +896,7 @@ static void frame_live_cancel(void *user_data)
 
     lock_mu();
     s_fl.job_gen++;
+    secure_zero(s_fl.api_key, sizeof(s_fl.api_key));
     s_fl.pending_cmd = FRM_CMD_CANCEL;
     wake_worker();
     unlock_mu();
@@ -929,6 +933,7 @@ void orb_frame_live_shutdown(void)
 #ifndef ESP_PLATFORM
     lock_mu();
     s_fl.job_gen++;
+    secure_zero(s_fl.api_key, sizeof(s_fl.api_key));
     s_fl.shutdown_req = true;
     wake_worker();
     unlock_mu();

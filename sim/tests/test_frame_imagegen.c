@@ -397,6 +397,57 @@ static void test_http_chunked_linear_growth_and_max_bytes_guard(void)
     fw_orb_http_response_free(&resp);
     ORB_TEST_EQ_INT((int)s_alloc_outstanding, (int)before);
 
+    /* Chunked exact boundary: body_len == max_bytes (1024 B) MUST SUCCEED */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].is_chunked = true;
+    g_mock_http.hops[0].content_length = 0;
+    g_mock_http.hops[0].body = payload;
+    g_mock_http.hops[0].body_len = 1024U;
+    g_mock_http.hops[0].max_chunk_per_read = 512U;
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/exact1k.png", NULL, 0,
+                                15000, 60000, 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_OK);
+    ORB_TEST_EQ_INT((int)resp.body_len, 1024);
+    ORB_TEST_EQ_INT(memcmp(resp.body, payload, 1024U), 0);
+    fw_orb_http_response_free(&resp);
+
+    /* Chunked exact boundary with growth: body_len == max_bytes (200000 B) MUST SUCCEED */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].is_chunked = true;
+    g_mock_http.hops[0].content_length = 0;
+    g_mock_http.hops[0].body = payload;
+    g_mock_http.hops[0].body_len = body_sz;
+    g_mock_http.hops[0].max_chunk_per_read = 4096U;
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/exact200k.png", NULL, 0,
+                                15000, 60000, body_sz, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_OK);
+    ORB_TEST_EQ_INT((int)resp.body_len, (int)body_sz);
+    fw_orb_http_response_free(&resp);
+
+    /* Chunked overflow: body_len == max_bytes + 1 (1025 B > 1024 B) MUST FAIL with ORB_NET_ERR_NOMEM */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].is_chunked = true;
+    g_mock_http.hops[0].content_length = 0;
+    g_mock_http.hops[0].body = payload;
+    g_mock_http.hops[0].body_len = 1025U;
+    g_mock_http.hops[0].max_chunk_per_read = 512U;
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/over1k.png", NULL, 0,
+                                15000, 60000, 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_NOMEM);
+    ORB_TEST_CHECK(resp.body == NULL);
+
     /* Upfront Content-Length > max_bytes rejection with 0 allocation */
     reset_mocks();
     g_mock_http.hop_count = 1;
@@ -408,6 +459,18 @@ static void test_http_chunked_linear_growth_and_max_bytes_guard(void)
 
     rc = fw_orb_http_get_to_mem("https://img.mosi.cn/huge.png", NULL, 0,
                                 15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_NOMEM);
+    ORB_TEST_CHECK(resp.body == NULL);
+    ORB_TEST_EQ_INT((int)g_mock_http.max_alloc_bytes, 0);
+
+    /* Malicious Content-Length near INT64_MAX / SIZE_MAX with max_bytes == 0 rejected upfront */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].content_length = (int64_t)((uint64_t)SIZE_MAX < (uint64_t)INT64_MAX ? (uint64_t)SIZE_MAX : (uint64_t)INT64_MAX);
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/wrap.png", NULL, 0,
+                                15000, 60000, 0U, &resp);
     ORB_TEST_EQ_INT(rc, ORB_NET_ERR_NOMEM);
     ORB_TEST_CHECK(resp.body == NULL);
     ORB_TEST_EQ_INT((int)g_mock_http.max_alloc_bytes, 0);
@@ -484,17 +547,151 @@ static void test_http_premature_eof_timeout_tls_and_fetch_headers_err(void)
     ORB_TEST_EQ_INT((int)s_alloc_outstanding, (int)before);
 }
 
+static bool dummy_stream_cb(const uint8_t *chunk, size_t len, void *ud)
+{
+    (void)chunk; (void)len; (void)ud;
+    return true;
+}
+
+static void test_http_esp_idf_eagain_and_write_zero_timeouts(void)
+{
+    size_t before = s_alloc_outstanding;
+    orb_http_response_t resp;
+    int st_code = 0;
+
+    /* 1. Real ESP-IDF fetch_headers timeout: returns -ESP_ERR_HTTP_EAGAIN with errno == 0 */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].content_length = -(int64_t)ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].sock_errno = 0;
+    int rc = fw_orb_http_post_json("https://api.mosi.cn/v1/images/generations", NULL, 0,
+                                   "{}", 2, 15000, 60000, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].content_length = -(int64_t)ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].sock_errno = 0;
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/hdr_to.png", NULL, 0,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].content_length = -(int64_t)ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].sock_errno = 0;
+    rc = fw_orb_http_post_json_stream("https://api.mosi.cn/v1/chat/completions", NULL, 0,
+                                      "{}", 2, 15000, 30000, 60000, dummy_stream_cb, NULL, &st_code);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    /* 2. Real ESP-IDF esp_http_client_read timeout: returns -ESP_ERR_HTTP_EAGAIN with errno == 0 */
+    const uint8_t body[64] = {0x89, 0x50, 0x4E, 0x47};
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].content_length = (int64_t)sizeof(body);
+    g_mock_http.hops[0].body = body;
+    g_mock_http.hops[0].body_len = sizeof(body);
+    g_mock_http.hops[0].read_err_enabled = true;
+    g_mock_http.hops[0].read_err_after = 16U;
+    g_mock_http.hops[0].read_err_ret = -ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].read_errno = 0;
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/read_to.png", NULL, 0,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+    ORB_TEST_CHECK(resp.body == NULL);
+
+    /* Same for orb_http_post_json_stream read timeout */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].content_length = (int64_t)sizeof(body);
+    g_mock_http.hops[0].body = body;
+    g_mock_http.hops[0].body_len = sizeof(body);
+    g_mock_http.hops[0].read_err_enabled = true;
+    g_mock_http.hops[0].read_err_after = 0U;
+    g_mock_http.hops[0].read_err_ret = -ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].read_errno = 0;
+
+    rc = fw_orb_http_post_json_stream("https://api.mosi.cn/v1/chat/completions", NULL, 0,
+                                      "{}", 2, 15000, 30000, 60000, dummy_stream_cb, NULL, &st_code);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    /* Same for orb_http_get_to_file read timeout */
+    char tmp_path[] = "/tmp/orb_getfile_XXXXXX";
+    int fd = mkstemp(tmp_path);
+    ORB_TEST_CHECK(fd >= 0);
+    close(fd);
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 200;
+    g_mock_http.hops[0].content_length = (int64_t)sizeof(body);
+    g_mock_http.hops[0].body = body;
+    g_mock_http.hops[0].body_len = sizeof(body);
+    g_mock_http.hops[0].read_err_enabled = true;
+    g_mock_http.hops[0].read_err_after = 8U;
+    g_mock_http.hops[0].read_err_ret = -ESP_ERR_HTTP_EAGAIN;
+    g_mock_http.hops[0].read_errno = 0;
+
+    size_t written = 0;
+    rc = fw_orb_http_get_to_file("https://img.mosi.cn/file_to.png", NULL, 0,
+                                 15000, 60000, tmp_path, &st_code, &written);
+    remove(tmp_path);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    /* 3. Real ESP-IDF write timeout: esp_http_client_write returns 0 with errno == 0 */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].write_return_zero = true;
+    g_mock_http.hops[0].sock_errno = 0;
+    rc = fw_orb_http_post_json("https://api.mosi.cn/v1/images/generations", NULL, 0,
+                               "{}", 2, 15000, 60000, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].write_return_zero = true;
+    g_mock_http.hops[0].sock_errno = 0;
+    const uint8_t wav_part[16] = {0};
+    orb_http_multipart_part_t parts[1] = {
+        {.name = "file", .filename = "a.wav", .content_type = "audio/wav", .data = wav_part, .len = sizeof(wav_part)},
+    };
+    rc = fw_orb_http_post_multipart("https://api.mosi.cn/v1/audio/transcriptions", NULL, 0,
+                                    parts, 1, 15000, 60000, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TIMEOUT);
+
+    ORB_TEST_EQ_INT((int)s_alloc_outstanding, (int)before);
+}
+
 static void test_http_redirect_follow_and_downgrade_reject(void)
 {
     size_t before = s_alloc_outstanding;
+    const char *redir_html = "<html>302 Found</html>";
+    const orb_http_header_t auth_hdrs[3] = {
+        {.name = "Authorization",       .value = "Bearer unit-test-bearer"},
+        {.name = "Proxy-Authorization", .value = "Basic unit-test-proxy"},
+        {.name = "Cookie",              .value = "sid=unit-test-cookie"},
+    };
 
-    /* 1. Valid 302 HTTPS -> 200 OK redirect */
+    /* 1. Cross-origin 302 with cached HTML body -> strips ALL sensitive headers & clears 302 body */
     reset_mocks();
     g_mock_http.hop_count = 2;
     g_mock_http.hops[0].open_err = ESP_OK;
     g_mock_http.hops[0].status_code = 302;
-    g_mock_http.hops[0].content_length = 0;
-    g_mock_http.hops[0].redirect_err = ESP_OK;
+    g_mock_http.hops[0].content_length = (int64_t)strlen(redir_html);
+    g_mock_http.hops[0].buffered_with_headers = true;
+    g_mock_http.hops[0].body = (const uint8_t *)redir_html;
+    g_mock_http.hops[0].body_len = strlen(redir_html);
+    g_mock_http.hops[0].location = "https://cdn.example.com/final.png";
 
     g_mock_http.hops[1].open_err = ESP_OK;
     g_mock_http.hops[1].status_code = 200;
@@ -503,27 +700,111 @@ static void test_http_redirect_follow_and_downgrade_reject(void)
     g_mock_http.hops[1].body_len = sizeof(k_fake_png_bytes);
 
     orb_http_response_t resp;
-    int rc = fw_orb_http_get_to_mem("https://img.mosi.cn/redir.png", NULL, 0,
+    int rc = fw_orb_http_get_to_mem("https://api.mosi.cn/v1/redir.png", auth_hdrs, 3,
                                     15000, 60000, 4U * 1024U * 1024U, &resp);
     ORB_TEST_EQ_INT(rc, ORB_NET_OK);
     ORB_TEST_EQ_INT(resp.status_code, 200);
     ORB_TEST_EQ_INT(g_mock_http.open_calls, 2);
     ORB_TEST_EQ_INT(g_mock_http.redirect_calls, 1);
+    ORB_TEST_EQ_INT(g_mock_http.clear_buf_calls, 1);
+    ORB_TEST_CHECK(!g_mock_http.null_deref_detected);
+    ORB_TEST_EQ_STR(g_mock_http.sent_auth[0], "Bearer unit-test-bearer");
+    ORB_TEST_EQ_STR(g_mock_http.sent_proxy_auth[0], "Basic unit-test-proxy");
+    ORB_TEST_EQ_STR(g_mock_http.sent_cookie[0], "sid=unit-test-cookie");
+    /* Cross-origin hop MUST have stripped Authorization, Proxy-Authorization, and Cookie */
+    ORB_TEST_EQ_STR(g_mock_http.sent_auth[1], "");
+    ORB_TEST_EQ_STR(g_mock_http.sent_proxy_auth[1], "");
+    ORB_TEST_EQ_STR(g_mock_http.sent_cookie[1], "");
+    /* Body must be pure PNG without 302 HTML contamination */
     ORB_TEST_EQ_INT((int)resp.body_len, (int)sizeof(k_fake_png_bytes));
+    ORB_TEST_EQ_INT(memcmp(resp.body, k_fake_png_bytes, sizeof(k_fake_png_bytes)), 0);
     fw_orb_http_response_free(&resp);
 
-    /* 2. HTTPS -> HTTP downgrade rejected as ORB_NET_ERR_TLS */
+    /* 2. Same-origin 302 (normalized :443 & case-insensitive host) with cached 302 HTML body ->
+     * preserves Authorization AND clears cached 302 body so hop 1 PNG is intact */
+    reset_mocks();
+    g_mock_http.hop_count = 2;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 302;
+    g_mock_http.hops[0].content_length = (int64_t)strlen(redir_html);
+    g_mock_http.hops[0].buffered_with_headers = true;
+    g_mock_http.hops[0].body = (const uint8_t *)redir_html;
+    g_mock_http.hops[0].body_len = strlen(redir_html);
+    g_mock_http.hops[0].location = "https://IMG.MOSI.CN/v2/final.png";
+
+    g_mock_http.hops[1].open_err = ESP_OK;
+    g_mock_http.hops[1].status_code = 200;
+    g_mock_http.hops[1].content_length = (int64_t)sizeof(k_fake_png_bytes);
+    g_mock_http.hops[1].body = k_fake_png_bytes;
+    g_mock_http.hops[1].body_len = sizeof(k_fake_png_bytes);
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn:443/v1/old.png", auth_hdrs, 1,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_OK);
+    ORB_TEST_EQ_INT(resp.status_code, 200);
+    ORB_TEST_EQ_INT(g_mock_http.clear_buf_calls, 1);
+    ORB_TEST_EQ_STR(g_mock_http.sent_auth[1], "Bearer unit-test-bearer");
+    ORB_TEST_EQ_INT((int)resp.body_len, (int)sizeof(k_fake_png_bytes));
+    ORB_TEST_EQ_INT(memcmp(resp.body, k_fake_png_bytes, sizeof(k_fake_png_bytes)), 0);
+    fw_orb_http_response_free(&resp);
+
+    /* 3. 4-hop circular 302 redirect exceeds ORB_HTTP_MAX_REDIRECTS (3) -> MUST return ORB_NET_ERR_IO */
+    reset_mocks();
+    g_mock_http.hop_count = 4;
+    for (int i = 0; i < 4; i++) {
+        g_mock_http.hops[i].open_err = ESP_OK;
+        g_mock_http.hops[i].status_code = 302;
+        g_mock_http.hops[i].content_length = (int64_t)strlen(redir_html);
+        g_mock_http.hops[i].buffered_with_headers = true;
+        g_mock_http.hops[i].body = (const uint8_t *)redir_html;
+        g_mock_http.hops[i].body_len = strlen(redir_html);
+        g_mock_http.hops[i].location = "https://img.mosi.cn/loop.png";
+    }
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/loop.png", NULL, 0,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_IO);
+    ORB_TEST_EQ_INT(g_mock_http.open_calls, 4);
+    ORB_TEST_EQ_INT(g_mock_http.redirect_calls, 3);
+    ORB_TEST_CHECK(resp.body == NULL);
+
+    /* 4. Explicit HTTPS -> HTTP downgrade rejected as ORB_NET_ERR_TLS */
     reset_mocks();
     g_mock_http.hop_count = 1;
     g_mock_http.hops[0].open_err = ESP_OK;
     g_mock_http.hops[0].status_code = 302;
     g_mock_http.hops[0].content_length = 0;
-    g_mock_http.hops[0].redirect_err = ESP_ERR_HTTP_REDIRECT_DOWNGRADE;
+    g_mock_http.hops[0].location = "http://insecure.example.com/downgrade.png";
 
     rc = fw_orb_http_get_to_mem("https://img.mosi.cn/downgrade.png", NULL, 0,
                                 15000, 60000, 4U * 1024U * 1024U, &resp);
     ORB_TEST_EQ_INT(rc, ORB_NET_ERR_TLS);
     ORB_TEST_EQ_INT(g_mock_http.open_calls, 1);
+
+    /* 5. Relative Location on HTTPS origin (not a plaintext scheme downgrade) -> ORB_NET_ERR_IO */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 302;
+    g_mock_http.hops[0].content_length = 0;
+    g_mock_http.hops[0].location = "/v2/relative.png";
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/old.png", NULL, 0,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_IO);
+    ORB_TEST_EQ_INT(g_mock_http.open_calls, 1);
+
+    /* 6. Empty Location on HTTPS origin -> ORB_NET_ERR_IO */
+    reset_mocks();
+    g_mock_http.hop_count = 1;
+    g_mock_http.hops[0].open_err = ESP_OK;
+    g_mock_http.hops[0].status_code = 302;
+    g_mock_http.hops[0].content_length = 0;
+    g_mock_http.hops[0].location = "";
+
+    rc = fw_orb_http_get_to_mem("https://img.mosi.cn/empty_loc.png", NULL, 0,
+                                15000, 60000, 4U * 1024U * 1024U, &resp);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_IO);
+
     ORB_TEST_EQ_INT((int)s_alloc_outstanding, (int)before);
 }
 
@@ -772,6 +1053,31 @@ static void test_imagegen_direct_jpeg_passthrough_and_format_guards(void)
     ORB_TEST_EQ_INT((int)res.fail_stage, (int)SVC_IMG_STAGE_TRANSCODE);
     svc_imagegen_result_free(&res);
 
+    /* 2b. Truncated SOI+SOF0(512x512) JPEG without SOS (0xFF 0xDA) MUST be rejected */
+    const uint8_t truncated_sof0_only[] = {
+        0xFF, 0xD8,
+        0xFF, 0xC0, 0x00, 0x11, 0x08,
+        0x02, 0x00, /* H = 512 */
+        0x02, 0x00, /* W = 512 */
+        0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01,
+        0xFF, 0xD9
+    };
+    reset_mocks();
+    s_post_json_resp.rc = ORB_NET_OK;
+    s_post_json_resp.status_code = 200;
+    s_post_json_resp.body = (const uint8_t *)api_ok;
+    s_post_json_resp.body_len = strlen(api_ok);
+    s_get_resp_count = 1;
+    s_get_resps[0].rc = ORB_NET_OK;
+    s_get_resps[0].status_code = 200;
+    s_get_resps[0].body = truncated_sof0_only;
+    s_get_resps[0].body_len = sizeof(truncated_sof0_only);
+
+    rc = svc_imagegen_generate(&req, &res);
+    ORB_TEST_EQ_INT(rc, ORB_NET_ERR_UNSUPPORTED);
+    ORB_TEST_EQ_INT((int)res.fail_stage, (int)SVC_IMG_STAGE_TRANSCODE);
+    svc_imagegen_result_free(&res);
+
     /* 3. HTML/unknown payload rejected cleanly */
     const char *html = "<html>502 Bad Gateway</html>";
     reset_mocks();
@@ -964,6 +1270,7 @@ int main(void)
     ORB_TEST_RUN(test_http_fixed_len_787976_zero_realloc);
     ORB_TEST_RUN(test_http_chunked_linear_growth_and_max_bytes_guard);
     ORB_TEST_RUN(test_http_premature_eof_timeout_tls_and_fetch_headers_err);
+    ORB_TEST_RUN(test_http_esp_idf_eagain_and_write_zero_timeouts);
     ORB_TEST_RUN(test_http_redirect_follow_and_downgrade_reject);
     ORB_TEST_RUN(test_imagegen_happy_path_png_and_orbm);
     ORB_TEST_RUN(test_imagegen_download_retry_policy);
