@@ -452,3 +452,6 @@ bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out)
     *out = ws->tx_stats;
     return true;
 }
+
+void orb_net_set_realtime_ps(bool enable) { (void)enable; }
+bool orb_net_is_realtime_ps_active(void) { return false; }

@@ -13,11 +13,8 @@ extern "C" {
  * @brief Data-driven local C emotion classifier (fallback when `set_emotion` is omitted).
  *
  * Evaluates both the bot's reply transcript and the preceding user utterance using a
- * read-only rule table (Chinese/English keywords, emojis, emoticons, punctuation,
- * negations, and user->bot empathy context rules).
- *
- * Design principle: prefer returning ORB_MOSS_EMO_NEUTRAL (`matched == false`) rather
- * than misclassifying uncertain or factual text.
+ * read-only rule table (strong emotion cues, everyday conversational semantics & tone,
+ * emojis, emoticons, punctuation, negations, and user->bot empathy guardrails).
  */
 
 typedef enum {
@@ -48,11 +45,29 @@ typedef struct {
 } orb_moss_emo_eval_t;
 
 /**
- * Classify emotion from `bot_text` and optional `user_text`.
+ * Classify emotion from full `bot_text` and optional `user_text`.
+ * Strong emotion cues outrank everyday conversational tone cues; explicit negations
+ * and short backchannels (<= 3 non-space chars without strong cue) remain NEUTRAL.
  * Zero heap allocation; safe for PSRAM-stack worker tasks.
  */
 void orb_moss_emotion_eval(const char *bot_text, const char *user_text,
                            orb_moss_emo_eval_t *out);
+
+/**
+ * Clause-aware semantic emotion classifier for streaming / multi-clause live replies.
+ * Focuses on the latest semantic clause (or preceding completed clause if the trailing
+ * fragment is < 4 non-space chars), blended with full-reply context and `user_text`
+ * empathy guardrails so long replies shift face expression naturally across clauses.
+ *
+ * For plain non-negated conversational replies (>= 6 non-space chars) that contain no
+ * explicit keyword cue, emits a subtle lively expression (gentle HAPPY 0.45 or focused
+ * THINKING 0.48), varying against `prev_emo` and `round_seq` to prevent expression lock.
+ */
+void orb_moss_emotion_eval_clause(const char *bot_text,
+                                  const char *user_text,
+                                  orb_moss_emotion_t prev_emo,
+                                  uint32_t round_seq,
+                                  orb_moss_emo_eval_t *out);
 
 /** Expose the built-in read-only rule table for inspection or testing. */
 const orb_moss_emo_rule_t *orb_moss_emotion_get_rules(size_t *out_count);

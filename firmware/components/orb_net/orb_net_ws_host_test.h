@@ -65,6 +65,13 @@ typedef enum {
 } fw_ws_trace_ev_t;
 
 #define FW_WS_TRACE_CAP 64
+#define FW_WS_SENT_LOG_CAP 64
+
+typedef struct {
+    bool    binary;
+    int     len;
+    uint8_t first_byte;
+} fw_ws_sent_rec_t;
 
 typedef struct {
     /* Fault injection configuration */
@@ -93,6 +100,8 @@ typedef struct {
     pthread_mutex_t  trace_mu;
     fw_ws_trace_ev_t trace[FW_WS_TRACE_CAP];
     size_t           trace_len;
+    fw_ws_sent_rec_t sent_log[FW_WS_SENT_LOG_CAP];
+    size_t           sent_log_len;
 
     /* TX gate for deterministic FIFO saturation tests */
     pthread_mutex_t  gate_mu;
@@ -174,6 +183,7 @@ static void fw_ws_harness_reset(void)
 
     pthread_mutex_lock(&g_fw_ws.trace_mu);
     g_fw_ws.trace_len = 0;
+    g_fw_ws.sent_log_len = 0;
     pthread_mutex_unlock(&g_fw_ws.trace_mu);
 
     g_fw_ws.tracked_ws_ptr = NULL;
@@ -231,6 +241,7 @@ typedef uint32_t TickType_t;
 #define portMAX_DELAY 0xFFFFFFFFU
 #define pdMS_TO_TICKS(ms) ((TickType_t)(ms))
 
+#define ESP_LOGI(tag, fmt, ...) ((void)(tag))
 #define ESP_LOGW(tag, fmt, ...) ((void)(tag))
 #define ESP_LOGE(tag, fmt, ...) ((void)(tag))
 
@@ -420,6 +431,9 @@ typedef struct {
     esp_err_t (*crt_bundle_attach)(void *conf);
     int         network_timeout_ms;
     int         buffer_size;
+    bool        task_core_id_set;
+    int         task_core_id;
+    int         task_prio;
     int         task_stack;
     bool        disable_auto_reconnect;
 } esp_websocket_client_config_t;
@@ -605,7 +619,7 @@ static void fw_mock_abort_connection(esp_websocket_client_handle_t c)
     }
 }
 
-static int fw_mock_send_common(esp_websocket_client_handle_t c, int len, bool binary)
+static int fw_mock_send_common(esp_websocket_client_handle_t c, const char *data, int len, bool binary)
 {
     if (!c || c->magic != FW_CLIENT_MAGIC_LIVE) {
         atomic_fetch_add(&g_fw_ws.uaf_violations, 1);
@@ -648,6 +662,14 @@ static int fw_mock_send_common(esp_websocket_client_handle_t c, int len, bool bi
         fw_mock_abort_connection(c);
         return len / 2;
     }
+    pthread_mutex_lock(&g_fw_ws.trace_mu);
+    if (g_fw_ws.sent_log_len < FW_WS_SENT_LOG_CAP) {
+        g_fw_ws.sent_log[g_fw_ws.sent_log_len].binary = binary;
+        g_fw_ws.sent_log[g_fw_ws.sent_log_len].len = len;
+        g_fw_ws.sent_log[g_fw_ws.sent_log_len].first_byte = (data && len > 0) ? (uint8_t)data[0] : 0U;
+        g_fw_ws.sent_log_len++;
+    }
+    pthread_mutex_unlock(&g_fw_ws.trace_mu);
     if (binary) atomic_fetch_add(&g_fw_ws.sent_bin_count, 1);
     else atomic_fetch_add(&g_fw_ws.sent_text_count, 1);
     return len;
@@ -656,15 +678,15 @@ static int fw_mock_send_common(esp_websocket_client_handle_t c, int len, bool bi
 static int esp_websocket_client_send_text(esp_websocket_client_handle_t c,
                                           const char *data, int len, TickType_t timeout)
 {
-    (void)data; (void)timeout;
-    return fw_mock_send_common(c, len, false);
+    (void)timeout;
+    return fw_mock_send_common(c, data, len, false);
 }
 
 static int esp_websocket_client_send_bin(esp_websocket_client_handle_t c,
                                          const char *data, int len, TickType_t timeout)
 {
-    (void)data; (void)timeout;
-    return fw_mock_send_common(c, len, true);
+    (void)timeout;
+    return fw_mock_send_common(c, data, len, true);
 }
 
 /* Faithfully mirrors esp_websocket_client.c:1535-1565:

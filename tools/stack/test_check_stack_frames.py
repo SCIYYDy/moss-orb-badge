@@ -271,9 +271,20 @@ class StackAuditHardeningTests(unittest.TestCase):
         fake_repo = self.tmp_dir / "repo"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
         (fake_repo / "firmware/managed_components/espressif__esp_websocket_client").mkdir(parents=True)
+        (fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include").mkdir(parents=True)
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c", fake_repo / "firmware/components/orb_hal/orb_hal_audio.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_web/orb_web.c", fake_repo / "firmware/components/orb_web/orb_web.c")
+        shutil.copy2(
+            REPO_ROOT / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h",
+            fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h",
+        )
         ws_c = fake_repo / "firmware/components/orb_net/orb_net_ws.c"
         ws_txt = (REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c").read_text(encoding="utf-8")
         # Shrink ORB_WS_TX_TASK_STACK below WS TX worst-case static+reserve (640+2560=3200 B).
@@ -453,6 +464,115 @@ class StackAuditHardeningTests(unittest.TestCase):
         res = self._run_cli(objdump_path=mock, sdkconfig=bad_sdk)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM", res.stderr)
+
+    def test_rejects_bloated_sys_evt_net_event_handler(self) -> None:
+        """Regression guard: putting large structs (e.g. wifi_ap_record_t) back onto
+        sys_evt's net_event_handler must fail the stack audit."""
+        mock = self.tmp_dir / "sys_evt_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"net_event_handler": 400}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("net_event_handler", res.stderr)
+
+    def test_rejects_undersized_afe_feed_stack_for_esp_sr_aec(self) -> None:
+        """Regression guard: shrinking ORB_AFE_FEED_STACK_BYTES back to 4096 B must
+        fail the stack audit against ESP-SR AEC's 2672 B dios_ssp_aec_res_process frame."""
+        fake_repo = self.tmp_dir / "repo_afe"
+        (fake_repo / "ui/apps/moss").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
+        (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
+        (fake_repo / "firmware/managed_components/espressif__esp_websocket_client").mkdir(parents=True)
+        (fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include").mkdir(parents=True)
+
+        shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c", fake_repo / "firmware/components/orb_net/orb_net_ws.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
+        shutil.copy2(REPO_ROOT / "firmware/components/orb_web/orb_web.c", fake_repo / "firmware/components/orb_web/orb_web.c")
+        shutil.copy2(
+            REPO_ROOT / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h",
+            fake_repo / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h",
+        )
+        audio_txt = (REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c").read_text(encoding="utf-8")
+        audio_txt = audio_txt.replace("#define ORB_AFE_FEED_STACK_BYTES     8192U", "#define ORB_AFE_FEED_STACK_BYTES     4096U")
+        (fake_repo / "firmware/components/orb_hal/orb_hal_audio.c").write_text(audio_txt, encoding="utf-8")
+        shutil.copy2(REPO_ROOT / "firmware/sdkconfig.defaults", fake_repo / "firmware/sdkconfig.defaults")
+
+        mock = self.tmp_dir / "afe_feed_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"dios_ssp_aec_res_process": 2672}),
+        )
+        res = self._run_cli(
+            objdump_path=mock,
+            repo_root=fake_repo,
+            sdkconfig=fake_repo / "firmware/sdkconfig.defaults",
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("orb_afe_feed", res.stderr)
+        self.assertIn("task stack 4096 B", res.stderr)
+
+    def test_ignores_trailing_literal_pool_bytes_beyond_elf_st_size(self) -> None:
+        """Trailing Xtensa .literal pool data after `sym_start + st_size` (e.g. a DRAM pointer
+        0x3fcb112a whose low 16 bits decode as `add.n a1, a1, a2`) must not trigger a false
+        positive, while a real dynamic SP instruction inside `[sym_start, sym_start + st_size)`
+        must still fail."""
+        symtab = "420c0dbc l     F .flash.text\t00000020 on_live_emotion\n"
+        sizes = csf.parse_symtab_fn_sizes(symtab)
+        self.assertEqual(sizes, {(0x420C0DBC, "on_live_emotion"): 0x20})
+
+        disasm_trailing_pool = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420c0dbc <on_live_emotion>:",
+                "420c0dbc:\t00a136        \tentry\ta1, 80",
+                "420c0dd8:\tf01d      \tretw.n",
+                "420c15f0:\t112a      \tadd.n\ta1, a1, a2",
+            ]
+        )
+        ok_data = csf.parse_disassembly_text(
+            disasm_trailing_pool, {"on_live_emotion"}, sym_sizes=sizes
+        )
+        self.assertEqual(ok_data.dyn_adjust, [])
+
+        disasm_in_body = "\n".join(
+            [
+                "dummy.elf:     file format elf32-xtensa-le",
+                "Disassembly of section .flash.text:",
+                "420c0dbc <on_live_emotion>:",
+                "420c0dbc:\t00a136        \tentry\ta1, 80",
+                "420c0dc4:\t112a      \tadd.n\ta1, a1, a2",
+                "420c0dd8:\tf01d      \tretw.n",
+            ]
+        )
+        bad_data = csf.parse_disassembly_text(
+            disasm_in_body, {"on_live_emotion"}, sym_sizes=sizes
+        )
+        self.assertEqual(len(bad_data.dyn_adjust), 1)
+        self.assertIn("420c0dc4", bad_data.dyn_adjust[0])
+
+    def test_rejects_bloated_frame_media_write_frames_on_lvgl_stack(self) -> None:
+        """Regression guard: putting large metadata/copy buffers back onto
+        orb_media_write_frames's LVGL stack frame must fail the stack audit."""
+        mock = self.tmp_dir / "frame_media_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"orb_media_write_frames": 4096}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("orb_media_write_frames", res.stderr)
 
 
 if __name__ == "__main__":

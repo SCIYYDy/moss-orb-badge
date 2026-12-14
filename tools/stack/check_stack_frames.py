@@ -36,7 +36,21 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "moss_worker_task_fn",
     "esp_websocket_client_task",
     "ws_tx_task_fn",
+    "esp_event_loop_run_task",
+    "net_event_handler",
+    "net_evt_worker_task",
+    "afe_feed_task",
+    "afe_fetch_task",
+    "audio_play_task",
+    "lvgl_worker",
 )
+
+# Prebuilt third-party library functions with known bounded VLAs whose stack cost
+# is explicitly budgeted in `leaf_reserve_bytes` of their CallChainSpec. Never add
+# first-party application/HAL functions here.
+ALLOWED_VENDOR_DYN_SP: frozenset[str] = frozenset({
+    "esp_voip_process_api",
+})
 
 # Static helper functions genuinely inlined by Xtensa GCC (-O2) under our build
 # configuration, mapped to the enclosing non-inlined caller whose `entry` frame
@@ -79,7 +93,9 @@ FUNCTION_LIMITS: dict[str, int] = {
     "on_live_watchdog_timeout": 128,
     "moss_live_start": 512,
     "moss_mic_cb": 128,
-    "orb_moss_emotion_eval": 256,
+    "orb_moss_emotion_eval_clause": 256,
+    "eval_emotion_core": 256,
+    "match_pattern_n": 128,
     "orb_moss_sanitize_subtitle": 256,
     # svc_live protocol layer
     "live_ws_event_cb": 512,
@@ -97,6 +113,55 @@ FUNCTION_LIMITS: dict[str, int] = {
     "orb_ws_send_binary": 128,
     "orb_ws_close": 128,
     "orb_ws_destroy": 128,
+    # Default event loop (`sys_evt`) & offloaded `orb_net_evt` worker
+    "net_event_handler": 160,
+    "net_evt_worker_task": 256,
+    "handle_net_evt_msg": 256,
+    "emit_status": 160,
+    "on_net_status_changed": 256,
+    "orb_web_start": 320,
+    "push_web_state_to_ui": 192,
+    "orb_net_has_api_key": 128,
+    # Audio & ESP-SR AFE / direct linear AEC tasks (orb_afe_feed / orb_afe_fetch / orb_audio_play)
+    "afe_feed_task": 160,
+    "afe_fetch_task": 160,
+    "aec_direct_feed_loop": 256,
+    "aec_direct_fetch_loop": 160,
+    "orb_aec_post_process_512": 256,
+    "orb_res_process_512": 256,
+    "orb_res_process_512_ex": 256,
+    "res_process_hop": 256,
+    "orb_m12_combiner_process": 160,
+    "orb_uplink_dsp_process_frame_ex": 160,
+    "deliver_mic_frame_20ms": 160,
+    "audio_play_task": 160,
+    "raw_mic_task": 160,
+    "afe_feed": 160,
+    "afe_fetch_with_delay": 128,
+    "dios_ssp_aec_res_process": 3072,
+    # LVGL UI / Electronic Frame / orb_media / orb_web (8192 B LVGL & 10240 B HTTPD SRAM stacks)
+    "lvgl_worker": 128,
+    "ui_timer_cb": 128,
+    "orb_ui_tick": 256,
+    "orb_ui_enter_app": 256,
+    "orb_power_tick": 128,
+    "frame_on_enter": 512,
+    "frame_on_tick": 128,
+    "frame_on_exit": 128,
+    "preview_keep_cb": 256,
+    "orb_frame_player_create": 128,
+    "orb_frame_player_load_orbm": 128,
+    "orb_frame_player_load_fallback": 256,
+    "orb_frame_player_tick": 128,
+    "orb_media_open": 160,
+    "orb_media_verify_file": 160,
+    "verify_file_crc_stream": 160,
+    "orb_media_save_current_single": 160,
+    "orb_media_write_frames": 192,
+    "orb_media_parse_meta_json": 320,
+    "orb_media_wipe_all": 128,
+    "handle_api_media_post": 768,
+    "handle_api_info_get": 384,
 }
 
 
@@ -235,8 +300,9 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
             "live_ws_event_cb",
             "on_live_transcript_ex",
             "run_emotion_fallback_if_due",
-            "orb_moss_emotion_eval",
-            "match_pattern",
+            "orb_moss_emotion_eval_clause",
+            "eval_emotion_core",
+            "match_pattern_n",
         ),
         notes="Bot final transcript recheck + rule evaluation (all scratch off stack).",
     ),
@@ -258,6 +324,225 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
             "on_live_state",
         ),
         notes="Dedicated TX task; reserve covers mbedTLS ssl_write + LwIP send + error dispatch.",
+    ),
+    CallChainSpec(
+        name="sys_evt default event loop -> net_event_handler (enqueue only)",
+        task_name="sys_evt",
+        max_static_bytes=400,
+        leaf_reserve_bytes=1280,
+        chain=(
+            "esp_event_loop_run_task",
+            "esp_event_loop_run",
+            "net_event_handler",
+        ),
+        notes="Thin sys_evt callback only enqueues to orb_net_evt; prevents IP_EVENT_STA_GOT_IP stack overflow.",
+    ),
+    CallChainSpec(
+        name="orb_net_evt Wi-Fi GOT_IP -> on_net_status_changed -> orb_web_start",
+        task_name="orb_net_evt",
+        max_static_bytes=1024,
+        leaf_reserve_bytes=2560,
+        chain=(
+            "net_evt_worker_task",
+            "handle_net_evt_msg",
+            "emit_status",
+            "on_net_status_changed",
+            "orb_web_start",
+        ),
+        notes="Dedicated internal-SRAM worker for NVS/SNTP/BLE-release/httpd_start (offloaded from sys_evt).",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed I2S TDM -> ESP-SR AEC linear+res processing",
+        task_name="orb_afe_feed",
+        max_static_bytes=3328,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "afe_feed_task",
+            "afe_feed",
+            "aec_linear_process",
+            "esp_voip_process_api",
+            "dios_ssp_aec_process_api",
+            "dios_ssp_aec_res_process",
+        ),
+        notes="PSRAM stack (no flash/NVS ops); reserve covers esp_voip_process_api VLA (~1536 B) + RTOS/ISR spill. Previously overflowed 4096 B stack.",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed direct FP32 linear AEC -> aec_linear_process",
+        task_name="orb_afe_feed",
+        max_static_bytes=3456,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "afe_feed_task",
+            "aec_direct_feed_loop",
+            "aec_linear_process",
+            "esp_voip_process_api",
+            "dios_ssp_aec_process_api",
+            "dios_ssp_aec_res_process",
+        ),
+        notes="PSRAM stack; direct esp_aec.h linear-only loop (worst-case static bound across all AEC backends).",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed direct AEC -> orb_aec_post_process_512 + orb_m12_combiner_process",
+        task_name="orb_afe_feed",
+        max_static_bytes=768,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_feed_task",
+            "aec_direct_feed_loop",
+            "orb_aec_post_process_512",
+        ),
+        notes="PSRAM stack; dual-path pre-NLP DTD + G.168 CNG post-filter (M12 combiner also bounded in FUNCTION_LIMITS).",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed direct AEC -> orb_res_process_512 (22-band Wiener RES)",
+        task_name="orb_afe_feed",
+        max_static_bytes=768,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_feed_task",
+            "aec_direct_feed_loop",
+            "orb_res_process_512",
+            "orb_res_process_512_ex",
+            "res_process_hop",
+        ),
+        notes="PSRAM stack; 22-band frequency-domain Wiener RES (all FFT/band buffers in PSRAM orb_res_t, <= 256 B stack frame).",
+    ),
+    CallChainSpec(
+        name="orb_afe_feed direct AEC -> orb_m12_combiner_process",
+        task_name="orb_afe_feed",
+        max_static_bytes=512,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_feed_task",
+            "aec_direct_feed_loop",
+            "orb_m12_combiner_process",
+        ),
+        notes="PSRAM stack; polarity-checked LTI dual-mic combiner.",
+    ),
+    CallChainSpec(
+        name="orb_afe_fetch ESP-SR fetch -> WebRTC VAD 16 kHz",
+        task_name="orb_afe_fetch",
+        max_static_bytes=1280,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_fetch_task",
+            "afe_fetch_with_delay",
+            "afe_vad_run_multi_mic",
+            "vad_process_with_trigger",
+            "WebRtcVad_Process",
+            "WebRtcVad_CalcVad16khz",
+            "GmmProbability",
+        ),
+        notes="Internal SRAM stack; runs WebRTC VAD 16 kHz and dispatches upper-layer mic callbacks.",
+    ),
+    CallChainSpec(
+        name="orb_afe_fetch 20ms frame delivery -> moss_mic_cb",
+        task_name="orb_afe_fetch",
+        max_static_bytes=512,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_fetch_task",
+            "deliver_mic_frame_20ms",
+            "moss_mic_cb",
+        ),
+        notes="Internal SRAM stack; delivers 20ms PCM frames to MOSS/Meeting/Frame callbacks.",
+    ),
+    CallChainSpec(
+        name="orb_afe_fetch direct AEC SPSC -> orb_uplink_dsp -> moss_mic_cb",
+        task_name="orb_afe_fetch",
+        max_static_bytes=640,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "afe_fetch_task",
+            "aec_direct_fetch_loop",
+            "deliver_mic_frame_20ms",
+            "orb_uplink_dsp_process_frame_ex",
+            "moss_mic_cb",
+        ),
+        notes="Internal SRAM stack; direct-AEC SPSC reframe + statement-level 360 ms hold uplink leveler + MOSS callback.",
+    ),
+    CallChainSpec(
+        name="orb_audio_play mixer -> ES8311 I2S TX write",
+        task_name="orb_audio_play",
+        max_static_bytes=512,
+        leaf_reserve_bytes=1536,
+        chain=(
+            "audio_play_task",
+            "esp_codec_dev_write",
+        ),
+        notes="PSRAM stack (no flash/NVS ops); mixes playback ring + SFX and writes I2S DMA.",
+    ),
+    CallChainSpec(
+        name="LVGL Frame enter -> ORBM verify/load (FATFS)",
+        task_name="lvgl",
+        max_static_bytes=1600,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "ui_timer_cb",
+            "orb_ui_tick",
+            "orb_ui_enter_app",
+            "frame_on_enter",
+            "orb_frame_player_load_orbm",
+            "orb_media_open",
+            "orb_media_verify_file",
+            "verify_file_crc_stream",
+        ),
+        notes="Internal SRAM stack; verify_file_crc_stream was 4,160 B before heap-allocating its 4 KB read buffer.",
+    ),
+    CallChainSpec(
+        name="LVGL Frame tick -> player multi-frame tick",
+        task_name="lvgl",
+        max_static_bytes=960,
+        leaf_reserve_bytes=2560,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "ui_timer_cb",
+            "orb_ui_tick",
+            "frame_on_tick",
+            "orb_frame_player_tick",
+        ),
+        notes="Internal SRAM stack; zero-copy 512x512 display with O(1) multi-frame pointer swap.",
+    ),
+    CallChainSpec(
+        name="LVGL Frame preview keep -> orb_media_write_frames",
+        task_name="lvgl",
+        max_static_bytes=960,
+        leaf_reserve_bytes=3584,
+        chain=(
+            "lvgl_worker",
+            "lv_timer_handler",
+            "preview_keep_cb",
+            "orb_media_save_current_single",
+            "orb_media_write_frames",
+        ),
+        notes="Internal SRAM stack; orb_media_write_frames was 4,592 B before heap-allocating its default meta buffer.",
+    ),
+    CallChainSpec(
+        name="HTTPD POST /api/media -> verify + atomic write",
+        task_name="orb_web_httpd",
+        max_static_bytes=1280,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "handle_api_media_post",
+            "orb_media_verify_file",
+            "verify_file_crc_stream",
+        ),
+        notes="Internal SRAM stack; previously 5,184 + 4,160 = 9,344 B static before httpd/FATFS frames!",
+    ),
+    CallChainSpec(
+        name="HTTPD GET /api/info -> meta JSON parse",
+        task_name="orb_web_httpd",
+        max_static_bytes=1152,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "handle_api_info_get",
+            "orb_media_open",
+            "orb_media_parse_meta_json",
+        ),
+        notes="Internal SRAM stack; previously handle_api_info_get alone was 4,928 B.",
     ),
 )
 
@@ -361,6 +646,23 @@ def parse_sdkconfig(sdkconfig_path: Path) -> dict[str, str]:
     return vals
 
 
+def _extract_lvgl_task_stack(
+    repo_root: Path, disp_path: Path, lv_adapter_hdr: Path
+) -> tuple[int, str]:
+    if not disp_path.is_file():
+        raise FileNotFoundError(f"Source file not found: {disp_path}")
+    text = disp_path.read_text(encoding="utf-8")
+    sm = re.search(r"task_stack_size\s*=\s*([^;\n,}]+)", text)
+    if sm:
+        expr = _strip_c_comments(sm.group(1))
+        if expr and expr != "0" and expr != "ESP_LV_ADAPTER_DEFAULT_STACK_SIZE":
+            rel = disp_path.relative_to(repo_root).as_posix()
+            return _eval_c_int_expr(expr), f"{rel} (task_stack_size={expr})"
+    fallback = _extract_c_macro(lv_adapter_hdr, "ESP_LV_ADAPTER_DEFAULT_STACK_SIZE")
+    rel = lv_adapter_hdr.relative_to(repo_root).as_posix()
+    return fallback, f"{rel} (ESP_LV_ADAPTER_DEFAULT_STACK_SIZE)"
+
+
 def load_task_stack_budgets(
     repo_root: Path,
     sdkconfig_path: Path | None = None,
@@ -368,17 +670,33 @@ def load_task_stack_budgets(
     """Resolve task stack sizes from authoritative C definitions & sdkconfig."""
     moss_src = repo_root / "ui/apps/moss/orb_moss_live.c"
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
+    wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
+    audio_src = repo_root / "firmware/components/orb_hal/orb_hal_audio.c"
+    disp_src = repo_root / "firmware/components/orb_hal/orb_hal_display.c"
+    web_src = repo_root / "firmware/components/orb_web/orb_web.c"
     esp_ws_src = (
         repo_root
         / "firmware/managed_components/espressif__esp_websocket_client/esp_websocket_client.c"
     )
+    lv_adapter_hdr = (
+        repo_root
+        / "firmware/managed_components/espressif__esp_lvgl_adapter/include/esp_lv_adapter.h"
+    )
 
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
     ws_tx_stack = _extract_c_macro(ws_src, "ORB_WS_TX_TASK_STACK")
+    net_evt_stack = _extract_c_macro(wifi_src, "ORB_NET_EVT_TASK_STACK_BYTES")
+    afe_feed_stack = _extract_c_macro(audio_src, "ORB_AFE_FEED_STACK_BYTES")
+    afe_fetch_stack = _extract_c_macro(audio_src, "ORB_AFE_FETCH_STACK_BYTES")
+    audio_play_stack = _extract_c_macro(audio_src, "ORB_AUDIO_PLAY_STACK_BYTES")
+    httpd_stack = _extract_c_macro(web_src, "ORB_WEB_HTTPD_STACK_BYTES")
     ws_rx_stack, ws_rx_src_desc = _extract_ws_client_task_stack(repo_root, ws_src, esp_ws_src)
+    lvgl_stack, lvgl_src_desc = _extract_lvgl_task_stack(repo_root, disp_src, lv_adapter_hdr)
 
-    # Verify PSRAM stack capability in sdkconfig if available (default firmware/sdkconfig).
+    # Verify PSRAM stack capability and resolve sys_evt stack size from sdkconfig/defaults.
     moss_region = "PSRAM"
+    sys_evt_stack = 2304
+    sys_evt_src_desc = "ESP-IDF default (2304 B)"
     if sdkconfig_path and sdkconfig_path.is_file():
         cfg = parse_sdkconfig(sdkconfig_path)
         ext_mem = cfg.get("CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM")
@@ -387,6 +705,9 @@ def load_task_stack_budgets(
                 f"{sdkconfig_path}: CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM={ext_mem!r} "
                 f"(required 'y' for orb_moss_live PSRAM stack)"
             )
+        if "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE" in cfg:
+            sys_evt_stack = int(cfg["CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE"])
+            sys_evt_src_desc = f"{sdkconfig_path.name} (CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE)"
     else:
         defaults_path = repo_root / "firmware/sdkconfig.defaults"
         if defaults_path.is_file():
@@ -395,6 +716,9 @@ def load_task_stack_budgets(
                 raise ValueError(
                     f"{defaults_path}: CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM must be 'y'"
                 )
+            if "CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE" in cfg:
+                sys_evt_stack = int(cfg["CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE"])
+                sys_evt_src_desc = "firmware/sdkconfig.defaults (CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE)"
 
     return {
         "orb_moss_live": TaskBudget(
@@ -414,6 +738,48 @@ def load_task_stack_budgets(
             stack_bytes=ws_tx_stack,
             stack_region="Internal SRAM",
             source_desc="firmware/components/orb_net/orb_net_ws.c (ORB_WS_TX_TASK_STACK)",
+        ),
+        "sys_evt": TaskBudget(
+            task_name="sys_evt",
+            stack_bytes=sys_evt_stack,
+            stack_region="Internal SRAM",
+            source_desc=sys_evt_src_desc,
+        ),
+        "orb_net_evt": TaskBudget(
+            task_name="orb_net_evt",
+            stack_bytes=net_evt_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_net/orb_net_wifi.c (ORB_NET_EVT_TASK_STACK_BYTES)",
+        ),
+        "orb_afe_feed": TaskBudget(
+            task_name="orb_afe_feed",
+            stack_bytes=afe_feed_stack,
+            stack_region="PSRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AFE_FEED_STACK_BYTES)",
+        ),
+        "orb_afe_fetch": TaskBudget(
+            task_name="orb_afe_fetch",
+            stack_bytes=afe_fetch_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AFE_FETCH_STACK_BYTES)",
+        ),
+        "orb_audio_play": TaskBudget(
+            task_name="orb_audio_play",
+            stack_bytes=audio_play_stack,
+            stack_region="PSRAM",
+            source_desc="firmware/components/orb_hal/orb_hal_audio.c (ORB_AUDIO_PLAY_STACK_BYTES)",
+        ),
+        "lvgl": TaskBudget(
+            task_name="lvgl",
+            stack_bytes=lvgl_stack,
+            stack_region="Internal SRAM",
+            source_desc=lvgl_src_desc,
+        ),
+        "orb_web_httpd": TaskBudget(
+            task_name="orb_web_httpd",
+            stack_bytes=httpd_stack,
+            stack_region="Internal SRAM",
+            source_desc="firmware/components/orb_web/orb_web.c (ORB_WEB_HTTPD_STACK_BYTES)",
         ),
     }
 
@@ -569,14 +935,16 @@ def _find_desync_resync_target(
     if not branch_targets:
         return None
 
+    earliest_hit = min(hit_addrs)
+    best: tuple[int, int] | None = None
     for insn in insns:
         if not _UNCOND_TERM_RE.match(insn.text):
             continue
         gap_start = insn.addr + insn.byte_len
         if gap_start < min_gap_start:
             continue
-        if not any(h >= gap_start for h in hit_addrs):
-            continue
+        if gap_start > earliest_hit:
+            break
 
         # Earliest reachable branch target strictly after the unreachable gap start.
         cands = [t for t in branch_targets if gap_start < t <= gap_start + _MAX_INLINE_GAP_BYTES]
@@ -592,8 +960,8 @@ def _find_desync_resync_target(
             gap_start <= h < next_target for h in hit_addrs
         )
         if desynced:
-            return (gap_start, next_target)
-    return None
+            best = (gap_start, next_target)
+    return best
 
 
 def _scan_function_dyn_sp(
@@ -641,11 +1009,32 @@ def _scan_function_dyn_sp(
     return [f"{fn_sym}: {h.raw_line}" for h in cur_insns if _is_dyn_sp_insn(h.text)]
 
 
+_SYMTAB_FN_RE = re.compile(
+    r"^([0-9a-fA-F]+)\s+\S+\s+F\s+\S+\s+([0-9a-fA-F]+)\s+(?:\.\S+\s+)?(\S+)\s*$"
+)
+
+
+def parse_symtab_fn_sizes(symtab_text: str) -> dict[tuple[int, str], int]:
+    """Parse `objdump -t` output into `{(start_addr, exact_sym): st_size}` for ELF functions."""
+    sizes: dict[tuple[int, str], int] = {}
+    for line in symtab_text.splitlines():
+        m = _SYMTAB_FN_RE.match(line)
+        if not m:
+            continue
+        addr = int(m.group(1), 16)
+        size = int(m.group(2), 16)
+        sym = m.group(3)
+        if size > 0:
+            sizes[(addr, sym)] = size
+    return sizes
+
+
 def parse_disassembly_text(
     disasm_text: str,
     audited_symbols: set[str],
     *,
     resync_fn: Callable[[int, int], str] | None = None,
+    sym_sizes: dict[tuple[int, str], int] | None = None,
 ) -> ElfAuditData:
     """Parse Xtensa objdump `-d` output into function symbols, `entry` frames, and dynamic SP hits."""
     if not disasm_text or not disasm_text.strip():
@@ -668,11 +1057,18 @@ def parse_disassembly_text(
     cur_sym: str | None = None
     cur_canon: str | None = None
     cur_fn_start: int = 0
+    cur_fn_end: int | None = None
     seen_entry = False
     cur_audited_insns: list[_InsnLine] = []
 
     def flush_cur_fn() -> None:
-        if cur_sym and cur_canon and cur_canon in audited_symbols and cur_audited_insns:
+        if (
+            cur_sym
+            and cur_canon
+            and cur_canon in audited_symbols
+            and cur_canon not in ALLOWED_VENDOR_DYN_SP
+            and cur_audited_insns
+        ):
             dyn_adjust.extend(
                 _scan_function_dyn_sp(cur_sym, cur_fn_start, cur_audited_insns, resync_fn)
             )
@@ -684,6 +1080,8 @@ def parse_disassembly_text(
             cur_fn_start = int(m.group(1), 16)
             cur_sym = m.group(2)
             cur_canon = canonical_name(cur_sym)
+            cur_sz = sym_sizes.get((cur_fn_start, cur_sym), 0) if sym_sizes else 0
+            cur_fn_end = (cur_fn_start + cur_sz) if cur_sz > 0 else None
             disassembled_fns.setdefault(cur_canon, []).append(cur_sym)
             seen_entry = False
             cur_audited_insns = []
@@ -705,9 +1103,14 @@ def parse_disassembly_text(
         if cur_canon in audited_symbols:
             im = _INSN_RE.match(line)
             if im and len(im.group(2)) % 2 == 0:
+                insn_addr = int(im.group(1), 16)
+                # Stop at ELF st_size boundary so trailing Xtensa .literal pools between
+                # functions are never mistaken for executable instructions of the prior fn.
+                if cur_fn_end is not None and insn_addr >= cur_fn_end:
+                    continue
                 cur_audited_insns.append(
                     _InsnLine(
-                        addr=int(im.group(1), 16),
+                        addr=insn_addr,
                         byte_len=len(im.group(2)) // 2,
                         text=im.group(3).strip(),
                         raw_line=line.strip(),
@@ -765,7 +1168,19 @@ def parse_elf_frames(
             return ""
         return rproc.stdout
 
-    return parse_disassembly_text(proc.stdout, audited_symbols, resync_fn=_resync_range)
+    sym_sizes: dict[tuple[int, str], int] = {}
+    tproc = subprocess.run(
+        [objdump, "-t", elf_path],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if tproc.returncode == 0 and tproc.stdout:
+        sym_sizes = parse_symtab_fn_sizes(tproc.stdout)
+
+    return parse_disassembly_text(
+        proc.stdout, audited_symbols, resync_fn=_resync_range, sym_sizes=sym_sizes
+    )
 
 
 def resolve_audited_symbol(

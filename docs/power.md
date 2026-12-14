@@ -38,6 +38,7 @@
 | 会议纪要 | `ui/apps/orb_app_meeting.c` | `ORB_POWER_HOLD_MEETING` | `RECORDING` / `RECONNECTING` / `GENERATING` | `IDLE` / `SUMMARY` / `ERROR` / `meeting_on_exit` |
 | 电子沙漏 | `ui/apps/orb_app_hourglass.c` | `ORB_POWER_HOLD_HOURGLASS` | `HG_STATE_RUNNING`（计时中保持亮屏） | `PAUSED` / `DONE`（到期释放并刷新一次活动，30 s 后可降亮度）/ `IDLE` / `hourglass_on_exit` |
 | 贪吃蛇 | `ui/apps/orb_app_snake.c` | `ORB_POWER_HOLD_SNAKE` | `SNAKE_STATE_PLAYING` | `READY` / `PAUSED` / `OVER` / `snake_on_exit` |
+| 陀螺仪校准 | `ui/apps/orb_app_settings.c` | `ORB_POWER_HOLD_IMU_CAL` | 3 s 倒计时与 2 s 静止采样期间 | 采样完成 / 失败 / 返回 / `settings_on_exit` |
 
 ---
 
@@ -87,7 +88,16 @@
 - **熄屏硬件动作**：
   - 显示：暂停 LVGL → 代次复核 → CO5300 亮度归 0 + `DISPOFF (0x28)` + `SLPIN (0x10)`（省去 `DSTBON`，唤醒仅 ~120 ms，无需 1.2 s 完整复位）。
   - 音频：`orb_hal_audio_force_pa_off()` 清空播放缓冲并立刻拉低 `GPIO46`。
-  - IMU：`orb_hal_imu_set_low_power_wom(true)` 关闭陀螺仪、加速度计降为 `21 Hz` 低功耗模式，写入 `CAL1_L = 120 mg`、`CAL1_H = 0x02`、发 `CTRL9 = 0x08` 锁存 WoM 并开启 `CTRL1 INT1_EN`（`GPIO21` 唤醒）。
+  - IMU：`orb_hal_imu_set_low_power_wom(true)` 关闭陀螺仪、加速度计降为 `21 Hz` 低功耗模式，写入 `CAL1_L = 120 mg`、`CAL1_H = 0x02`、发 `CTRL9 = 0x08` 锁存 WoM 并开启 `CTRL1 INT1_EN`（`GPIO21` 唤醒）；退出 WoM 及上电初始化时均向 `RESET (0x60)` 写 `0xB0` 软复位并重载 `CTRL1 = 0x60` 与 `125 Hz` 6 轴模式，避免 AXP2101 持续供电下 WoM/CTRL9 锁死输出寄存器。
+  - IMU 标定与手势阈值（Waveshare 1.75C 实板 7 姿态标定，`ui/orb_imu_filter.c` + `orb_hal_imu.c`）：
+    - **量程与单位**：直接突读 `AX_L..GZ_H` 12 字节原始寄存器按 `±8 g / 4096 LSB/g` 与 `±1024 dps / 32 LSB/dps` 换算为 `g` 与 `deg/s`（绕开 `waveshare__qmi8658` 在 `accel_unit_mps2=false` 时返回 `mg` 导致 1000× 放大的缺陷）。
+    - **轴向映射（屏幕正立系：`+X` 右倾、`+Y` 下/后倾、`+Z` 朝外）**：实测 PCB 上 QMI8658 的 X/Y 互换，`body.ax = +sens.ay`、`body.ay = +sens.ax`、`body.az = +sens.az`（陀螺仪同构置换）；串口命令 `imu_diag on/off` 可按 10 Hz 输出原始寄存器与换算值（开启期间持有 `ORB_POWER_HOLD_DIAG` 防休眠）。
+    - **扣过来迟滞与持续时间**：`az < -0.70 g` 持续 `≥ 350 ms` 才进入 `face_down`（贪吃蛇大幅倾斜不误熄屏）；退出需 `az > -0.25 g` 持续 `≥ 200 ms`（`0.45 g` 迟滞带，冷却 `500 ms`），轻睡中 WoM 唤醒门限同步对齐为 `az < -0.25 g`。
+    - **双路径摇一摇判定**：满足线性高 g 冲击（`|a| > 1.85 g` 或 `< 0.25 g` 在 `350 ms` 窗口内累计 `≥ 100 ms`）**或**手腕往复晃动（同轴角速度在 `650 ms` 内出现 `≥ 2` 次 `±260 dps` 正负换向），冷却 `1000 ms`；单帧敲桌、轻拿、单向 180° 翻转均不误触。
+    - **用户一键平面校准（设置 → 陀螺仪校准，`ui/orb_imu_cal.h/.c`）**：
+      - 入口位于设置列表「陀螺仪校准」，按“面朝上平放在桌面，保持不动”引导；点击「开始校准」后持有 `ORB_POWER_HOLD_IMU_CAL` 防倒计时期间熄屏，先进行 `3 s` 放稳倒计时，再以 60 Hz 采集约 `2 s`（至少 `40` 帧）原始体系（PCB X/Y 映射后）样本。
+      - **静止与朝向校验（不通过则保留既有校准与 KV 不变）**：加速度标准差 `≤ 0.035 g` 且极差 `≤ 0.12 g`；角速度标准差 `≤ 2.5 dps` 且极差 `≤ 10.0 dps`；面朝上判定 `mean_az ≥ 0.85 g`、`|mean_ax|, |mean_ay| ≤ 0.12 g`、`|a| ∈ [0.85, 1.15] g`；零偏安全上限 `|ax_off|, |ay_off| ≤ 0.06 g`（约 `3.4°`，避免倾斜桌面偏置污染贪吃蛇 `0.04 g` 死区）、`|az_off| ≤ 0.08 g`、`|g_off| ≤ 10.0 dps`。
+      - **持久化与恢复**：通过后立即生效并按版本化 CRC32 结构（`magic=0x4F494331 ("OIC1")`、`version=1`、6 个 float 零偏与 IEEE CRC32）写入 KV `"imu_cal"`；开机 `orb_ui_init()` 加载，并在 `ui/orb_app.c:update_imu()` 及轻睡 WoM 扣放复核（`orb_hal_power.c`）中统一扣除零偏（绝不影响扣放、摇一摇、贪吃蛇与 WoM 唤醒）；设置子页「恢复默认」与「恢复出厂设置」均清除 `"imu_cal"` 回到零偏置。
   - Wi-Fi：亮屏 `WIFI_PS_MIN_MODEM`，熄屏 `WIFI_PS_MAX_MODEM`。
   - 唤醒源：`GPIO11`（CST9217 Touch INT 低电平，复用 adapter ISR）、`GPIO21`（QMI8658 WoM 高电平）、`GPIO3`（PWR 高电平）。
 
@@ -231,3 +241,15 @@ ctest --test-dir sim/build -R orb_power --output-on-failure
    - USB 接入模式下验证 `ext1 GPIO3` Deep Sleep 兜底路径的电流与唤醒恢复。
 6. **测量点 6 — AXP2101 电量计与充电状态**：
    - 核对 `REG 0xA4`（电量百分比）、`REG 0x00 bit 5`（VBUS）和 `REG 0x01 bits [6:5]`（充电状态）是否与真实电池电压及充电灯一致，确认 `< 15%` 低电胶囊和充电胶囊准确切换。
+
+---
+
+## 7. 实板已确认遗留问题（Known Issues，暂不修复）
+
+以下两项问题于 2026-12-09 实板验收（固件 `ecde088`，串口日志 `live-accept-verify-20261209-142754.log`）中复现，按当前排期记录待后续专项修复：
+
+1. **扣放熄屏后翻回正面无法自动唤醒**（验收项 4）：
+   - **现象与日志证据**：将设备面朝下扣放约 `1 s` 后正常熄屏（`t=2113811 ms` / `t=2121088 ms`：`AMOLED sleep entered` + `QMI8658 entered 21 Hz low-power WoM`），但翻回正面后屏幕不亮，需触屏或按 PWR 键才恢复（`t=2118814 ms` / `t=2127079 ms`）。
+2. **`E gpio: gpio_install_isr_service(534): GPIO isr service already installed` 每次 WoM 唤醒打印一次，且扣放休眠期间在约 6 s 内连续刷屏 4,766 次**：
+   - **日志证据**：`live-accept-verify-20261209-142754.log` 共记录 `4,795` 次该错误；其中每次 60 s 空闲进 WoM 后 `1 ms` 内即触发一次唤醒（如 `t=62063 -> 62064 ms`、`t=225607 ms` 等），而在扣放休眠阶段（`t=2121106..2127079 ms`，约第 35 分钟）该报错密集刷屏 `4,766` 次。
+- **合并根因假设**：`orb_hal_power.c:execute_screen_off_sleep_cycle()` 的 `for (;;)` 休眠等待循环每轮都无条件调用 `arm_wake_gpios(true) -> gpio_install_isr_service(0)`（而 ISR 服务已在启动时安装，故每轮打印错误 534）；同时 QMI8658 在 21 Hz 低功耗 WoM 模式下 `INT1 (GPIO21)` 立即/持续触发高电平，且其输出寄存器 `AX_L..GZ_H` 在退出 WoM 软复位前保持冻结在扣放时的旧值（`az ≈ -0.97 g < -0.25 g`）。因此 `facedown == true` 分支每次被 WoM 唤醒读到冻结的旧 `az` 后都走 `continue` 留在循环中空转（`~800 Hz` 刷屏报错），翻回正面也无法退出休眠，直到外部触摸或 PWR 中断跳出循环。

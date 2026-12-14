@@ -403,7 +403,13 @@ static void render_mixed_16k_locked(int16_t *out, size_t n)
 {
     bool any_stream = false;
     bool any_sfx    = false;
-    float vol_scale = (float)s_volume / 100.0f;
+    float vol_scale = 0.0f;
+    if (s_volume > 0) {
+        /* Match firmware ES8311 perceptual dB curve (-30.4 dB @ 10% -> 0 dB @ 100%) */
+        float db = -30.4f + ((float)((int)s_volume - 10) * 30.4f / 90.0f);
+        if (db > 0.0f) db = 0.0f;
+        vol_scale = powf(10.0f, db / 20.0f);
+    }
 
     for (size_t i = 0; i < n; i++) {
         bool has_stream = (s_play_count > 0);
@@ -1320,4 +1326,53 @@ bool sim_audio_selftest_to_wav(const char *save_wav_path)
 bool orb_audio_selftest(void)
 {
     return sim_audio_selftest_to_wav(NULL);
+}
+
+void orb_audio_play_set_stream_active(bool active)
+{
+    (void)active;
+}
+
+static bool s_sim_ducked       = false;
+static bool s_sim_local_preduck = false;
+
+void orb_audio_aec_release(void)
+{
+    /* No-op on simulator */
+}
+
+void orb_audio_play_set_duck(bool duck)
+{
+    s_sim_ducked = duck;
+}
+
+void orb_audio_play_set_local_preduck(bool active)
+{
+    s_sim_local_preduck = active;
+}
+
+bool orb_audio_play_is_ducked(void)
+{
+    return s_sim_ducked || s_sim_local_preduck;
+}
+
+void orb_audio_play_get_stats(orb_audio_play_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pcm_rms_dbfs = -96.0f;
+    out->vol_pct      = orb_audio_play_get_volume();
+    out->buffered_ms  = (uint32_t)((orb_audio_play_get_buffered_samples() * 1000ULL) / ORB_AUDIO_SAMPLE_RATE);
+}
+
+void orb_audio_mic_get_stats(orb_audio_mic_stats_t *out, bool reset)
+{
+    (void)reset;
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    out->pre_rms_dbfs      = -96.0f;
+    out->post_rms_dbfs     = -96.0f;
+    out->res_echo_est_dbfs = -96.0f;
+    out->res_out_dbfs      = -96.0f;
 }

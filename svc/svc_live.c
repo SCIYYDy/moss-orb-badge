@@ -8,10 +8,16 @@
 #include <string.h>
 
 #ifdef ESP_PLATFORM
+#include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+static const char *TAG = "svc_live";
+#define LIVE_LOGI(fmt, ...) ESP_LOGI(TAG, fmt, ##__VA_ARGS__)
+#define LIVE_LOGW(fmt, ...) ESP_LOGW(TAG, fmt, ##__VA_ARGS__)
 #else
 #include <pthread.h>
+#define LIVE_LOGI(fmt, ...) do { printf("[svc_live] " fmt "\n", ##__VA_ARGS__); fflush(stdout); } while (0)
+#define LIVE_LOGW(fmt, ...) do { fprintf(stderr, "[svc_live] WARN: " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
 #endif
 
 #define LIVE_MAX_RUNS           8
@@ -30,7 +36,7 @@ static const char *DEFAULT_INSTRUCTIONS =
 typedef struct {
     bool     used;
     char     run_id[80];
-    char     turn_id[32];
+    char     turn_id[80];
     uint32_t chunks_received;
     uint32_t chunks_played;
     bool     audio_done;
@@ -45,7 +51,7 @@ typedef struct {
 typedef struct {
     bool     valid;
     char     run_id[80];
-    char     turn_id[32];
+    char     turn_id[80];
     char     chunk_id[32];
     uint32_t duration_ms;
 } live_audio_ctx_t;
@@ -60,8 +66,14 @@ struct svc_live {
     char     persona_name[64];
     char     persona_prompt[512];
     char     instructions[1024];
+    char     voice_name[64];
     bool     auto_reconnect;
     bool     mic_enabled;
+    bool     poc05_mode;
+    bool     skip_session_update;
+    bool     has_custom_persona_prompt;
+    bool     has_custom_instructions;
+    bool     awaiting_voice_change;
     uint32_t connect_timeout_ms;
     uint32_t ping_interval_ms;
     uint32_t reply_watchdog_ms;
@@ -72,14 +84,18 @@ struct svc_live {
     bool             tried_saved_session;
     char             session_id[96];
 
-    uint32_t out_sample_rate;
-    uint16_t out_channels;
+    bool              media_sr_configured;
+    uint32_t          out_sample_rate;
+    uint16_t          out_channels;
+    svc_live_decim3_t decim3;
+    int16_t          *resample_buf;
+    size_t            resample_cap;
 
     /* Audio context pairing */
     live_audio_ctx_t pending_ctx;
     live_run_t       runs[LIVE_MAX_RUNS];
     char             active_run_id[80];
-    char             active_turn_id[32];
+    char             active_turn_id[80];
 
     /* Tool call dedup & pending response.create tracking */
     char     handled_calls[LIVE_MAX_HANDLED_CALL][64];
@@ -91,8 +107,8 @@ struct svc_live {
     bool     speech_during_speaking;
     bool     speech_barge_in_accepted;
     bool     speech_done_seen;
-    char     cur_speech_turn[32];
-    char     rejected_turns[LIVE_MAX_REJECTED_TURNS][32];
+    char     cur_speech_turn[80];
+    char     rejected_turns[LIVE_MAX_REJECTED_TURNS][80];
     size_t   rejected_turn_pos;
     uint32_t rejected_anon_pending;
 
@@ -196,6 +212,137 @@ void svc_live_parse_emotion_args(const char *args_json,
     if (args_obj) {
         cJSON_Delete(args_obj);
     }
+}
+
+static const char *live_compile_time_key_override(void)
+{
+#ifdef ORB_MOSS_LIVE_API_KEY_OVERRIDE
+    static const char s_override[] = ORB_MOSS_LIVE_API_KEY_OVERRIDE;
+    if (s_override[0] != '\0') {
+        return s_override;
+    }
+#endif
+    return NULL;
+}
+
+bool svc_live_has_api_key_override(void)
+{
+    return live_compile_time_key_override() != NULL;
+}
+
+bool svc_live_resolve_api_key(char *buf, size_t buf_size, const char **out_source)
+{
+    if (out_source) *out_source = "nvs";
+    if (!buf || buf_size < 2U) return false;
+    buf[0] = '\0';
+
+    const char *ovr = live_compile_time_key_override();
+    if (ovr) {
+        size_t len = strlen(ovr);
+        if (len >= buf_size) return false;
+        memcpy(buf, ovr, len + 1U);
+        if (out_source) *out_source = "override";
+        return true;
+    }
+    return orb_net_get_api_key(buf, buf_size);
+}
+
+bool svc_live_url_is_poc05(const char *url)
+{
+    if (!url || !url[0]) return false;
+    return strstr(url, "poc-05.sotatts.online") != NULL ||
+           strstr(url, "/playground/moss-live-platform/") != NULL;
+}
+
+uint32_t svc_live_infer_sample_rate(size_t pcm_bytes, uint16_t channels, uint32_t duration_ms)
+{
+    if (duration_ms == 0U || channels == 0U || pcm_bytes < sizeof(int16_t)) {
+        return 0U;
+    }
+    size_t samples = pcm_bytes / ((size_t)channels * sizeof(int16_t));
+    if (samples == 0U) return 0U;
+    uint64_t est = ((uint64_t)samples * 1000ULL + (uint64_t)(duration_ms / 2U)) / (uint64_t)duration_ms;
+    if (est >= 45600ULL && est <= 50400ULL) return 48000U;
+    if (est >= 22800ULL && est <= 25200ULL) return 24000U;
+    if (est >= 15200ULL && est <= 16800ULL) return 16000U;
+    return 0U;
+}
+
+/* 21-tap symmetric Hamming-windowed sinc low-pass FIR (fs=48 kHz, fc=7 kHz, Q15, sum=32768).
+ * Passband: 0..3 kHz ~0.0 dB, 5 kHz -1.1 dB, 7 kHz -6.1 dB.
+ * Stopband: <= -50.2 dB across 11..24 kHz (-67.4 dB @ 16 kHz).
+ * Worst-case |acc| <= 42728 * 32768 = 1.40e9 < INT32_MAX (zero overflow). */
+static const int16_t s_decim3_taps[SVC_LIVE_DECIM3_TAPS] = {
+       22,   110,   189,    52,  -488, -1114,  -888,  1076,  4585,  8072,
+     9536,
+     8072,  4585,  1076,  -888, -1114,  -488,    52,   189,   110,    22
+};
+
+void svc_live_decim3_reset(svc_live_decim3_t *st)
+{
+    if (!st) return;
+    memset(st->hist, 0, sizeof(st->hist));
+    st->phase = 2U;
+}
+
+static inline int16_t decim3_sample(const int16_t *hist, const int16_t *in, ptrdiff_t idx)
+{
+    return (idx >= 0) ? in[idx] : hist[(ptrdiff_t)SVC_LIVE_DECIM3_HIST_LEN + idx];
+}
+
+size_t svc_live_decim3_process(svc_live_decim3_t *st,
+                               const int16_t *in_samples,
+                               size_t in_count,
+                               int16_t *out_samples,
+                               size_t out_cap)
+{
+    if (!st || !in_samples || in_count == 0U) return 0U;
+
+    size_t out_n = 0U;
+    if (out_samples && out_cap > 0U) {
+        for (size_t i = st->phase; i < in_count && out_n < out_cap; i += 3U) {
+            int32_t acc;
+            if (i >= SVC_LIVE_DECIM3_HIST_LEN) {
+                const int16_t *p = &in_samples[i];
+                acc = (int32_t)s_decim3_taps[10] * (int32_t)p[-10];
+                for (size_t k = 0U; k < 10U; k++) {
+                    acc += (int32_t)s_decim3_taps[k] *
+                           ((int32_t)p[-(ptrdiff_t)k] + (int32_t)p[-(ptrdiff_t)(20U - k)]);
+                }
+            } else {
+                ptrdiff_t pi = (ptrdiff_t)i;
+                acc = (int32_t)s_decim3_taps[10] * (int32_t)decim3_sample(st->hist, in_samples, pi - 10);
+                for (size_t k = 0U; k < 10U; k++) {
+                    int32_t a = (int32_t)decim3_sample(st->hist, in_samples, pi - (ptrdiff_t)k);
+                    int32_t b = (int32_t)decim3_sample(st->hist, in_samples, pi - (ptrdiff_t)(20U - k));
+                    acc += (int32_t)s_decim3_taps[k] * (a + b);
+                }
+            }
+            int32_t y = (acc + 16384) >> 15;
+            if (y > 32767) y = 32767;
+            else if (y < -32768) y = -32768;
+            out_samples[out_n++] = (int16_t)y;
+        }
+    }
+
+    if (in_count <= (size_t)st->phase) {
+        st->phase = (uint8_t)((size_t)st->phase - in_count);
+    } else {
+        size_t rem = (in_count - 1U - (size_t)st->phase) % 3U;
+        st->phase = (uint8_t)(2U - rem);
+    }
+
+    if (in_count >= SVC_LIVE_DECIM3_HIST_LEN) {
+        memcpy(st->hist,
+               in_samples + (in_count - SVC_LIVE_DECIM3_HIST_LEN),
+               SVC_LIVE_DECIM3_HIST_LEN * sizeof(int16_t));
+    } else {
+        size_t keep = SVC_LIVE_DECIM3_HIST_LEN - in_count;
+        memmove(st->hist, st->hist + in_count, keep * sizeof(int16_t));
+        memcpy(st->hist + keep, in_samples, in_count * sizeof(int16_t));
+    }
+
+    return out_n;
 }
 
 static void set_state(svc_live_t *live, svc_live_state_t st)
@@ -347,6 +494,11 @@ static void reset_conn_protocol_state_locked(svc_live_t *live)
     memset(live->rejected_turns, 0, sizeof(live->rejected_turns));
     live->rejected_turn_pos = 0;
     live->rejected_anon_pending = 0;
+    live->awaiting_voice_change = false;
+    live->media_sr_configured = false;
+    live->out_sample_rate = live->poc05_mode ? 48000U : 16000U;
+    live->out_channels = 1U;
+    svc_live_decim3_reset(&live->decim3);
 }
 
 static int send_attach_session(svc_live_t *live, bool use_saved_id)
@@ -379,49 +531,57 @@ static int send_session_update(svc_live_t *live)
     cJSON_AddStringToObject(root, "action", "session.update");
 
     cJSON *sess = cJSON_CreateObject();
-    cJSON *persona = cJSON_CreateObject();
-    cJSON_AddStringToObject(persona, "name", live->persona_name);
-    cJSON_AddStringToObject(persona, "prompt", live->persona_prompt);
-    cJSON_AddItemToObject(sess, "persona", persona);
-    cJSON_AddStringToObject(sess, "instructions", live->instructions);
+    if (!live->poc05_mode || live->has_custom_persona_prompt) {
+        cJSON *persona = cJSON_CreateObject();
+        cJSON_AddStringToObject(persona, "name", live->persona_name);
+        cJSON_AddStringToObject(persona, "prompt", live->persona_prompt);
+        cJSON_AddItemToObject(sess, "persona", persona);
+    }
+    if (!live->poc05_mode || live->has_custom_instructions) {
+        cJSON_AddStringToObject(sess, "instructions", live->instructions);
+    }
 
-    /* set_emotion function tool (matches tools/probe/live_probe.py) */
-    cJSON *tools = cJSON_CreateArray();
-    cJSON *tool = cJSON_CreateObject();
-    cJSON_AddStringToObject(tool, "type", "function");
-    cJSON_AddStringToObject(tool, "name", "set_emotion");
-    cJSON_AddStringToObject(tool, "description",
-                            "设置桌面小机器人当前屏幕展示的表情情绪与强度。每次回复前必须调用。");
+    /* poc05 rejects session.tools ("client tools are defined in the agent tool catalog");
+     * keep set_emotion tool registration intact on standard api.mosi.cn endpoints. */
+    if (!live->poc05_mode) {
+        /* set_emotion function tool (matches tools/probe/live_probe.py) */
+        cJSON *tools = cJSON_CreateArray();
+        cJSON *tool = cJSON_CreateObject();
+        cJSON_AddStringToObject(tool, "type", "function");
+        cJSON_AddStringToObject(tool, "name", "set_emotion");
+        cJSON_AddStringToObject(tool, "description",
+                                "设置桌面小机器人当前屏幕展示的表情情绪与强度。每次回复前必须调用。");
 
-    cJSON *params = cJSON_CreateObject();
-    cJSON_AddStringToObject(params, "type", "object");
-    cJSON *props = cJSON_CreateObject();
+        cJSON *params = cJSON_CreateObject();
+        cJSON_AddStringToObject(params, "type", "object");
+        cJSON *props = cJSON_CreateObject();
 
-    cJSON *emo_prop = cJSON_CreateObject();
-    cJSON_AddStringToObject(emo_prop, "type", "string");
-    static const char *emo_vals[] = {
-        "happy", "sad", "angry", "surprised", "thinking", "sleepy", "love", "neutral"
-    };
-    cJSON *emo_enum = cJSON_CreateStringArray(emo_vals, 8);
-    cJSON_AddItemToObject(emo_prop, "enum", emo_enum);
-    cJSON_AddStringToObject(emo_prop, "description", "当前情绪类型");
-    cJSON_AddItemToObject(props, "emotion", emo_prop);
+        cJSON *emo_prop = cJSON_CreateObject();
+        cJSON_AddStringToObject(emo_prop, "type", "string");
+        static const char *emo_vals[] = {
+            "happy", "sad", "angry", "surprised", "thinking", "sleepy", "love", "neutral"
+        };
+        cJSON *emo_enum = cJSON_CreateStringArray(emo_vals, 8);
+        cJSON_AddItemToObject(emo_prop, "enum", emo_enum);
+        cJSON_AddStringToObject(emo_prop, "description", "当前情绪类型");
+        cJSON_AddItemToObject(props, "emotion", emo_prop);
 
-    cJSON *int_prop = cJSON_CreateObject();
-    cJSON_AddStringToObject(int_prop, "type", "number");
-    cJSON_AddNumberToObject(int_prop, "minimum", 0.0);
-    cJSON_AddNumberToObject(int_prop, "maximum", 1.0);
-    cJSON_AddStringToObject(int_prop, "description", "情绪强度，0到1之间的小数");
-    cJSON_AddItemToObject(props, "intensity", int_prop);
+        cJSON *int_prop = cJSON_CreateObject();
+        cJSON_AddStringToObject(int_prop, "type", "number");
+        cJSON_AddNumberToObject(int_prop, "minimum", 0.0);
+        cJSON_AddNumberToObject(int_prop, "maximum", 1.0);
+        cJSON_AddStringToObject(int_prop, "description", "情绪强度，0到1之间的小数");
+        cJSON_AddItemToObject(props, "intensity", int_prop);
 
-    cJSON_AddItemToObject(params, "properties", props);
-    static const char *req_vals[] = {"emotion", "intensity"};
-    cJSON_AddItemToObject(params, "required", cJSON_CreateStringArray(req_vals, 2));
-    cJSON_AddItemToObject(tool, "parameters", params);
-    cJSON_AddStringToObject(tool, "execution_mode", "sync");
-    cJSON_AddItemToArray(tools, tool);
+        cJSON_AddItemToObject(params, "properties", props);
+        static const char *req_vals[] = {"emotion", "intensity"};
+        cJSON_AddItemToObject(params, "required", cJSON_CreateStringArray(req_vals, 2));
+        cJSON_AddItemToObject(tool, "parameters", params);
+        cJSON_AddStringToObject(tool, "execution_mode", "sync");
+        cJSON_AddItemToArray(tools, tool);
 
-    cJSON_AddItemToObject(sess, "tools", tools);
+        cJSON_AddItemToObject(sess, "tools", tools);
+    }
     cJSON_AddItemToObject(root, "session", sess);
 
     int rc = send_cjson(live, root);
@@ -447,6 +607,56 @@ static int send_media_configure(svc_live_t *live)
     int rc = send_cjson(live, root);
     cJSON_Delete(root);
     return rc;
+}
+
+static int send_change_voice(svc_live_t *live)
+{
+    char vname[64] = {0};
+    live_lock(live);
+    snprintf(vname, sizeof(vname), "%s", live->voice_name);
+    live_unlock(live);
+
+    cJSON *root = cJSON_CreateObject();
+    if (!root) return ORB_NET_ERR_NOMEM;
+    cJSON_AddStringToObject(root, "action", "change_voice");
+    cJSON_AddStringToObject(root, "voice_name", vname);
+    int rc = send_cjson(live, root);
+    cJSON_Delete(root);
+    return rc;
+}
+
+static void finish_handshake_ready(svc_live_t *live)
+{
+    live_lock(live);
+    live->awaiting_voice_change = false;
+    live->last_ping_ms = orb_net_now_ms();
+    bool mic_en = live->mic_enabled;
+    live_unlock(live);
+    svc_live_set_mic(live, mic_en);
+    set_state(live, SVC_LIVE_STATE_READY);
+}
+
+static void continue_handshake_after_session_cfg(svc_live_t *live)
+{
+    live_lock(live);
+    bool skip_media_cfg = live->poc05_mode;
+    bool need_voice = (live->poc05_mode && live->voice_name[0] != '\0');
+    if (need_voice) {
+        live->awaiting_voice_change = true;
+    }
+    live_unlock(live);
+
+    if (need_voice) {
+        if (send_change_voice(live) != ORB_NET_OK) {
+            LIVE_LOGW("change_voice send failed; degrading gracefully to default voice");
+            finish_handshake_ready(live);
+        }
+    } else if (skip_media_cfg) {
+        /* poc05 without voice override: skip media.configure and enter READY directly */
+        finish_handshake_ready(live);
+    } else {
+        send_media_configure(live);
+    }
 }
 
 static int send_playback_completed(svc_live_t *live, const char *run_id, const char *turn_id)
@@ -509,17 +719,37 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
     if (strcmp(action, "session_attached") == 0) {
         const cJSON *jsid = data ? cJSON_GetObjectItemCaseSensitive(data, "session_id") : NULL;
+        bool skip_su = false;
         live_lock(live);
         if (cJSON_IsString(jsid) && jsid->valuestring) {
             snprintf(live->session_id, sizeof(live->session_id), "%s", jsid->valuestring);
         }
         live->backoff_ms = 1000;
         live->tried_saved_session = false;
+        skip_su = live->skip_session_update;
         live_unlock(live);
         set_state(live, SVC_LIVE_STATE_CONFIGURING);
-        send_session_update(live);
+        if (skip_su) {
+            /* poc05 default config: skip session.update to preserve server prefix-warm KV cache
+             * and avoid injecting unsupported set_emotion instructions. */
+            continue_handshake_after_session_cfg(live);
+        } else {
+            send_session_update(live);
+        }
     } else if (strcmp(action, "session.updated") == 0) {
-        send_media_configure(live);
+        continue_handshake_after_session_cfg(live);
+    } else if (strcmp(action, "voice_changed") == 0) {
+        const cJSON *jname = data ? cJSON_GetObjectItemCaseSensitive(data, "name") : NULL;
+        const char *vname = (cJSON_IsString(jname) && jname->valuestring) ? jname->valuestring : "";
+        bool was_awaiting = false;
+        live_lock(live);
+        was_awaiting = live->awaiting_voice_change;
+        live->awaiting_voice_change = false;
+        live_unlock(live);
+        LIVE_LOGI("voice_changed name=%s", vname[0] ? vname : "(empty)");
+        if (was_awaiting) {
+            finish_handshake_ready(live);
+        }
     } else if (strcmp(action, "media.configured") == 0) {
         live_lock(live);
         if (cJSON_IsObject(data)) {
@@ -527,15 +757,15 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             if (cJSON_IsObject(out_cfg)) {
                 const cJSON *sr = cJSON_GetObjectItemCaseSensitive(out_cfg, "sample_rate");
                 const cJSON *ch = cJSON_GetObjectItemCaseSensitive(out_cfg, "channels");
-                if (cJSON_IsNumber(sr) && sr->valueint > 0) live->out_sample_rate = (uint32_t)sr->valueint;
+                if (cJSON_IsNumber(sr) && sr->valueint > 0) {
+                    live->out_sample_rate = (uint32_t)sr->valueint;
+                    live->media_sr_configured = true;
+                }
                 if (cJSON_IsNumber(ch) && ch->valueint > 0) live->out_channels = (uint16_t)ch->valueint;
             }
         }
-        live->last_ping_ms = orb_net_now_ms();
-        bool mic_en = live->mic_enabled;
         live_unlock(live);
-        svc_live_set_mic(live, mic_en);
-        set_state(live, SVC_LIVE_STATE_READY);
+        finish_handshake_ready(live);
     } else if (strcmp(action, "input.speech.started") == 0 ||
                strcmp(action, "input.speech.stopped") == 0) {
         bool started = (strcmp(action, "input.speech.started") == 0);
@@ -544,40 +774,70 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         void *ud = NULL;
         live_lock(live);
         if (started) {
-            if (live->in_user_speech && live->speech_during_speaking &&
-                !live->speech_barge_in_accepted && live->cur_speech_turn[0]) {
-                mark_turn_rejected_locked(live, live->cur_speech_turn);
-            }
             live->in_user_speech = true;
             live->speech_barge_in_accepted = false;
             live->speech_done_seen = false;
             live->speech_during_speaking = (live->state == SVC_LIVE_STATE_SPEAKING);
             snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             if (!live->speech_during_speaking) {
-                /* Fresh speech in READY supersedes any silent server-dropped rejection */
+                /* Fresh speech in READY supersedes any prior anonymous no_response */
                 live->rejected_anon_pending = 0;
             }
         } else {
+            /*
+             * input.speech.stopped ONLY marks end of user speech; the server
+             * takes ~0.45-0.65 s more to emit response.audio.stop (barge-in) or
+             * input.completed (outcome="response" | "no_response"). Never
+             * preemptively mark the turn rejected here.
+             */
             if (trn[0] && !live->cur_speech_turn[0]) {
                 snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             }
-            if (live->speech_during_speaking && !live->speech_barge_in_accepted) {
-                if (live->cur_speech_turn[0]) {
-                    mark_turn_rejected_locked(live, live->cur_speech_turn);
-                } else if (!live->speech_done_seen) {
-                    live->rejected_anon_pending++;
-                }
-            }
             live->in_user_speech = false;
-            live->speech_during_speaking = false;
-            live->speech_done_seen = false;
-            live->cur_speech_turn[0] = '\0';
         }
         cb = live->cbs.on_input_speech;
         ud = live->user_data;
         live_unlock(live);
         if (cb) {
             cb(started, ud);
+        }
+    } else if (strcmp(action, "input.completed") == 0) {
+        const char *trn = extract_turn_id(data);
+        const cJSON *jout = data ? cJSON_GetObjectItemCaseSensitive(data, "outcome") : NULL;
+        const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
+        const char *outcome = (cJSON_IsString(jout) && jout->valuestring) ? jout->valuestring : "";
+        const char *rid = (cJSON_IsString(jrid) && jrid->valuestring) ? jrid->valuestring : "";
+        void (*cb)(const char *, const char *, const char *, void *) = NULL;
+        void *ud = NULL;
+        live_lock(live);
+        if (strcmp(outcome, "no_response") == 0) {
+            if (trn[0]) {
+                mark_turn_rejected_locked(live, trn);
+            } else if (live->cur_speech_turn[0]) {
+                mark_turn_rejected_locked(live, live->cur_speech_turn);
+            } else if (!live->speech_done_seen) {
+                live->rejected_anon_pending++;
+            }
+            live->speech_during_speaking = false;
+            live->speech_done_seen = false;
+            live->cur_speech_turn[0] = '\0';
+            live->watchdog_armed = false;
+        } else if (strcmp(outcome, "response") == 0) {
+            live->speech_barge_in_accepted = true;
+            live->speech_during_speaking = false;
+            live->speech_done_seen = false;
+            live->rejected_anon_pending = 0;
+            live->cur_speech_turn[0] = '\0';
+            if (live->state == SVC_LIVE_STATE_READY) {
+                live->watchdog_armed = true;
+                live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
+            }
+        }
+        cb = live->cbs.on_input_completed;
+        ud = live->user_data;
+        live_unlock(live);
+        if (cb) {
+            cb(trn, outcome, rid, ud);
         }
     } else if (strcmp(action, "response.audio.started") == 0) {
         const cJSON *jrid = data ? cJSON_GetObjectItemCaseSensitive(data, "run_id") : NULL;
@@ -590,6 +850,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         void *ud = NULL;
         live_lock(live);
         live->watchdog_armed = false;
+        svc_live_decim3_reset(&live->decim3);
         if (rid[0]) {
             snprintf(live->active_run_id, sizeof(live->active_run_id), "%s", rid);
             snprintf(live->active_turn_id, sizeof(live->active_turn_id), "%s", tid);
@@ -632,7 +893,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         const char *tid = (cJSON_IsString(jtid) && jtid->valuestring) ? jtid->valuestring : "";
         bool emit_done = false;
         char done_rid[80] = {0};
-        char done_tid[32] = {0};
+        char done_tid[80] = {0};
         void (*cb)(const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -666,11 +927,18 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         int32_t (*cb)(const char *, const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
+        svc_live_decim3_reset(&live->decim3);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
         live->speech_barge_in_accepted = true;
         live->speech_during_speaking = false;
         live->rejected_anon_pending = 0;
+        live->cur_speech_turn[0] = '\0';
+        if (live->speech_done_seen) {
+            live->speech_done_seen = false;
+            live->watchdog_armed = true;
+            live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
+        }
         cb = live->cbs.on_audio_stop;
         ud = live->user_data;
         live_unlock(live);
@@ -709,6 +977,7 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         void (*cb)(const char *, const char *, const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
+        svc_live_decim3_reset(&live->decim3);
         live_run_t *r = find_or_create_run(live, rid, tid);
         if (r) r->stopped = true;
         live->speech_barge_in_accepted = true;
@@ -788,28 +1057,22 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             } else if (is_final) {
                 live->rejected_anon_pending--;
             }
-        } else if (is_final &&
-                   ((live->speech_during_speaking && !live->speech_barge_in_accepted) ||
-                    (!live->in_user_speech && live->state == SVC_LIVE_STATE_SPEAKING &&
-                     !live->speech_barge_in_accepted))) {
-            /* Overlapping speech without response.audio.stop (even if playback finished
-             * before speech.stopped / transcript.done), or unsolicited final during SPEAKING */
-            rejected = true;
+        } else if (live->speech_during_speaking && !live->speech_barge_in_accepted) {
+            /*
+             * Overlapping speech still awaiting server decision (response.audio.stop
+             * or input.completed): preserve turn_id without prematurely rejecting.
+             */
             if (trn[0]) {
-                mark_turn_rejected_locked(live, trn);
-                if (live->speech_during_speaking && !live->cur_speech_turn[0]) {
-                    snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
-                }
+                snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
             }
-            if (live->in_user_speech) {
+            if (is_final) {
                 live->speech_done_seen = true;
             }
-        } else if (live->in_user_speech && live->speech_during_speaking && trn[0]) {
-            snprintf(live->cur_speech_turn, sizeof(live->cur_speech_turn), "%s", trn);
         }
 
-        if (is_final && !rejected && live->state == SVC_LIVE_STATE_READY) {
-            /* Arm 10s reply watchdog ONLY for accepted user turns in READY */
+        if (is_final && !rejected && live->state == SVC_LIVE_STATE_READY &&
+            !live->speech_during_speaking) {
+            /* Arm 10s reply watchdog ONLY for non-pending user turns in READY */
             live->watchdog_armed = true;
             live->watchdog_deadline_ms = orb_net_now_ms() + live->reply_watchdog_ms;
         }
@@ -931,12 +1194,21 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
             cJSON_Delete(req);
         }
     } else if (strcmp(action, "error") == 0) {
+        const cJSON *err_obj = data ? cJSON_GetObjectItemCaseSensitive(data, "error") : NULL;
         const cJSON *jcode = data ? cJSON_GetObjectItemCaseSensitive(data, "code") : NULL;
         const cJSON *jmsg = data ? cJSON_GetObjectItemCaseSensitive(data, "message") : NULL;
+        if (!cJSON_IsString(jcode) && cJSON_IsObject(err_obj)) {
+            jcode = cJSON_GetObjectItemCaseSensitive(err_obj, "code");
+        }
+        if (!cJSON_IsString(jmsg) && cJSON_IsObject(err_obj)) {
+            jmsg = cJSON_GetObjectItemCaseSensitive(err_obj, "message");
+        }
         const char *code = (cJSON_IsString(jcode) && jcode->valuestring) ? jcode->valuestring : "error";
         const char *msg = (cJSON_IsString(jmsg) && jmsg->valuestring) ? jmsg->valuestring : "";
 
         bool retry_fresh = false;
+        bool voice_fallback = false;
+        char vname_copy[64] = {0};
         void (*err_cb)(const char *, const char *, void *) = NULL;
         void *ud = NULL;
         live_lock(live);
@@ -944,6 +1216,12 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
         if (live->state == SVC_LIVE_STATE_ATTACHING && live->tried_saved_session) {
             live->session_id[0] = '\0';
             retry_fresh = true;
+        } else if (live->state == SVC_LIVE_STATE_CONFIGURING && live->awaiting_voice_change) {
+            live->awaiting_voice_change = false;
+            voice_fallback = true;
+            snprintf(vname_copy, sizeof(vname_copy), "%s", live->voice_name);
+            err_cb = live->cbs.on_error;
+            ud = live->user_data;
         } else {
             err_cb = live->cbs.on_error;
             ud = live->user_data;
@@ -952,6 +1230,13 @@ static void handle_text_event(svc_live_t *live, const char *json_str, size_t len
 
         if (retry_fresh) {
             send_attach_session(live, false);
+        } else if (voice_fallback) {
+            LIVE_LOGW("change_voice('%s') failed (code=%s msg=%s); degrading gracefully",
+                      vname_copy, code, msg);
+            if (err_cb) {
+                err_cb(code, msg, ud);
+            }
+            finish_handshake_ready(live);
         } else if (err_cb) {
             err_cb(code, msg, ud);
         }
@@ -994,15 +1279,14 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
 
             svc_live_audio_chunk_t chunk;
             memset(&chunk, 0, sizeof(chunk));
-            chunk.pcm = evt->data;
-            chunk.pcm_len = evt->len;
 
+            bool emit_chunk = true;
             void (*cb)(const svc_live_audio_chunk_t *, void *) = NULL;
             void *ud = NULL;
             live_lock(live);
             live->watchdog_armed = false;
-            chunk.sample_rate = live->out_sample_rate ? live->out_sample_rate : 16000;
-            chunk.channels = live->out_channels ? live->out_channels : 1;
+            uint16_t ch = live->out_channels ? live->out_channels : 1U;
+            chunk.channels = ch;
 
             if (live->pending_ctx.valid) {
                 snprintf(chunk.run_id, sizeof(chunk.run_id), "%s", live->pending_ctx.run_id);
@@ -1014,24 +1298,83 @@ static void live_ws_event_cb(orb_ws_t *ws, const orb_ws_event_t *evt, void *user
                 snprintf(chunk.run_id, sizeof(chunk.run_id), "%s", live->active_run_id);
                 snprintf(chunk.turn_id, sizeof(chunk.turn_id), "%s", live->active_turn_id);
             }
-            if (chunk.duration_ms == 0) {
-                uint32_t bps = chunk.sample_rate * chunk.channels * 2U;
-                chunk.duration_ms = bps ? (uint32_t)((evt->len * 1000ULL + bps / 2) / bps) : 0;
-            }
 
-            if (chunk.run_id[0]) {
-                snprintf(live->active_run_id, sizeof(live->active_run_id), "%s", chunk.run_id);
-                snprintf(live->active_turn_id, sizeof(live->active_turn_id), "%s", chunk.turn_id);
-                live_run_t *r = find_or_create_run(live, chunk.run_id, chunk.turn_id);
-                if (r) {
-                    r->chunks_received++;
+            /* Resolve downlink raw sample rate:
+             * 1. Explicit media.configured sample_rate takes top priority.
+             * 2. Otherwise infer from response.audio.context duration_ms & byte length.
+             * 3. Fallback to poc05 default (48 kHz) or standard default (16 kHz). */
+            uint32_t raw_sr;
+            if (live->media_sr_configured && live->out_sample_rate > 0U) {
+                raw_sr = live->out_sample_rate;
+            } else {
+                uint32_t inferred = svc_live_infer_sample_rate(evt->len, ch, chunk.duration_ms);
+                if (inferred > 0U) {
+                    live->out_sample_rate = inferred;
+                    raw_sr = inferred;
+                } else {
+                    raw_sr = live->out_sample_rate ? live->out_sample_rate
+                                                   : (live->poc05_mode ? 48000U : 16000U);
                 }
             }
-            cb = live->cbs.on_audio_chunk;
-            ud = live->user_data;
+
+            if (raw_sr == 48000U && ch == 1U) {
+                size_t in_samples = evt->len / sizeof(int16_t);
+                size_t need_out = (in_samples + 2U) / 3U;
+                if (need_out == 0U) {
+                    emit_chunk = false;
+                } else {
+                    if (need_out > live->resample_cap) {
+                        size_t new_cap = live->resample_cap ? live->resample_cap * 2U : 2048U;
+                        while (new_cap < need_out) new_cap *= 2U;
+                        int16_t *nb = (int16_t *)orb_net_realloc(live->resample_buf,
+                                                                 new_cap * sizeof(int16_t));
+                        if (!nb) {
+                            emit_chunk = false;
+                        } else {
+                            live->resample_buf = nb;
+                            live->resample_cap = new_cap;
+                        }
+                    }
+                    if (emit_chunk) {
+                        size_t out_n = svc_live_decim3_process(&live->decim3,
+                                                               (const int16_t *)evt->data,
+                                                               in_samples,
+                                                               live->resample_buf,
+                                                               live->resample_cap);
+                        if (out_n == 0U) {
+                            emit_chunk = false;
+                        } else {
+                            chunk.pcm = (const uint8_t *)live->resample_buf;
+                            chunk.pcm_len = out_n * sizeof(int16_t);
+                            chunk.sample_rate = 16000U;
+                        }
+                    }
+                }
+            } else {
+                chunk.pcm = evt->data;
+                chunk.pcm_len = evt->len;
+                chunk.sample_rate = raw_sr;
+            }
+
+            if (emit_chunk) {
+                if (chunk.duration_ms == 0U) {
+                    uint32_t bps = chunk.sample_rate * chunk.channels * 2U;
+                    chunk.duration_ms = bps ? (uint32_t)((chunk.pcm_len * 1000ULL + bps / 2U) / bps) : 0U;
+                }
+                if (chunk.run_id[0]) {
+                    snprintf(live->active_run_id, sizeof(live->active_run_id), "%s", chunk.run_id);
+                    snprintf(live->active_turn_id, sizeof(live->active_turn_id), "%s", chunk.turn_id);
+                    live_run_t *r = find_or_create_run(live, chunk.run_id, chunk.turn_id);
+                    if (r) {
+                        r->chunks_received++;
+                    }
+                }
+                cb = live->cbs.on_audio_chunk;
+                ud = live->user_data;
+            }
             live_unlock(live);
 
-            if (cb) {
+            if (emit_chunk && cb) {
                 cb(&chunk, ud);
             }
             break;
@@ -1094,15 +1437,34 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
     if (cfg && cfg->api_key && cfg->api_key[0]) {
         snprintf(live->api_key_override, sizeof(live->api_key_override), "%s", cfg->api_key);
     }
+    live->has_custom_persona_prompt = (cfg && cfg->persona_prompt && cfg->persona_prompt[0] != '\0');
+    live->has_custom_instructions   = (cfg && cfg->instructions && cfg->instructions[0] != '\0');
     snprintf(live->persona_name, sizeof(live->persona_name), "%s",
              (cfg && cfg->persona_name) ? cfg->persona_name : DEFAULT_PERSONA_NAME);
     snprintf(live->persona_prompt, sizeof(live->persona_prompt), "%s",
-             (cfg && cfg->persona_prompt) ? cfg->persona_prompt : DEFAULT_PERSONA_PROMPT);
+             live->has_custom_persona_prompt ? cfg->persona_prompt : DEFAULT_PERSONA_PROMPT);
     snprintf(live->instructions, sizeof(live->instructions), "%s",
-             (cfg && cfg->instructions) ? cfg->instructions : DEFAULT_INSTRUCTIONS);
+             live->has_custom_instructions ? cfg->instructions : DEFAULT_INSTRUCTIONS);
 
     live->auto_reconnect = cfg ? cfg->auto_reconnect : true;
     live->mic_enabled = cfg ? cfg->mic_enabled_on_open : true;
+    svc_live_compat_mode_t cmode = cfg ? cfg->compat_mode : SVC_LIVE_COMPAT_AUTO;
+    if (cmode == SVC_LIVE_COMPAT_POC05) {
+        live->poc05_mode = true;
+    } else if (cmode == SVC_LIVE_COMPAT_MOSI) {
+        live->poc05_mode = false;
+    } else {
+        live->poc05_mode = svc_live_url_is_poc05(live->url);
+    }
+    /* On poc05, skip session.update when caller did not supply custom persona_prompt/instructions
+     * so poc05's prefix-warm LLM KV cache remains valid and no set_emotion tool prompt is injected. */
+    live->skip_session_update = live->poc05_mode &&
+                                !live->has_custom_persona_prompt &&
+                                !live->has_custom_instructions;
+    if (live->poc05_mode) {
+        const char *vname = (cfg && cfg->voice_name) ? cfg->voice_name : SVC_LIVE_POC05_DEFAULT_VOICE;
+        snprintf(live->voice_name, sizeof(live->voice_name), "%s", vname);
+    }
     live->connect_timeout_ms = (cfg && cfg->connect_timeout_ms) ? cfg->connect_timeout_ms : 10000;
     live->ping_interval_ms = (cfg && cfg->ping_interval_ms) ? cfg->ping_interval_ms : SVC_LIVE_DEFAULT_PING_MS;
     live->reply_watchdog_ms = (cfg && cfg->reply_watchdog_ms) ? cfg->reply_watchdog_ms : SVC_LIVE_DEFAULT_WATCHDOG_MS;
@@ -1110,8 +1472,10 @@ svc_live_t *svc_live_create(const svc_live_config_t *cfg)
         live->cbs = cfg->cbs;
         live->user_data = cfg->user_data;
     }
-    live->out_sample_rate = 16000;
-    live->out_channels = 1;
+    live->media_sr_configured = false;
+    live->out_sample_rate = live->poc05_mode ? 48000U : 16000U;
+    live->out_channels = 1U;
+    svc_live_decim3_reset(&live->decim3);
     live->backoff_ms = 1000;
     return live;
 }
@@ -1165,7 +1529,7 @@ static int live_open_ws(svc_live_t *live)
     if (!key) {
         key_buf = (char *)orb_net_calloc(1, 256);
         if (!key_buf) return ORB_NET_ERR_NOMEM;
-        if (!orb_net_get_api_key(key_buf, 256)) {
+        if (!svc_live_resolve_api_key(key_buf, 256, NULL)) {
             orb_net_free(key_buf);
             return ORB_NET_ERR_INVALID;
         }
@@ -1249,6 +1613,11 @@ void svc_live_destroy(svc_live_t *live)
     if (!live) return;
     svc_live_disconnect(live);
     memset(live->api_key_override, 0, sizeof(live->api_key_override));
+    if (live->resample_buf) {
+        orb_net_free(live->resample_buf);
+        live->resample_buf = NULL;
+        live->resample_cap = 0;
+    }
 #ifdef ESP_PLATFORM
     if (live->mu) {
         vSemaphoreDelete(live->mu);
@@ -1266,7 +1635,7 @@ static void poll_retry_pending_playback_acks(svc_live_t *live)
         bool do_stop = false;
         bool do_comp = false;
         char rid[80] = {0};
-        char tid[32] = {0};
+        char tid[80] = {0};
         uint32_t played_ms = 0;
 
         live_lock(live);
@@ -1418,7 +1787,7 @@ int svc_live_chunk_played(svc_live_t *live, const char *run_id,
     if (!live || !chunk_id || !chunk_id[0]) return ORB_NET_ERR_INVALID;
 
     char rid_buf[80];
-    char tid_buf[32];
+    char tid_buf[80];
     live_lock(live);
     if (!live->ws || (live->state != SVC_LIVE_STATE_READY && live->state != SVC_LIVE_STATE_SPEAKING)) {
         live_unlock(live);
@@ -1474,7 +1843,7 @@ int svc_live_playback_stopped(svc_live_t *live, const char *run_id,
     if (!live) return ORB_NET_ERR_INVALID;
 
     char rid_buf[80];
-    char tid_buf[32];
+    char tid_buf[80];
     live_lock(live);
     if (!live->ws || (live->state != SVC_LIVE_STATE_READY && live->state != SVC_LIVE_STATE_SPEAKING)) {
         live_unlock(live);
@@ -1541,4 +1910,14 @@ uint32_t svc_live_get_conn_gen(const svc_live_t *live)
 const char *svc_live_get_session_id(const svc_live_t *live)
 {
     return live ? live->session_id : "";
+}
+
+bool svc_live_get_ws_stats(const svc_live_t *live, orb_ws_tx_stats_t *out)
+{
+    if (!live || !out) return false;
+    svc_live_t *m = (svc_live_t *)live;
+    live_lock(m);
+    orb_ws_t *ws = m->ws;
+    live_unlock(m);
+    return ws ? orb_ws_get_tx_stats(ws, out) : false;
 }

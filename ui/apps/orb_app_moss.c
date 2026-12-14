@@ -12,11 +12,13 @@
 #include <string.h>
 
 /* Timing constants */
-#define MOSS_TRANSITION_MS       320
-#define MOSS_DIZZY_TRANS_MS      260
-#define MOSS_SLEEP_TRANS_MS      360
-#define MOSS_DIZZY_DURATION_MS   2000
-#define MOSS_IDLE_DISCONNECT_MS  60000
+#define MOSS_TRANSITION_MS            320
+#define MOSS_IDLE_RELAX_TRANS_MS      360
+#define MOSS_DIZZY_TRANS_MS           260
+#define MOSS_SLEEP_TRANS_MS           360
+#define MOSS_DIZZY_DURATION_MS        2000
+#define MOSS_LISTENING_IDLE_RELAX_MS  3800
+#define MOSS_IDLE_DISCONNECT_MS       60000
 
 /* Subtitle fade timings */
 #define SUB_FADE_IN_MS           180
@@ -79,8 +81,9 @@ typedef struct {
     bool     sleeping;
     uint32_t dizzy_remain_ms;
 
-    /* Continuous inactivity timer for 60s auto-disconnect */
+    /* Continuous inactivity timer for 60s auto-disconnect & 3.8s listening neutral relax */
     uint32_t inactivity_ms;
+    uint32_t listening_quiet_ms;
 } moss_app_ctx_t;
 
 static moss_app_ctx_t           s_m;
@@ -402,6 +405,9 @@ void orb_moss_push_state(orb_moss_state_t state)
 
     if (state == ORB_MOSS_STATE_THINKING || state == ORB_MOSS_STATE_SPEAKING) {
         s_m.inactivity_ms = 0;
+        s_m.listening_quiet_ms = 0;
+    } else if (state == ORB_MOSS_STATE_LISTENING) {
+        s_m.listening_quiet_ms = 0;
     }
 
     if (state != ORB_MOSS_STATE_SPEAKING) {
@@ -456,6 +462,7 @@ void orb_moss_push_emotion(orb_moss_emotion_t emotion, float intensity)
 
     s_m.emotion = emotion;
     s_m.intensity = intensity;
+    s_m.listening_quiet_ms = 0;
 
     if (!s_m.active || !s_m.face) {
         return;
@@ -471,6 +478,7 @@ void orb_moss_push_user_text(const char *text, bool is_final)
 {
     if (!s_m.active) return;
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
 
     set_subtitle(&s_m.user_sub, text, is_final, SUB_USER_HOLD_MS, 224, false);
     /* Dim previous bot line when user starts a new utterance */
@@ -486,6 +494,7 @@ void orb_moss_push_bot_text(const char *text, bool is_final)
 {
     if (!s_m.active) return;
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
 
     set_subtitle(&s_m.bot_sub, text, is_final, SUB_BOT_HOLD_MS, 255, true);
     update_status_hint();
@@ -499,6 +508,7 @@ void orb_moss_push_bot_start(uint32_t run_seq, const char *run_id, bool progress
     }
 
     s_m.inactivity_ms           = 0;
+    s_m.listening_quiet_ms      = 0;
     s_m.bot_sub.has_run         = true;
     s_m.bot_sub.run_seq         = run_seq;
     s_m.bot_sub.last_run_seq    = run_seq;
@@ -524,6 +534,7 @@ void orb_moss_push_bot_run_text(uint32_t run_seq, const char *text, bool is_fina
     }
 
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
     set_subtitle(&s_m.bot_sub, text, is_final, SUB_BOT_HOLD_MS, 255, true);
     update_status_hint();
 }
@@ -542,6 +553,7 @@ void orb_moss_push_bot_progress(uint32_t run_seq, size_t spoken_chars)
     }
 
     s_m.inactivity_ms = 0;
+    s_m.listening_quiet_ms = 0;
     bool changed = (spoken_chars != s_m.bot_sub.spoken_chars);
     s_m.bot_sub.spoken_chars = spoken_chars;
     orb_moss_ticker_set_visible_chars(s_m.bot_sub.ticker, spoken_chars);
@@ -629,6 +641,9 @@ void orb_moss_push_level(float mic, float speaker)
     if (mic > 0.08f || speaker > 0.08f) {
         s_m.inactivity_ms = 0;
     }
+    if (mic > 0.15f) {
+        s_m.listening_quiet_ms = 0;
+    }
 
     orb_moss_face_set_levels(s_m.face, s_m.sleeping ? 0.0f : mic, speaker);
 }
@@ -639,6 +654,7 @@ void orb_moss_push_user_speaking(bool active)
     s_m.user_speaking = active;
     if (active) {
         s_m.inactivity_ms = 0;
+        s_m.listening_quiet_ms = 0;
     }
     orb_moss_face_set_user_speaking(s_m.face, active && !s_m.sleeping);
 
@@ -867,6 +883,22 @@ static void moss_on_tick(uint32_t dt_ms, const orb_imu_state_t *imu)
             }
             update_status_hint();
         }
+    }
+
+    /* 5b. Quiet LISTENING natural emotion relaxation (> 3.8 s -> smooth NEUTRAL 0.50) */
+    if (s_m.state == ORB_MOSS_STATE_LISTENING && !s_m.sleeping &&
+        s_m.dizzy_remain_ms == 0 && !s_m.user_speaking) {
+        s_m.listening_quiet_ms += dt_ms;
+        if (s_m.listening_quiet_ms >= MOSS_LISTENING_IDLE_RELAX_MS) {
+            s_m.listening_quiet_ms = 0;
+            if (s_m.emotion != ORB_MOSS_EMO_NEUTRAL) {
+                s_m.emotion   = ORB_MOSS_EMO_NEUTRAL;
+                s_m.intensity = 0.50f;
+                apply_expression(MOSS_IDLE_RELAX_TRANS_MS);
+            }
+        }
+    } else {
+        s_m.listening_quiet_ms = 0;
     }
 
     /* 6. Tick subtitle scrolling, fade-in / old-line fade-out & first-time duplex guide */

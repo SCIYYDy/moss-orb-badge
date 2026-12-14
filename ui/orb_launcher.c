@@ -56,6 +56,7 @@ typedef struct {
     int32_t  incoming_dir;     /* -1 (prev on left), +1 (next on right), 0 (none) */
     uint32_t incoming_idx;
     bool     animating;
+    bool     neighbors_dirty;
 
     /* Pointer tracking */
     bool     was_pressed;
@@ -504,6 +505,12 @@ void orb_launcher_tick(uint32_t now_ms)
         return;
     }
 
+    if (s_l.neighbors_dirty) {
+        s_l.neighbors_dirty = false;
+        bind_static_neighbors();
+        apply_layout(0);
+    }
+
     /* Update restrained battery/charging pill */
     update_battery_indicator(now_ms, false);
 
@@ -648,6 +655,11 @@ void orb_launcher_handle_pointer(bool pressed, int32_t x, int32_t y, uint32_t no
 void orb_launcher_set_backdrop_progress(int32_t reveal_opa)
 {
     if (!s_l.root) return;
+    if (s_l.neighbors_dirty && reveal_opa > 0 && !lv_obj_has_flag(s_l.root, LV_OBJ_FLAG_HIDDEN)) {
+        s_l.neighbors_dirty = false;
+        bind_static_neighbors();
+        apply_layout(0);
+    }
     if (reveal_opa < 0) reveal_opa = 0;
     if (reveal_opa > 255) reveal_opa = 255;
     lv_obj_set_style_opa(s_l.root, (lv_opa_t)reveal_opa, 0);
@@ -662,6 +674,11 @@ void orb_launcher_set_index(uint32_t index, bool animated)
         s_l.animating = false;
         s_l.current_idx = target;
         s_l.incoming_dir = 0;
+        if (s_l.root && lv_obj_has_flag(s_l.root, LV_OBJ_FLAG_HIDDEN)) {
+            s_l.neighbors_dirty = true;
+            return;
+        }
+        s_l.neighbors_dirty = false;
         bind_static_neighbors();
         apply_layout(0);
         return;

@@ -1,8 +1,12 @@
 set(ORB_UI_SRCS
     "orb_theme.c"
     "orb_feedback.c"
+    "orb_volume.c"
+    "orb_res.c"
     "orb_orb_art.c"
     "orb_launcher.c"
+    "orb_imu_cal.c"
+    "orb_imu_filter.c"
     "orb_app.c"
     "apps/orb_apps.c"
     "apps/orb_app_moss.c"
@@ -18,7 +22,6 @@ set(ORB_UI_SRCS
     "media/orb_media.c"
     "apps/frame/orb_frame_jpeg.c"
     "apps/frame/orb_frame_player.c"
-    "apps/frame/orb_frame_fx.c"
     "apps/frame/orb_frame_fake.c"
     "sys/orb_sys_prov.c"
     "apps/orb_live_async.c"
@@ -40,7 +43,7 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
-        PRIV_REQUIRES svc orb_net orb_ota
+        PRIV_REQUIRES svc orb_net orb_ota espressif__dl_fft
     )
     set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()

@@ -100,18 +100,27 @@ struct moss_face_ctx {
     bool             user_speaking;
     float            duplex_halo_alpha;
 
-    /* IMU tilt gaze */
+    /* IMU tilt gaze & subtle autonomous micro-drift */
     float            tilt_x;
     float            tilt_y;
     float            gaze_x;
     float            gaze_y;
+    float            auto_gaze_x;
+    float            auto_gaze_y;
+    float            auto_gaze_tgt_x;
+    float            auto_gaze_tgt_y;
+    uint32_t         next_gaze_ms;
+    uint32_t         gaze_prng;
 
-    /* Clocks & blink */
+    /* Clocks, blink & lively speaking/listening micro-motion envelopes */
     uint32_t         elapsed_ms;
     uint32_t         since_draw_ms;
     uint32_t         next_blink_ms;
     uint32_t         blink_elapsed_ms;
     bool             blinking;
+    bool             pending_double_blink;
+    float            speak_cadence;
+    float            listen_focus;
 
     /* Cached glow style to avoid redundant full-glow invalidation */
     uint8_t          last_glow_r;
@@ -1051,7 +1060,8 @@ static void draw_arc_aa(moss_face_ctx_t *ctx, float cx, float cy, float radius,
 
 static void draw_single_eye(moss_face_ctx_t *ctx, float cx, float cy, int side,
                             const face_params_t *p, float blink_scale,
-                            float phase_sec, float gaze_dx, float gaze_dy)
+                            float phase_sec, float gaze_dx, float gaze_dy,
+                            float eye_scale, float shimmer_boost)
 {
     lv_color_t white = orb_color_hex(0xFFFFFF);
     float ex = cx + gaze_dx;
@@ -1061,26 +1071,27 @@ static void draw_single_eye(moss_face_ctx_t *ctx, float cx, float cy, int side,
     if (p->eye_fill > 0.03f) {
         float fill_vis = p->eye_fill * p->eye_fill;
         lv_opa_t fill_opa = opa_f(fill_vis);
-        float rx = p->eye_w;
-        float ry = lerpf(5.0f, p->eye_h, p->eye_fill) * blink_scale;
+        float rx = p->eye_w * eye_scale;
+        float ry = lerpf(5.0f, p->eye_h * eye_scale, p->eye_fill) * blink_scale;
         if (ry < 3.0f) ry = 3.0f;
 
         draw_filled_pill(ctx, ex, ey, rx, ry, white, fill_opa);
 
-        /* Subtle glossy catchlight shimmer on open pill eyes */
+        /* Subtle glossy catchlight shimmer on open pill eyes (brightens gently while speaking/listening) */
         if (ry > 15.0f && p->eye_fill > 0.75f) {
             float hl_x = ex - rx * 0.28f + gaze_dx * 0.15f;
             float hl_y = ey - ry * 0.32f + gaze_dy * 0.15f;
-            draw_filled_circle(ctx, hl_x, hl_y, 3.2f, orb_color_hex(0xD8F3FF),
-                               opa_f(p->eye_fill * 0.45f));
+            float hl_r = 3.2f + 0.9f * shimmer_boost;
+            float hl_a = clampf(p->eye_fill * (0.45f + 0.32f * shimmer_boost), 0.0f, 0.92f);
+            draw_filled_circle(ctx, hl_x, hl_y, hl_r, orb_color_hex(0xE4F7FF), opa_f(hl_a));
         }
     }
 
     /* 2. Curved arch eye (happy '^ ^', sleepy / sleeping 'u u') */
     float arch_w = fabsf(p->eye_arch);
     if (arch_w > 0.04f) {
-        float ew = p->eye_w;
-        float arch_h = p->eye_arch * (p->eye_arch > 0.0f ? 32.0f : 22.0f);
+        float ew = p->eye_w * (1.0f + (eye_scale - 1.0f) * 0.7f);
+        float arch_h = p->eye_arch * (p->eye_arch > 0.0f ? (32.0f * eye_scale) : 22.0f);
         float base_y = ey + (p->eye_arch > 0.0f ? 9.0f : -6.0f);
         lv_opa_t a_opa = opa_f(clampf(arch_w * 1.25f, 0.0f, 1.0f));
         float sw = (p->eye_arch > 0.0f) ? 10.5f : 8.5f;
@@ -1137,7 +1148,8 @@ static void draw_single_eye(moss_face_ctx_t *ctx, float cx, float cy, int side,
 /* ---- Eyebrows ---- */
 
 static void draw_brows(moss_face_ctx_t *ctx, float cx, float eye_base_y,
-                       const face_params_t *p, float gaze_dx, float gaze_dy)
+                       const face_params_t *p, float gaze_dx, float gaze_dy,
+                       float brow_lift_px)
 {
     if (p->brow_opa < 0.03f) return;
     lv_color_t white = orb_color_hex(0xFFFFFF);
@@ -1146,7 +1158,7 @@ static void draw_brows(moss_face_ctx_t *ctx, float cx, float eye_base_y,
     for (int side = -1; side <= 1; side += 2) {
         float bx = cx + (float)side * p->eye_spacing + gaze_dx * 0.45f;
         float asym_y = (side > 0) ? -p->brow_asym : (p->brow_asym * 0.20f);
-        float by = eye_base_y + p->eye_y_ofs + p->brow_y + asym_y + gaze_dy * 0.35f;
+        float by = eye_base_y + p->eye_y_ofs + p->brow_y + asym_y - brow_lift_px + gaze_dy * 0.35f;
 
         float hw = 22.0f;
         /* tilt > 0 -> inner corner down (\ / angry); tilt < 0 -> outer corner down (/ \ sad) */
@@ -1157,7 +1169,7 @@ static void draw_brows(moss_face_ctx_t *ctx, float cx, float eye_base_y,
         float x_r = bx + hw;
         float y_l = by + ((side < 0) ? outer_dy : inner_dy);
         float y_r = by + ((side < 0) ? inner_dy : outer_dy);
-        float mid_y = 0.5f * (y_l + y_r) - p->brow_arch;
+        float mid_y = 0.5f * (y_l + y_r) - (p->brow_arch + brow_lift_px * 0.55f);
 
         draw_quad_bezier(ctx, x_l, y_l, bx, mid_y, x_r, y_r, 18, white, 7.6f, opa);
     }
@@ -1504,16 +1516,43 @@ static void render_face_to_buf(moss_face_ctx_t *ctx)
             break;
     }
 
+    /* Subtle conversational micro-motion:
+     *   - SPEAKING: soft elastic 2-4 px cadence nod + gentle brow lift & eye shimmer
+     *   - LISTENING: attentive forward/upward lean + subtle eye focus enlargement */
+    if (ctx->curr_expr != MOSS_EXPR_SLEEPING && ctx->curr_expr != MOSS_EXPR_DIZZY) {
+        if (ctx->speak_cadence > 0.01f) {
+            float spk = ctx->speak_cadence;
+            idle_dy -= spk * (2.0f + 1.6f * sinf(phase_sec * 8.2f));
+            idle_dx += spk * 1.1f * sinf(phase_sec * 4.1f);
+        }
+        if (ctx->listen_focus > 0.01f) {
+            idle_dy -= ctx->listen_focus * 2.2f;
+        }
+    }
+
     const float cx = (float)LOCAL_CX + idle_dx;
     const float eye_base_y = (float)LOCAL_EYE_Y + idle_dy;
     const float cheek_base_y = (float)LOCAL_CHEEK_Y + idle_dy;
     const float mouth_base_y = (float)LOCAL_MOUTH_Y + idle_dy;
 
-    /* Combine IMU tilt gaze + emotion baseline gaze bias */
-    float gaze_dx = (ctx->gaze_x + p->gaze_bias_x) * 14.0f;
-    float gaze_dy = (ctx->gaze_y + p->gaze_bias_y) * 10.0f;
+    /* Combine IMU tilt gaze + gentle autonomous micro-drift + emotion baseline gaze bias */
+    float auto_weight_x = 1.0f - 0.65f * fabsf(ctx->tilt_x);
+    float auto_weight_y = 1.0f - 0.65f * fabsf(ctx->tilt_y);
+    float gaze_dx = (ctx->gaze_x + ctx->auto_gaze_x * auto_weight_x + p->gaze_bias_x) * 14.0f;
+    float gaze_dy = (ctx->gaze_y + ctx->auto_gaze_y * auto_weight_y + p->gaze_bias_y) * 10.0f;
     gaze_dx = clampf(gaze_dx, -18.0f, 18.0f);
     gaze_dy = clampf(gaze_dy, -13.0f, 13.0f);
+
+    float eye_scale = 1.0f;
+    float shimmer_boost = 0.0f;
+    float brow_lift_px = 0.0f;
+    float eye_spacing_eff = p->eye_spacing;
+    if (ctx->curr_expr != MOSS_EXPR_SLEEPING && ctx->curr_expr != MOSS_EXPR_DIZZY) {
+        eye_scale += 0.045f * ctx->speak_cadence + 0.060f * ctx->listen_focus;
+        shimmer_boost = clampf(0.70f * ctx->speak_cadence + 0.85f * ctx->listen_focus, 0.0f, 1.0f);
+        brow_lift_px = 3.4f * ctx->speak_cadence + 1.8f * ctx->listen_focus;
+        eye_spacing_eff -= 1.6f * ctx->listen_focus;
+    }
 
     /* Natural periodic blink on filled-eye emotions */
     float blink_scale = 1.0f;
@@ -1527,7 +1566,7 @@ static void render_face_to_buf(moss_face_ctx_t *ctx)
     if (p->cheek_opa > 0.03f) {
         lv_color_t cheek_c = rgb_f_to_lv(p->cheek_r, p->cheek_g, p->cheek_b);
         lv_opa_t cheek_a = opa_f(p->cheek_opa * 0.78f);
-        float c_dx = p->eye_spacing + 42.0f;
+        float c_dx = eye_spacing_eff + 42.0f;
         draw_filled_pill_aa(ctx, cx - c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
                             p->cheek_rx, p->cheek_ry, cheek_c, cheek_a, 1.6f);
         draw_filled_pill_aa(ctx, cx + c_dx + gaze_dx * 0.25f, cheek_base_y + gaze_dy * 0.20f,
@@ -1535,11 +1574,13 @@ static void render_face_to_buf(moss_face_ctx_t *ctx)
     }
 
     /* 2. Left & Right Eyes */
-    draw_single_eye(ctx, cx - p->eye_spacing, eye_base_y, -1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
-    draw_single_eye(ctx, cx + p->eye_spacing, eye_base_y, +1, p, blink_scale, phase_sec, gaze_dx, gaze_dy);
+    draw_single_eye(ctx, cx - eye_spacing_eff, eye_base_y, -1, p, blink_scale,
+                    phase_sec, gaze_dx, gaze_dy, eye_scale, shimmer_boost);
+    draw_single_eye(ctx, cx + eye_spacing_eff, eye_base_y, +1, p, blink_scale,
+                    phase_sec, gaze_dx, gaze_dy, eye_scale, shimmer_boost);
 
     /* 3. Eyebrows */
-    draw_brows(ctx, cx, eye_base_y, p, gaze_dx, gaze_dy);
+    draw_brows(ctx, cx, eye_base_y, p, gaze_dx, gaze_dy, brow_lift_px);
 
     /* 4. Mouth (with live speaking volume reactivity) */
     draw_mouth(ctx, cx, mouth_base_y, p, ctx->spk_smooth, ctx->conv_state, phase_sec, gaze_dx, gaze_dy);
@@ -1819,6 +1860,8 @@ moss_face_ctx_t *orb_moss_face_create(lv_obj_t *parent)
     ctx->start_p = ctx->cur_p;
     ctx->target_p = ctx->cur_p;
     ctx->next_blink_ms = 2600;
+    ctx->next_gaze_ms  = 2800;
+    ctx->gaze_prng     = 0x5A17C391U;
 
     /* Layer 1: Pre-rendered ambient radial glow (zero per-frame blur) */
     ctx->glow_img = lv_image_create(parent);
@@ -1998,16 +2041,66 @@ void orb_moss_face_tick(moss_face_ctx_t *ctx, uint32_t dt_ms)
         if (ctx->duplex_halo_alpha < 0.0f) ctx->duplex_halo_alpha = 0.0f;
     }
 
-    /* 3. Smooth IMU gaze tracking toward gravity */
+    /* 2b. Speaking syllable cadence & attentive listening focus envelopes */
+    float spk_cad_tgt = (ctx->conv_state == ORB_MOSS_STATE_SPEAKING &&
+                         ctx->curr_expr != MOSS_EXPR_SLEEPING &&
+                         ctx->curr_expr != MOSS_EXPR_DIZZY)
+                        ? clampf(ctx->spk_smooth * 1.15f, 0.0f, 1.0f) : 0.0f;
+    float a_cad = (spk_cad_tgt > ctx->speak_cadence) ? 0.38f : 0.18f;
+    ctx->speak_cadence += (spk_cad_tgt - ctx->speak_cadence) * a_cad;
+
+    float focus_tgt = 0.0f;
+    if (ctx->curr_expr != MOSS_EXPR_SLEEPING && ctx->curr_expr != MOSS_EXPR_DIZZY) {
+        if (ctx->conv_state == ORB_MOSS_STATE_LISTENING) {
+            focus_tgt = clampf(ctx->mic_smooth * 1.35f + (ctx->user_speaking ? 0.45f : 0.0f),
+                               0.0f, 1.0f);
+        } else if (ctx->conv_state == ORB_MOSS_STATE_SPEAKING && ctx->user_speaking) {
+            focus_tgt = 0.72f;
+        }
+    }
+    float a_foc = (focus_tgt > ctx->listen_focus) ? 0.26f : 0.14f;
+    ctx->listen_focus += (focus_tgt - ctx->listen_focus) * a_foc;
+
+    /* 3. Smooth IMU gaze tracking + restrained autonomous eye micro-drift (2.5-4.5 s) */
     ctx->gaze_x += (ctx->tilt_x - ctx->gaze_x) * 0.22f;
     ctx->gaze_y += (ctx->tilt_y - ctx->gaze_y) * 0.22f;
 
-    /* 4. Natural periodic eye blink */
+    if (ctx->curr_expr == MOSS_EXPR_SLEEPING || ctx->curr_expr == MOSS_EXPR_DIZZY) {
+        ctx->auto_gaze_tgt_x = 0.0f;
+        ctx->auto_gaze_tgt_y = 0.0f;
+    } else if (ctx->listen_focus > 0.35f) {
+        /* Attentively center eye contact while user is actively speaking */
+        ctx->auto_gaze_tgt_x = 0.0f;
+        ctx->auto_gaze_tgt_y = -0.05f;
+    } else if (ctx->elapsed_ms >= ctx->next_gaze_ms) {
+        uint32_t x = ctx->gaze_prng ? ctx->gaze_prng : 0x5A17C391U;
+        x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+        ctx->gaze_prng = x;
+        float rx = ((float)(x & 0xFFU) / 127.5f) - 1.0f;
+        float ry = ((float)((x >> 8) & 0xFFU) / 127.5f) - 1.0f;
+        ctx->auto_gaze_tgt_x = rx * 0.26f;
+        ctx->auto_gaze_tgt_y = ry * 0.16f;
+        ctx->next_gaze_ms = ctx->elapsed_ms + 2500U + ((x >> 16) % 2001U);
+    }
+    ctx->auto_gaze_x += (ctx->auto_gaze_tgt_x - ctx->auto_gaze_x) * 0.08f;
+    ctx->auto_gaze_y += (ctx->auto_gaze_tgt_y - ctx->auto_gaze_y) * 0.08f;
+
+    /* 4. Natural periodic eye blink with occasional crisp double-blink */
     if (ctx->blinking) {
         ctx->blink_elapsed_ms += dt_ms;
         if (ctx->blink_elapsed_ms >= 150) {
             ctx->blinking = false;
-            ctx->next_blink_ms = ctx->elapsed_ms + 3200 + (ctx->elapsed_ms % 1400);
+            uint32_t x = ctx->gaze_prng ? ctx->gaze_prng : 0x5A17C391U;
+            x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+            ctx->gaze_prng = x;
+            if (!ctx->pending_double_blink && (x & 3U) == 0U &&
+                ctx->curr_expr != MOSS_EXPR_SLEEPING && ctx->curr_expr != MOSS_EXPR_SLEEPY) {
+                ctx->pending_double_blink = true;
+                ctx->next_blink_ms = ctx->elapsed_ms + 170U;
+            } else {
+                ctx->pending_double_blink = false;
+                ctx->next_blink_ms = ctx->elapsed_ms + 3000U + ((x >> 8) % 1800U);
+            }
         }
     } else if (ctx->elapsed_ms >= ctx->next_blink_ms) {
         ctx->blinking = true;

@@ -1,8 +1,11 @@
 #include "orb_ui.h"
 #include "orb_app.h"
 #include "orb_feedback.h"
+#include "orb_imu_cal.h"
+#include "orb_imu_filter.h"
 #include "orb_launcher.h"
 #include "orb_theme.h"
+#include "orb_volume.h"
 #include "orb_orb_art.h"
 #include "orb_platform.h"
 #include "orb_power.h"
@@ -10,6 +13,36 @@
 #include "sys/orb_sys_setup.h"
 #include <math.h>
 #include <stdlib.h>
+#ifdef ESP_PLATFORM
+#include "esp_timer.h"
+#endif
+
+static volatile bool     s_imu_poll_enabled = true;
+static volatile uint32_t s_imu_poll_calls   = 0;
+static volatile uint64_t s_imu_poll_sum_us  = 0;
+static volatile uint32_t s_imu_poll_max_us  = 0;
+
+void orb_ui_set_imu_poll_enabled(bool enabled)
+{
+    s_imu_poll_enabled = enabled;
+}
+
+void orb_ui_get_imu_poll_stats(bool *enabled, uint32_t *calls, uint32_t *avg_us,
+                               uint32_t *max_us, bool reset)
+{
+    uint32_t c = s_imu_poll_calls;
+    uint64_t s = s_imu_poll_sum_us;
+    uint32_t m = s_imu_poll_max_us;
+    if (enabled) *enabled = s_imu_poll_enabled;
+    if (calls)   *calls   = c;
+    if (avg_us)  *avg_us  = c ? (uint32_t)(s / c) : 0u;
+    if (max_us)  *max_us  = m;
+    if (reset) {
+        s_imu_poll_calls  = 0;
+        s_imu_poll_sum_us = 0;
+        s_imu_poll_max_us = 0;
+    }
+}
 
 typedef enum {
     UI_STATE_HOME = 0,
@@ -44,12 +77,9 @@ typedef struct {
     uint32_t back_last_ms;
     float    back_vel_x;
 
-    /* IMU gesture tracker */
-    orb_imu_state_t imu;
-    bool            imu_has_prev;
-    float           prev_ax, prev_ay, prev_az;
-    uint32_t        last_shake_ms;
-    uint32_t        last_flip_ms;
+    /* IMU gesture tracker (calibrated hysteresis/duration filter) */
+    orb_imu_state_t  imu;
+    orb_imu_filter_t imu_filter;
 
     /* Applied burn-in micro-shift on app_host */
     int32_t         app_shift_x;
@@ -112,54 +142,27 @@ bool orb_app_is_back_gesture_enabled(void)
 
 static void update_imu(uint32_t now_ms)
 {
-    s_ui.imu.shaken = false;
-    s_ui.imu.flipped = false;
-
-    orb_imu_data_t sample;
-    if (!orb_platform_imu_read(&sample) || !sample.valid) {
-        s_ui.imu.raw.valid = false;
+    if (!s_imu_poll_enabled) {
+        orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
         return;
     }
-
-    s_ui.imu.raw = sample;
-
-    /* Exponential low-pass filter for smooth tilt [-1, 1] */
-    float tx = sample.ax;
-    float ty = sample.ay;
-    if (tx < -1.0f) tx = -1.0f;
-    if (tx >  1.0f) tx =  1.0f;
-    if (ty < -1.0f) ty = -1.0f;
-    if (ty >  1.0f) ty =  1.0f;
-    s_ui.imu.tilt_x = s_ui.imu.tilt_x * 0.65f + tx * 0.35f;
-    s_ui.imu.tilt_y = s_ui.imu.tilt_y * 0.65f + ty * 0.35f;
-
-    if (s_ui.imu_has_prev) {
-        float mag = sqrtf(sample.ax * sample.ax + sample.ay * sample.ay + sample.az * sample.az);
-        float dmag = sqrtf((sample.ax - s_ui.prev_ax) * (sample.ax - s_ui.prev_ax) +
-                           (sample.ay - s_ui.prev_ay) * (sample.ay - s_ui.prev_ay) +
-                           (sample.az - s_ui.prev_az) * (sample.az - s_ui.prev_az));
-        if ((mag > 1.95f || dmag > 1.05f) && (now_ms - s_ui.last_shake_ms > 550)) {
-            s_ui.imu.shaken = true;
-            s_ui.last_shake_ms = now_ms;
-        }
-
-        bool now_face_down = s_ui.imu.face_down;
-        if (sample.az < -0.55f) now_face_down = true;
-        else if (sample.az > 0.55f) now_face_down = false;
-
-        if (now_face_down != s_ui.imu.face_down && (now_ms - s_ui.last_flip_ms > 550)) {
-            s_ui.imu.face_down = now_face_down;
-            s_ui.imu.flipped = true;
-            s_ui.last_flip_ms = now_ms;
-        }
-    } else {
-        s_ui.imu.face_down = (sample.az < -0.55f);
-        s_ui.imu_has_prev = true;
+#ifdef ESP_PLATFORM
+    int64_t t0 = esp_timer_get_time();
+#endif
+    orb_imu_data_t sample;
+    bool ok = orb_platform_imu_read(&sample) && sample.valid;
+#ifdef ESP_PLATFORM
+    uint32_t dur = (uint32_t)(esp_timer_get_time() - t0);
+    s_imu_poll_calls++;
+    s_imu_poll_sum_us += dur;
+    if (dur > s_imu_poll_max_us) s_imu_poll_max_us = dur;
+#endif
+    if (!ok) {
+        orb_imu_filter_step(&s_ui.imu_filter, NULL, now_ms, &s_ui.imu);
+        return;
     }
-
-    s_ui.prev_ax = sample.ax;
-    s_ui.prev_ay = sample.ay;
-    s_ui.prev_az = sample.az;
+    orb_imu_cal_apply(&sample);
+    orb_imu_filter_step(&s_ui.imu_filter, &sample, now_ms, &s_ui.imu);
 }
 
 /* ---- Transition Helpers ---- */
@@ -287,6 +290,9 @@ bool orb_ui_enter_app(uint32_t index, bool animated)
     const orb_app_desc_t *app = s_ui.apps[index];
     s_ui.active_idx = (int32_t)index;
     s_ui.back_gesture_disabled = false;
+    if (!animated) {
+        lv_obj_add_flag(s_ui.home_layer, LV_OBJ_FLAG_HIDDEN);
+    }
     orb_launcher_set_index(index, false);
 
     lv_obj_clean(s_ui.app_host);
@@ -496,7 +502,8 @@ static void ui_timer_cb(lv_timer_t *t)
 void orb_ui_tick(void)
 {
     uint32_t now_ms = orb_platform_uptime_ms();
-    uint32_t dt_ms = (s_ui.last_tick_ms == 0) ? 16 : (now_ms - s_ui.last_tick_ms);
+    int32_t raw_dt = (s_ui.last_tick_ms == 0) ? 16 : (int32_t)(now_ms - s_ui.last_tick_ms);
+    uint32_t dt_ms = (raw_dt > 0) ? (uint32_t)raw_dt : 0u;
     if (dt_ms > 200) dt_ms = 200;
     s_ui.last_tick_ms = now_ms;
 
@@ -554,9 +561,12 @@ void orb_ui_tick(void)
         }
     }
 
-    /* 6. Update power state machine (face-down sleep, idle dim/sleep, burn-in shift) */
-    orb_power_on_imu(&s_ui.imu, now_ms);
-    orb_power_tick(now_ms);
+    /* 6. Update power state machine (face-down sleep, idle dim/sleep, burn-in shift).
+     *    Sample fresh uptime AFTER app enter/tick callbacks so holds or activity stamps
+     *    recorded during this tick can never be ahead of the timestamp passed to power. */
+    uint32_t pwr_now_ms = orb_platform_uptime_ms();
+    orb_power_on_imu(&s_ui.imu, pwr_now_ms);
+    orb_power_tick(pwr_now_ms);
 
     /* 7. Apply subtle burn-in micro-shift (+/-2 px) to static app containers (except Frame) */
     if (!orb_power_is_sleeping() && s_ui.state == UI_STATE_APP && !s_ui.back_dragging) {
@@ -578,11 +588,22 @@ bool orb_ui_init(void)
     s_ui.active_idx = -1;
     s_ui.state = UI_STATE_HOME;
 
+#if LV_USE_TJPGD
+    /* JPEGs are decoded directly via tjpgd's jd_prepare()/jd_decomp() in orb_frame_jpeg.c;
+     * no LVGL widget passes JPEG files to lv_image_set_src(). Unregister LVGL's lv_tjpgd
+     * decoder wrapper because its decoder_info() reserves TJPGD_WORKBUFF_SIZE (4 KB) on the
+     * LVGL task stack in its prologue on every lv_image_set_src() call, even for in-memory
+     * RGB565 descriptors. */
+    lv_tjpgd_deinit();
+#endif
+
     if (!orb_art_init()) {
         return false;
     }
 
     orb_feedback_init();
+    orb_volume_init();
+    orb_imu_cal_init();
     orb_apps_register_all();
 
     s_ui.root_scr = lv_screen_active();

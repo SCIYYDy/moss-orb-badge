@@ -4,6 +4,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "esp_timer.h"
 #include "fonts/orb_fonts.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -12,8 +13,10 @@
 #include "orb_platform_fs.h"
 #include "orb_platform_net.h"
 #include "orb_platform_ota.h"
+#include "orb_power.h"
 #include "orb_ui.h"
 #include "orb_web.h"
+#include "svc_live.h"
 #include "sys/orb_sys_setup.h"
 
 #include <stdatomic.h>
@@ -44,12 +47,146 @@ static void log_mem_snapshot(const char *stage)
              (unsigned)(ps_min / 1024));
 }
 
+static atomic_bool s_tls_probe_running = false;
+
+static void tls_probe_task_fn(void *arg)
+{
+    (void)arg;
+    log_mem_snapshot("before_tls_probe");
+    orb_http_response_t resp;
+    int rc = orb_http_get_to_mem("https://api.mosi.cn/v1/models", NULL, 0,
+                                 10000, 10000, 4096, &resp);
+    ESP_LOGI(TAG, "tls_probe https://api.mosi.cn/v1/models rc=%d status=%d body_len=%u",
+             rc, resp.status_code, (unsigned)resp.body_len);
+    orb_http_response_free(&resp);
+    log_mem_snapshot("after_tls_probe");
+    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    atomic_store(&s_tls_probe_running, false);
+    vTaskDelete(NULL);
+}
+
+static void imu_diag_power_hold_async_cb(void *arg)
+{
+    bool enable = ((uintptr_t)arg != 0u);
+    orb_power_hold(ORB_POWER_HOLD_DIAG, enable);
+    if (enable) {
+        orb_power_notify_activity(ORB_POWER_ACT_APP);
+    }
+}
+
+#if CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS
+typedef struct {
+    TaskHandle_t handle;
+    uint32_t     runtime;
+} cpu_prev_entry_t;
+
+static cpu_prev_entry_t s_cpu_prev[32];
+static UBaseType_t      s_cpu_prev_cnt = 0;
+static uint32_t         s_cpu_prev_total = 0;
+
+void orb_diag_log_task_cpu(const char *tag)
+{
+    TaskStatus_t *arr = (TaskStatus_t *)heap_caps_calloc(32, sizeof(TaskStatus_t),
+                                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!arr) return;
+
+    uint32_t total = 0;
+    UBaseType_t n = uxTaskGetSystemState(arr, 32, &total);
+    uint32_t d_total = total - s_cpu_prev_total;
+
+    bool imu_en = true;
+    uint32_t imu_calls = 0, imu_avg = 0, imu_max = 0;
+    orb_ui_get_imu_poll_stats(&imu_en, &imu_calls, &imu_avg, &imu_max, true);
+
+    if (d_total > 0 && s_cpu_prev_cnt > 0) {
+        /* 2 cores -> total counter sums across single clock; normalize to 100% per core (200% max) */
+        char *buf = (char *)heap_caps_calloc(1, 320, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf) {
+            size_t pos = (size_t)snprintf(buf, 320, "[CPU:%s]", tag ? tag : "snap");
+            static const char *const kWatch[] = {
+                "orb_audio_play", "orb_afe_feed", "orb_afe_fetch",
+                "websocket_task", "orb_ws_tx", "orb_moss_live",
+                "lvgl", "lv_draw_sw", "wifi", "tiT", "IDLE0", "IDLE1"
+            };
+            for (size_t w = 0; w < sizeof(kWatch) / sizeof(kWatch[0]); w++) {
+                for (UBaseType_t i = 0; i < n; i++) {
+                    if (strncmp(arr[i].pcTaskName, kWatch[w], strlen(kWatch[w])) == 0) {
+                        uint32_t prev_rt = 0;
+                        for (UBaseType_t p = 0; p < s_cpu_prev_cnt; p++) {
+                            if (s_cpu_prev[p].handle == arr[i].xHandle) {
+                                prev_rt = s_cpu_prev[p].runtime;
+                                break;
+                            }
+                        }
+                        uint32_t d_rt = arr[i].ulRunTimeCounter - prev_rt;
+                        unsigned pct10 = (unsigned)(((uint64_t)d_rt * 1000ULL) / d_total);
+                        if (pos + 24 < 320) {
+                            pos += (size_t)snprintf(buf + pos, 320 - pos, " %s=%u.%u%%",
+                                                    arr[i].pcTaskName, pct10 / 10u, pct10 % 10u);
+                        }
+                        break;
+                    }
+                }
+            }
+            ESP_LOGI(TAG, "%s | imu_poll=%s(%u calls avg=%uus max=%uus)",
+                     buf, imu_en ? "ON" : "OFF",
+                     (unsigned)imu_calls, (unsigned)imu_avg, (unsigned)imu_max);
+            free(buf);
+        }
+    }
+
+    s_cpu_prev_cnt = n < 32 ? n : 32;
+    for (UBaseType_t i = 0; i < s_cpu_prev_cnt; i++) {
+        s_cpu_prev[i].handle  = arr[i].xHandle;
+        s_cpu_prev[i].runtime = arr[i].ulRunTimeCounter;
+    }
+    s_cpu_prev_total = total;
+    free(arr);
+}
+#else
+void orb_diag_log_task_cpu(const char *tag)
+{
+    (void)tag;
+}
+#endif
+
+static void on_serial_cli_cmd(const char *line)
+{
+    if (!line) return;
+    if (strcmp(line, "mem") == 0) {
+        log_mem_snapshot("cli_mem");
+        heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    } else if (strcmp(line, "cpu") == 0) {
+        orb_diag_log_task_cpu("cli");
+    } else if (strcmp(line, "imu_poll off") == 0 || strcmp(line, "imu_poll 0") == 0) {
+        orb_ui_set_imu_poll_enabled(false);
+        ESP_LOGI(TAG, "CLI: IMU 60 Hz polling DISABLED (A/B test mode)");
+    } else if (strcmp(line, "imu_poll on") == 0 || strcmp(line, "imu_poll 1") == 0) {
+        orb_ui_set_imu_poll_enabled(true);
+        ESP_LOGI(TAG, "CLI: IMU 60 Hz polling ENABLED");
+    } else if (strcmp(line, "imu_diag") == 0 || strcmp(line, "imu_diag on") == 0 || strcmp(line, "imu_diag 1") == 0) {
+        orb_hal_imu_set_diag(true);
+        (void)orb_live_async_call(imu_diag_power_hold_async_cb, (void *)(uintptr_t)1u);
+    } else if (strcmp(line, "imu_diag off") == 0 || strcmp(line, "imu_diag 0") == 0) {
+        orb_hal_imu_set_diag(false);
+        (void)orb_live_async_call(imu_diag_power_hold_async_cb, (void *)(uintptr_t)0u);
+    } else if (strcmp(line, "tls_probe") == 0) {
+        bool expected = false;
+        if (atomic_compare_exchange_strong(&s_tls_probe_running, &expected, true)) {
+            if (xTaskCreatePinnedToCore(tls_probe_task_fn, "orb_tls_probe", 6144, NULL, 3, NULL, 0) != pdPASS) {
+                atomic_store(&s_tls_probe_running, false);
+                ESP_LOGE(TAG, "tls_probe: failed to create task");
+            }
+        }
+    }
+}
+
 /*
  * Firmware task topology (ESP32-S3 dual-core, PSRAM stacks where SPI-flash safe):
  *   - wifi / tiT (LwIP)  : Core 0 / Any, Prio 23 / 18, Internal SRAM (ESP-IDF defaults)
- *   - orb_audio_play     : Core 1,       Prio 6,       4096 B PSRAM (128 KB ring + 8 KB SFX in PSRAM)
- *   - orb_afe_feed       : Core 1,       Prio 6,       4096 B PSRAM (static internal TCB; active during mic)
- *   - orb_afe_fetch      : Core 1,       Prio 5,       4096 B Internal SRAM (AFE state in PSRAM; invokes callbacks)
+ *   - orb_audio_play     : Core 1,       Prio 8,       4096 B PSRAM (128 KB ring + 8 KB SFX in PSRAM)
+ *   - orb_afe_feed       : Core 1,       Prio 6,       8192 B PSRAM (static internal TCB; direct FP32 linear AEC or VC AFE)
+ *   - orb_afe_fetch      : Core 1,       Prio 7,       5120 B Internal SRAM (reframe + statement-level uplink DSP; invokes callbacks)
  *   - lvgl (adapter)     : Core Any,     Prio 6,       8192 B Internal SRAM (draw bufs in PSRAM; FATFS/NVS safe)
  *   - lv_draw_sw (x1)    : Core Any,     Prio 5,       8192 B Internal SRAM (single SW draw unit)
  *   - websocket_task     : Core Any,     Prio 5,       6144 B Internal SRAM (RX reassembly in PSRAM)
@@ -285,6 +422,7 @@ static void on_net_status_changed(const orb_net_status_t *status, void *user_dat
 
 void app_main(void)
 {
+    int64_t t_boot_us = esp_timer_get_time();
     ESP_LOGI(TAG, "moss-orb-badge firmware booting (ESP32-S3-Touch-AMOLED-1.75C)");
 
     s_net_url_mux = xSemaphoreCreateMutex();
@@ -315,6 +453,7 @@ void app_main(void)
     } else {
         ESP_LOGW(TAG, "orb_platform_fs_init failed; /media unavailable");
     }
+    log_mem_snapshot("after_fs");
 
     orb_live_set_lvgl_lock(orb_hal_display_lock, orb_hal_display_unlock);
 
@@ -323,10 +462,10 @@ void app_main(void)
         ESP_LOGW(TAG, "orb_net_init failed; continuing offline");
     }
     orb_hal_power_apply_wifi_ps(false);
+    log_mem_snapshot("after_net_init");
 
     mount_font_assets();
-    orb_ota_init();
-    orb_ota_set_progress_cb(on_ota_progress, NULL);
+    log_mem_snapshot("after_fonts");
 
     bool ui_ok = false;
     if (orb_hal_display_lock(UINT32_MAX)) {
@@ -334,19 +473,31 @@ void app_main(void)
             ESP_LOGE(TAG, "orb_ui_init failed");
         } else {
             ui_ok = true;
+            log_mem_snapshot("after_ui_init");
 #ifdef ORB_USE_FAKE_BACKENDS
             ESP_LOGW(TAG, "ORB_USE_FAKE_BACKENDS enabled: using fake app backends");
             orb_live_use_fake_all();
 #else
             orb_live_register_all();
-            ESP_LOGI(TAG, "Real cloud backends registered (MOSS / Meeting / Frame)");
+            ESP_LOGI(TAG, "Real cloud backends registered (MOSS=%s / Meeting / Frame, api_key=%s, moss_key_src=%s)",
+                     SVC_LIVE_DEFAULT_URL,
+                     orb_net_has_api_key() ? "present" : "missing",
+                     svc_live_has_api_key_override() ? "override" : "nvs");
 #endif
             orb_sys_boot_evaluate();
+            log_mem_snapshot("after_boot_eval");
         }
         orb_hal_display_unlock();
     } else {
         ESP_LOGE(TAG, "Failed to acquire LVGL display lock");
     }
+
+    int64_t t_ui_ms = (esp_timer_get_time() - t_boot_us) / 1000;
+    ESP_LOGI(TAG, "First UI screen ready in %lld ms from app_main", (long long)t_ui_ms);
+
+    /* Run OTA partition inspection after first UI screen is live so assets read does not delay boot */
+    orb_ota_init();
+    orb_ota_set_progress_cb(on_ota_progress, NULL);
 
     orb_net_set_status_cb(on_net_status_changed, NULL);
     orb_net_status_t net_st;
@@ -386,6 +537,8 @@ void app_main(void)
     }
 
     log_mem_snapshot("boot_after_ui");
+    heap_caps_print_heap_info(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    orb_hal_audio_set_cli_cb(on_serial_cli_cmd);
 
     /* UI timers and display refresh run inside esp_lv_adapter task; main services sleep/wake */
     while (true) {

@@ -1,10 +1,10 @@
-# Target: Waveshare ESP32-S3-Touch-AMOLED-1.75C (ESP32-S3R8, 8MB Octal PSRAM, 16MB Flash)
+# Target: Waveshare ESP32-S3-Touch-AMOLED-1.75C (ESP32-S3R8, 8MB Octal PSRAM, 32MB GD Flash)
 # Default build target; avoids falling back to esp32 on a fresh clone
 CONFIG_IDF_TARGET="esp32s3"
 
-# Flash & Custom Partition Table (16MB)
+# Flash & Custom Partition Table (32MB physical flash; partition table kept at 16MB layout for now)
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
-CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
@@ -12,15 +12,20 @@ CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 CONFIG_FREERTOS_HZ=1000
+# Give default event loop (`sys_evt`) modest extra margin alongside offloading heavy work to `orb_net_evt`
+CONFIG_ESP_SYSTEM_EVENT_TASK_STACK_SIZE=3072
 
 # 8MB Octal PSRAM (ESP32-S3R8) — keep internal SRAM for DMA, ISRs & flash-touching stacks
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_USE_MALLOC=y
-# Route >= 2 KB default mallocs (HTTP/WS 4 KB buffers, tjpgd 8 KB pool, FX structs) to PSRAM
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=2048
-CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=49152
+# Route general malloc() (LVGL widgets/styles/text, cJSON, HTTP/WS 4 KB buffers, tjpgd 8 KB pool,
+# FX structs) to 8 MB Octal PSRAM (64 KB D-Cache); DMA/ISR/RTOS/Wi-Fi/BLE call heap_caps_malloc explicitly.
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=0
+# Keep a 16 KB reserved DMA/internal pool (avoids hiding 48 KB from heap_caps_get_minimum_free_size
+# and avoids fragmenting the main DRAM block; general mallocs already route to PSRAM)
+CONFIG_SPIRAM_MALLOC_RESERVE_INTERNAL=16384
 CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM=y
@@ -124,11 +129,18 @@ CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_ESP_WIFI_STATIC_RX_BUFFER_NUM=6
 CONFIG_ESP_WIFI_DYNAMIC_RX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_STATIC_TX_BUFFER_NUM=6
 CONFIG_ESP_WIFI_DYNAMIC_TX_BUFFER_NUM=16
+CONFIG_ESP_WIFI_MGMT_SBUF_NUM=16
 CONFIG_ESP_WIFI_RX_BA_WIN=4
 CONFIG_ESP_WIFI_TX_BA_WIN=4
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 CONFIG_ESP_WIFI_ENTERPRISE_SUPPORT=n
+
+# lwIP TCP Low-Latency Streaming Buffers (fits >=100 ms 48 kHz downlink chunk = 9,600 B in 1 window)
+CONFIG_LWIP_TCP_WND_DEFAULT=16384
+CONFIG_LWIP_TCP_SND_BUF_DEFAULT=16384
+CONFIG_LWIP_TCP_RECVMBOX_SIZE=16
 
 # BLE Provisioning (NimBLE only, minimal peripheral/GATT-server profile; released after prov)
 CONFIG_BT_ENABLED=y
@@ -151,7 +163,13 @@ CONFIG_BT_NIMBLE_TRANSPORT_EVT_COUNT=16
 CONFIG_BT_NIMBLE_LOG_LEVEL_WARNING=y
 CONFIG_BT_CTRL_BLE_MAX_ACT=2
 CONFIG_BT_CTRL_BLE_SCAN=n
-CONFIG_BT_CTRL_BLE_MASTER=n
+CONFIG_BT_CTRL_DTM_ENABLE=n
+CONFIG_BT_NIMBLE_DTM_MODE_TEST=n
+CONFIG_BT_NIMBLE_50_FEATURE_SUPPORT=n
+# Note: On ESP32-S3 BLE controller, BT_CTRL_BLE_MASTER enables BLE connection
+# support (CONNECT:1) including peripheral connectable ADV (ADV_IND); disabling
+# it makes protocomm_nimble fail with HCI error 0x212 (rc=530).
+CONFIG_BT_CTRL_BLE_MASTER=y
 CONFIG_BT_NIMBLE_ANS_SERVICE=n
 CONFIG_BT_NIMBLE_BAS_SERVICE=n
 CONFIG_BT_NIMBLE_CTS_SERVICE=n
@@ -178,9 +196,13 @@ CONFIG_MBEDTLS_CERTIFICATE_BUNDLE_DEFAULT_FULL=y
 CONFIG_PM_ENABLE=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
 CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+CONFIG_FREERTOS_GENERATE_RUN_TIME_STATS=y
 CONFIG_PM_POWER_DOWN_CPU_IN_LIGHT_SLEEP=y
 # OTA App Rollback Protection (confirm new firmware valid only after boot self-test passes)
 # Note: NVS Encryption (CONFIG_NVS_ENCRYPTION / HMAC eFuse) is intentionally kept OFF by default.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 # Keep USB Serial/JTAG alive when connected to a USB host (SOF-gated; releases NO_LIGHT_SLEEP on battery/wall charger)
 CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+# Primary console on native USB-Serial/JTAG so serial CLI commands (audio_selftest, imu_diag, mem) work over USB-C
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y

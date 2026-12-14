@@ -692,16 +692,16 @@ static esp_err_t handle_api_info_get(httpd_req_t *req)
 
     char cur_path[ORB_WEB_PATH_MAX];
     snprintf(cur_path, sizeof(cur_path), "%s/current.orbm", s_web.media_dir);
-    orb_media_reader_t reader;
-    memset(&reader, 0, sizeof(reader));
-    bool has_media = (orb_media_open(&reader, cur_path, false) == ORB_MEDIA_OK);
+    orb_media_reader_t *reader = (orb_media_reader_t *)orb_net_calloc(1, sizeof(*reader));
+    bool has_media = (reader != NULL) && (orb_media_open(reader, cur_path, false) == ORB_MEDIA_OK);
 
     char ver[32] = "";
     orb_ota_get_version(ver, sizeof(ver));
 
     cJSON *root = cJSON_CreateObject();
     if (!root) {
-        if (has_media) orb_media_close(&reader);
+        if (has_media) orb_media_close(reader);
+        orb_net_free(reader);
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "OOM");
         return ESP_FAIL;
     }
@@ -718,15 +718,15 @@ static esp_err_t handle_api_info_get(httpd_req_t *req)
     if (has_media) {
         cJSON *m = cJSON_AddObjectToObject(root, "media");
         if (m) {
-            cJSON_AddNumberToObject(m, "version", reader.header.version);
-            cJSON_AddNumberToObject(m, "frames", reader.header.frame_count);
-            cJSON_AddNumberToObject(m, "width", reader.header.width);
-            cJSON_AddNumberToObject(m, "height", reader.header.height);
-            cJSON_AddNumberToObject(m, "fps", reader.header.fps_x100 / 100.0);
-            cJSON_AddNumberToObject(m, "file_size", (double)reader.file_size);
+            cJSON_AddNumberToObject(m, "version", reader->header.version);
+            cJSON_AddNumberToObject(m, "frames", reader->header.frame_count);
+            cJSON_AddNumberToObject(m, "width", reader->header.width);
+            cJSON_AddNumberToObject(m, "height", reader->header.height);
+            cJSON_AddNumberToObject(m, "fps", reader->header.fps_x100 / 100.0);
+            cJSON_AddNumberToObject(m, "file_size", (double)reader->file_size);
             char *meta_buf = (char *)orb_net_malloc(4096);
             if (meta_buf) {
-                size_t mlen = orb_media_format_meta_json(&reader.meta, meta_buf, 4096);
+                size_t mlen = orb_media_format_meta_json(&reader->meta, meta_buf, 4096);
                 if (mlen > 0) {
                     cJSON *parsed_meta = cJSON_Parse(meta_buf);
                     if (parsed_meta) cJSON_AddItemToObject(m, "meta", parsed_meta);
@@ -734,10 +734,11 @@ static esp_err_t handle_api_info_get(httpd_req_t *req)
                 orb_net_free(meta_buf);
             }
         }
-        orb_media_close(&reader);
+        orb_media_close(reader);
     } else {
         cJSON_AddNullToObject(root, "media");
     }
+    orb_net_free(reader);
 
     return send_json_obj(req, NULL, root, false);
 }
@@ -1642,9 +1643,8 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     orb_reset_writer_leave();
     writer_entered = false;
 
-    orb_media_reader_t summary;
-    memset(&summary, 0, sizeof(summary));
-    bool has_summary = (orb_media_open(&summary, current_path, false) == ORB_MEDIA_OK);
+    orb_media_reader_t *summary = (orb_media_reader_t *)orb_net_calloc(1, sizeof(*summary));
+    bool has_summary = (summary != NULL) && (orb_media_open(summary, current_path, false) == ORB_MEDIA_OK);
 
     if (s_web.updated_cb) {
         s_web.updated_cb(s_web.updated_ctx);
@@ -1653,14 +1653,15 @@ static esp_err_t handle_api_media_post(httpd_req_t *req)
     cJSON *ok = cJSON_CreateObject();
     if (ok) {
         cJSON_AddBoolToObject(ok, "ok", true);
-        cJSON_AddNumberToObject(ok, "file_size", (double)(has_summary ? summary.file_size : total_len));
-        cJSON_AddNumberToObject(ok, "frames", has_summary ? summary.header.frame_count : 1);
-        cJSON_AddNumberToObject(ok, "fps", has_summary ? (summary.header.fps_x100 / 100.0) : 0.0);
+        cJSON_AddNumberToObject(ok, "file_size", (double)(has_summary ? summary->file_size : total_len));
+        cJSON_AddNumberToObject(ok, "frames", has_summary ? summary->header.frame_count : 1);
+        cJSON_AddNumberToObject(ok, "fps", has_summary ? (summary->header.fps_x100 / 100.0) : 0.0);
         ret = send_json_obj(req, NULL, ok, false);
     } else {
         ret = httpd_resp_sendstr(req, "{\"ok\":true}");
     }
-    if (has_summary) orb_media_close(&summary);
+    if (has_summary) orb_media_close(summary);
+    orb_net_free(summary);
 
 cleanup:
     if (fp) {
@@ -1760,9 +1761,34 @@ static esp_err_t handle_notes_get(httpd_req_t *req)
 
 /* ---- Public API ---- */
 
+static portMUX_TYPE      s_web_life_spin = portMUX_INITIALIZER_UNLOCKED;
+static StaticSemaphore_t s_web_life_buf;
+static SemaphoreHandle_t s_web_life_mu = NULL;
+
+static void lock_web_lifecycle(void)
+{
+    portENTER_CRITICAL(&s_web_life_spin);
+    if (!s_web_life_mu) {
+        s_web_life_mu = xSemaphoreCreateMutexStatic(&s_web_life_buf);
+    }
+    portEXIT_CRITICAL(&s_web_life_spin);
+    if (s_web_life_mu) {
+        xSemaphoreTake(s_web_life_mu, portMAX_DELAY);
+    }
+}
+
+static void unlock_web_lifecycle(void)
+{
+    if (s_web_life_mu) {
+        xSemaphoreGive(s_web_life_mu);
+    }
+}
+
 esp_err_t orb_web_start(const orb_web_config_t *cfg)
 {
+    lock_web_lifecycle();
     if (s_web.server != NULL) {
+        unlock_web_lifecycle();
         return ESP_OK;
     }
 
@@ -1791,6 +1817,7 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     if (!s_web.token_mux)  s_web.token_mux  = xSemaphoreCreateMutex();
     if (!s_web.upload_mux) s_web.upload_mux = xSemaphoreCreateMutex();
     if (!s_web.token_mux || !s_web.upload_mux) {
+        unlock_web_lifecycle();
         return ESP_ERR_NO_MEM;
     }
 
@@ -1798,12 +1825,14 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     generate_token_locked(s_web.token, sizeof(s_web.token));
     s_web.reboot_token[0] = '\0';
 
+#define ORB_WEB_HTTPD_STACK_BYTES   10240U  /* Internal SRAM stack: Flash/FATFS/NVS + TLS GET /v1/models */
+
     httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
     hcfg.server_port       = s_web.cfg.port;
     hcfg.uri_match_fn      = httpd_uri_match_wildcard;
     hcfg.core_id           = 0;
     hcfg.task_priority     = 4;
-    hcfg.stack_size        = 10240; /* Internal SRAM stack: Flash/FATFS/NVS + TLS GET /v1/models */
+    hcfg.stack_size        = ORB_WEB_HTTPD_STACK_BYTES;
     hcfg.max_uri_handlers  = 16;
     hcfg.recv_wait_timeout = 1;     /* Short per-recv timeout so factory reset quiesces within <=1s */
     hcfg.send_wait_timeout = 10;
@@ -1811,6 +1840,7 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
     esp_err_t err = httpd_start(&s_web.server, &hcfg);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "httpd_start failed: %s", esp_err_to_name(err));
+        unlock_web_lifecycle();
         return err;
     }
 
@@ -1835,14 +1865,20 @@ esp_err_t orb_web_start(const orb_web_config_t *cfg)
 
     ESP_LOGI(TAG, "orb_web started on port %u (lan_only=%d, one_time_token=%d)",
              (unsigned)s_web.cfg.port, (int)s_web.cfg.lan_only, (int)s_web.cfg.one_time_token);
+    unlock_web_lifecycle();
     return ESP_OK;
 }
 
 esp_err_t orb_web_stop(void)
 {
-    if (!s_web.server) return ESP_OK;
+    lock_web_lifecycle();
+    if (!s_web.server) {
+        unlock_web_lifecycle();
+        return ESP_OK;
+    }
     esp_err_t err = httpd_stop(s_web.server);
     s_web.server = NULL;
+    unlock_web_lifecycle();
     return err;
 }
 

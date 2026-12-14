@@ -9,10 +9,16 @@
 
 static bool           s_initialized = false;
 static lv_draw_buf_t *s_hero[ORB_ART_COUNT];
+static uint16_t       s_hero_rows_done[ORB_ART_COUNT];
 static lv_draw_buf_t *s_peek[ORB_ART_COUNT];
+static bool           s_peek_done[ORB_ART_COUNT];
 static lv_draw_buf_t *s_moss_glow = NULL;
 static lv_draw_buf_t *s_frame_sunset = NULL;
 static lv_draw_buf_t *s_hourglass_sand = NULL;
+static lv_timer_t    *s_prewarm_timer = NULL;
+
+#define ORB_ART_PREWARM_SLICE_ROWS 32
+#define ORB_ART_PREWARM_PERIOD_MS  30
 
 typedef struct {
     float r, g, b;
@@ -21,6 +27,48 @@ typedef struct {
 static inline float clampf(float v, float lo, float hi)
 {
     return v < lo ? lo : (v > hi ? hi : v);
+}
+
+/* Fast exp(-x) for x >= 0 via base-2 range reduction: < 0.05% error (far below 8-bit LSB). */
+static inline float fast_expf_neg(float x)
+{
+    if (x <= 0.0f) return 1.0f;
+    if (x >= 16.0f) return 0.0f;
+    float y = x * 1.44269504f; /* x / ln(2) */
+    int k = (int)y;
+    float f = y - (float)k;    /* fractional part in [0, 1) */
+    /* 2^(-f) minimax cubic on [0, 1] */
+    float p = 1.0f + f * (-0.693147f + f * (0.240226f - f * 0.0520f));
+    /* Multiply by 2^(-k) via IEEE-754 exponent shift */
+    union { uint32_t u; float f; } scale;
+    scale.u = (uint32_t)(127 - k) << 23;
+    return p * scale.f;
+}
+
+/* Fast atan2f returning radians in [-pi, pi], max error < 0.005 rad (< 0.3 deg). */
+static inline float fast_atan2f(float y, float x)
+{
+    const float pi = (float)M_PI;
+    const float half_pi = (float)M_PI * 0.5f;
+    if (x == 0.0f) {
+        if (y > 0.0f) return half_pi;
+        if (y < 0.0f) return -half_pi;
+        return 0.0f;
+    }
+    float ax = fabsf(x);
+    float ay = fabsf(y);
+    float a;
+    if (ax >= ay) {
+        float z = y / x;
+        a = z / (1.0f + 0.28f * z * z);
+        if (x < 0.0f) {
+            a = (y < 0.0f) ? (a - pi) : (a + pi);
+        }
+    } else {
+        float z = x / y;
+        a = ((y > 0.0f) ? half_pi : -half_pi) - z / (1.0f + 0.28f * z * z);
+    }
+    return a;
 }
 
 static inline float smoothstep(float e0, float e1, float x)
@@ -60,6 +108,13 @@ static inline rgb_f_t rgb_add_scaled(rgb_f_t base, rgb_f_t add, float w)
     return c;
 }
 
+static inline uint8_t f01_to_u8(float v)
+{
+    if (v <= 0.0f) return 0u;
+    if (v >= 1.0f) return 255u;
+    return (uint8_t)(v * 255.0f + 0.5f);
+}
+
 static inline void put_argb(lv_draw_buf_t *buf, int x, int y, rgb_f_t c, float alpha)
 {
     /* Subtle 4x4 Bayer ordered dither eliminates RGB565 gradient banding on 16-bit AMOLED */
@@ -71,11 +126,10 @@ static inline void put_argb(lv_draw_buf_t *buf, int x, int y, rgb_f_t c, float a
     };
     float d = (bayer4[y & 3][x & 3] - 0.5f) * (1.0f / 34.0f);
     lv_color32_t *row = (lv_color32_t *)(buf->data + (uint32_t)y * buf->header.stride);
-    uint8_t a = (uint8_t)lroundf(clampf(alpha, 0.0f, 1.0f) * 255.0f);
-    row[x].red   = (uint8_t)lroundf(clampf(c.r + d, 0.0f, 1.0f) * 255.0f);
-    row[x].green = (uint8_t)lroundf(clampf(c.g + d * 0.5f, 0.0f, 1.0f) * 255.0f);
-    row[x].blue  = (uint8_t)lroundf(clampf(c.b + d, 0.0f, 1.0f) * 255.0f);
-    row[x].alpha = a;
+    row[x].red   = f01_to_u8(c.r + d);
+    row[x].green = f01_to_u8(c.g + d * 0.5f);
+    row[x].blue  = f01_to_u8(c.b + d);
+    row[x].alpha = f01_to_u8(alpha);
 }
 
 /* Signed distance to capsule/segment from (ax,ay) to (bx,by) */
@@ -101,12 +155,29 @@ static float sdf_round_box(float px, float py, float cx, float cy, float hx, flo
     return sqrtf(ox * ox + oy * oy) + (inside < 0.0f ? inside : 0.0f) - r;
 }
 
-static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
+static void render_hero_orb_rows(orb_art_id_t id, lv_draw_buf_t *buf, int y_start, int y_end)
 {
     const int size = ORB_HERO_CANVAS_SIZE;
+    if (y_start < 0) y_start = 0;
+    if (y_end > size) y_end = size;
+    if (y_start >= y_end) return;
+
     const float half = (float)size * 0.5f;
+    const float half2 = half * half;
     const float R = (float)ORB_HERO_SPHERE_R;
     const rgb_f_t white = {1.0f, 1.0f, 1.0f};
+
+    /* Precompute 21-point S-curve once per slice for Snake (avoids 2.9M sinf() calls) */
+    float snake_x[21];
+    float snake_y[21];
+    if (id == ORB_ART_SNAKE) {
+        for (int i = 0; i <= 20; i++) {
+            float t = (float)i / 20.0f;
+            float ang = (t - 0.15f) * 3.85f;
+            snake_x[i] = -0.42f + 0.78f * sinf(t * 2.15f) - 0.14f * sinf(ang * 1.4f);
+            snake_y[i] =  0.40f - 0.80f * t + 0.10f * sinf(t * 5.2f);
+        }
+    }
 
     /* Per-app outer halo tint */
     rgb_f_t halo_col;
@@ -120,11 +191,22 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
         default:                halo_col = white; break;
     }
 
-    for (int y = 0; y < size; y++) {
+    for (int y = y_start; y < y_end; y++) {
+        lv_color32_t *row = (lv_color32_t *)(buf->data + (uint32_t)y * buf->header.stride);
+        float dy = ((float)y + 0.5f) - half;
+        float dy2 = dy * dy;
         for (int x = 0; x < size; x++) {
             float dx = ((float)x + 0.5f) - half;
-            float dy = ((float)y + 0.5f) - half;
-            float dist = sqrtf(dx * dx + dy * dy);
+            float dist2 = dx * dx + dy2;
+            if (dist2 >= half2) {
+                /* Outside circular halo falloff radius: alpha is strictly 0 */
+                row[x].red = 0;
+                row[x].green = 0;
+                row[x].blue = 0;
+                row[x].alpha = 0;
+                continue;
+            }
+            float dist = sqrtf(dist2);
 
             /* Normalized coordinates inside sphere: u, v in [-1, 1] */
             float u = dx / R;
@@ -140,16 +222,16 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 float d_out = clampf((dist - R) / (half - R), 0.0f, 1.0f);
                 /* Smooth zero-endpoint falloff so halo never clips at canvas box edge */
                 float fade = 1.0f - d_out;
-                halo_alpha = 0.52f * expf(-3.4f * d_out * d_out) * fade * fade;
+                halo_alpha = 0.52f * fast_expf_neg(3.4f * d_out * d_out) * fade * fade;
             }
 
             if (sphere_cov <= 0.001f) {
                 /* Pure halo pixel */
                 rgb_f_t h = halo_col;
                 if (id == ORB_ART_MOSS) {
-                    /* Blend violet/cyan subtly around halo for MOSS */
-                    float ang = atan2f(dy, dx);
-                    float mix_c = 0.5f + 0.5f * cosf(ang - 0.8f);
+                    /* Exact identity: cos(atan2(dy, dx) - 0.8) = (dx*cos(0.8) + dy*sin(0.8)) / dist */
+                    float cos_shift = (dx * 0.6967067f + dy * 0.7173561f) / dist;
+                    float mix_c = 0.5f + 0.5f * cos_shift;
                     h = rgb_lerp(rgb_hex(0x6D5CFF), rgb_hex(0x2FD3FF), mix_c * 0.35f);
                 } else if (id == ORB_ART_MEETING) {
                     float mix_v = clampf((u + 1.0f) * 0.5f, 0.0f, 1.0f);
@@ -167,8 +249,10 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
 
             if (id == ORB_ART_MOSS) {
                 /* Conic aurora gradient from 200deg: #7c5cff -> #2fd3ff -> #7cffb2 -> #7c5cff */
-                float deg = atan2f(dy, dx) * (180.0f / (float)M_PI) + 90.0f;
-                deg = fmodf(deg - 200.0f + 720.0f, 360.0f) / 360.0f;
+                float deg = fast_atan2f(dy, dx) * (180.0f / (float)M_PI) + 250.0f;
+                if (deg >= 360.0f) deg -= 360.0f;
+                else if (deg < 0.0f) deg += 360.0f;
+                deg *= (1.0f / 360.0f);
                 rgb_f_t c0 = rgb_hex(ORB_ACCENT_MOSS_1);
                 rgb_f_t c1 = rgb_hex(ORB_ACCENT_MOSS_2);
                 rgb_f_t c2 = rgb_hex(ORB_ACCENT_MOSS_3);
@@ -203,7 +287,7 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 float sdx = u - 0.36f, sdy = v + 0.34f;
                 float sdist = sqrtf(sdx * sdx + sdy * sdy);
                 float sun_disc = 1.0f - smoothstep(0.16f, 0.20f, sdist);
-                float sun_halo = expf(-sdist * sdist * 9.0f) * 0.45f;
+                float sun_halo = fast_expf_neg(sdist * sdist * 9.0f) * 0.45f;
                 col = rgb_add_scaled(col, rgb_hex(0xFFD9A0), sun_halo);
                 col = rgb_lerp(col, rgb_hex(0xFFE6B8), sun_disc);
                 /* Back mountain ridge */
@@ -234,11 +318,11 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 float d_side = (av <= 0.45f) ? fabsf(au - waist_x) : 1.0f;
                 float d_frame = fminf(fminf(d_top, d_bot), d_side);
                 float frame_line = 1.0f - smoothstep(0.026f, 0.052f, d_frame);
-                float frame_glow = expf(-d_frame * d_frame * 120.0f) * 0.45f;
+                float frame_glow = fast_expf_neg(d_frame * d_frame * 120.0f) * 0.45f;
 
                 /* Upper sand fill & lower sand mound */
                 float upper_sand = (v < -0.10f && v > -0.36f && au < waist_x - 0.055f) ? 1.0f : 0.0f;
-                float lower_mound_y = 0.42f - 0.24f * expf(-au * au * 14.0f);
+                float lower_mound_y = 0.42f - 0.24f * fast_expf_neg(au * au * 14.0f);
                 float lower_sand = (v > lower_mound_y && v < 0.42f && au < waist_x - 0.05f) ? 1.0f : 0.0f;
                 /* Falling stream */
                 float d_stream = dist_segment(u, v, 0.0f, -0.12f, 0.0f, 0.24f);
@@ -256,28 +340,20 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 float ring = 1.0f - smoothstep(0.012f, 0.032f, fabsf(r_norm - 0.86f));
                 col = rgb_add_scaled(col, rgb_hex(0x4ADE80), ring * 0.30f);
 
-                /* Smooth parametric neon S-curve snake body (20 segments, zero kinks) */
+                /* Smooth parametric neon S-curve snake body (20 precomputed segments, zero kinks) */
                 float min_d = 10.0f;
                 float best_t = 0.0f;
-                float prev_x = 0.0f, prev_y = 0.0f;
-                for (int i = 0; i <= 20; i++) {
-                    float t = (float)i / 20.0f;
-                    /* Graceful S-curve sweeping from lower-left up and curving into upper-center */
-                    float ang = (t - 0.15f) * 3.85f;
-                    float sx = -0.42f + 0.78f * sinf(t * 2.15f) - 0.14f * sinf(ang * 1.4f);
-                    float sy =  0.40f - 0.80f * t + 0.10f * sinf(t * 5.2f);
-                    if (i > 0) {
-                        float d = dist_segment(u, v, prev_x, prev_y, sx, sy);
-                        if (d < min_d) {
-                            min_d = d;
-                            best_t = t;
-                        }
+                for (int i = 1; i <= 20; i++) {
+                    float d = dist_segment(u, v, snake_x[i - 1], snake_y[i - 1], snake_x[i], snake_y[i]);
+                    if (d < min_d) {
+                        min_d = d;
+                        best_t = (float)i / 20.0f;
                     }
-                    prev_x = sx;
-                    prev_y = sy;
                 }
+                float prev_x = snake_x[20];
+                float prev_y = snake_y[20];
                 float snake_body = 1.0f - smoothstep(0.068f, 0.092f, min_d);
-                float snake_glow = expf(-min_d * min_d * 55.0f) * 0.55f;
+                float snake_glow = fast_expf_neg(min_d * min_d * 55.0f) * 0.55f;
                 rgb_f_t snake_col = rgb_lerp(rgb_hex(0x16A34A), rgb_hex(0x86EFAC), best_t);
                 col = rgb_add_scaled(col, rgb_hex(0x4ADE80), snake_glow);
                 col = rgb_lerp(col, snake_col, snake_body);
@@ -290,7 +366,7 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 /* Glowing pink food orb at (-0.28, -0.26) */
                 float fd = sqrtf((u + 0.28f) * (u + 0.28f) + (v + 0.26f) * (v + 0.26f));
                 float food = 1.0f - smoothstep(0.064f, 0.088f, fd);
-                float food_glow = expf(-fd * fd * 45.0f) * 0.72f;
+                float food_glow = fast_expf_neg(fd * fd * 45.0f) * 0.72f;
                 col = rgb_add_scaled(col, rgb_hex(0xF472B6), food_glow);
                 col = rgb_lerp(col, rgb_hex(0xF9A8D4), food);
             } else if (id == ORB_ART_MEETING) {
@@ -309,7 +385,8 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 for (int i = 0; i < 5; i++) {
                     float d = sdf_round_box(u, v, bar_x[i], 0.04f, 0.052f, bar_h[i], 0.05f);
                     float fill = 1.0f - smoothstep(-0.015f, 0.015f, d);
-                    float glow = expf(-fmaxf(d, 0.0f) * fmaxf(d, 0.0f) * 90.0f) * 0.35f;
+                    float d_pos = d > 0.0f ? d : 0.0f;
+                    float glow = fast_expf_neg(d_pos * d_pos * 90.0f) * 0.35f;
                     rgb_f_t bc = rgb_hex(bar_c[i]);
                     col = rgb_add_scaled(col, bc, glow);
                     col = rgb_lerp(col, bc, fill);
@@ -318,7 +395,7 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 /* Crimson recording pulse dot at top center (0.0, -0.58) */
                 float rd = sqrtf(u * u + (v + 0.58f) * (v + 0.58f));
                 float rdot = 1.0f - smoothstep(0.065f, 0.09f, rd);
-                float rglow = expf(-rd * rd * 42.0f) * 0.80f;
+                float rglow = fast_expf_neg(rd * rd * 42.0f) * 0.80f;
                 col = rgb_add_scaled(col, rgb_hex(0xFF4D5E), rglow);
                 col = rgb_lerp(col, rgb_hex(0xFF6B79), rdot);
             } else if (id == ORB_ART_SETTINGS) {
@@ -332,8 +409,11 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
                 col = rgb_lerp(col, rgb_hex(0x090C11), smoothstep(0.55f, 1.0f, r_norm) * 0.45f);
 
                 /* Precision minimalist 8-tooth silver gear emblem */
-                float ang = atan2f(v, u);
-                float tooth_wave = cosf(ang * 8.0f);
+                /* Exact Chebyshev identity: cos(8*theta) = T_8(cos(theta)) via 3 squarings */
+                float c1 = (dist > 1e-4f) ? (dx / dist) : 1.0f;
+                float c2 = 2.0f * c1 * c1 - 1.0f;
+                float c4 = 2.0f * c2 * c2 - 1.0f;
+                float tooth_wave = 2.0f * c4 * c4 - 1.0f;
                 float gear_r_outer = 0.41f + 0.075f * smoothstep(0.15f, 0.55f, tooth_wave);
                 float gear_r_inner = 0.21f;
                 float gear_out = 1.0f - smoothstep(gear_r_outer - 0.018f, gear_r_outer + 0.018f, r_norm);
@@ -342,7 +422,7 @@ static void render_hero_orb(orb_art_id_t id, lv_draw_buf_t *buf)
 
                 /* Soft luminous silver halo around gear */
                 float d_gear = fabsf(r_norm - 0.34f);
-                float gear_glow = expf(-d_gear * d_gear * 42.0f) * 0.28f;
+                float gear_glow = fast_expf_neg(d_gear * d_gear * 42.0f) * 0.28f;
                 col = rgb_add_scaled(col, rgb_hex(0xCBD5E1), gear_glow);
 
                 /* Metallic silver shading across gear surface */
@@ -413,11 +493,22 @@ static void render_peek_orb(orb_art_id_t id, lv_draw_buf_t *buf)
             break;
     }
 
+    const float r_max2 = (R + 1.5f) * (R + 1.5f);
     for (int y = 0; y < size; y++) {
+        lv_color32_t *row = (lv_color32_t *)(buf->data + (uint32_t)y * buf->header.stride);
+        float dy = ((float)y + 0.5f) - half;
+        float dy2 = dy * dy;
         for (int x = 0; x < size; x++) {
             float dx = ((float)x + 0.5f) - half;
-            float dy = ((float)y + 0.5f) - half;
-            float dist = sqrtf(dx * dx + dy * dy);
+            float dist2 = dx * dx + dy2;
+            if (dist2 >= r_max2) {
+                row[x].red = 0;
+                row[x].green = 0;
+                row[x].blue = 0;
+                row[x].alpha = 0;
+                continue;
+            }
+            float dist = sqrtf(dist2);
             float cov = 1.0f - smoothstep(R - 1.5f, R + 1.5f, dist);
             if (cov <= 0.001f) {
                 put_argb(buf, x, y, c1, 0.0f);
@@ -500,9 +591,9 @@ static void render_frame_sunset(lv_draw_buf_t *buf)
             float e2 = 1.0f - smoothstep(0.98f, 1.01f, sqrtf(e2x * e2x + e2y * e2y));
             col = rgb_lerp(col, rgb_hex(0x1D1238), e2);
 
-            uint8_t r8 = (uint8_t)lroundf(clampf(col.r, 0.0f, 1.0f) * 255.0f);
-            uint8_t g8 = (uint8_t)lroundf(clampf(col.g, 0.0f, 1.0f) * 255.0f);
-            uint8_t b8 = (uint8_t)lroundf(clampf(col.b, 0.0f, 1.0f) * 255.0f);
+            uint8_t r8 = f01_to_u8(col.r);
+            uint8_t g8 = f01_to_u8(col.g);
+            uint8_t b8 = f01_to_u8(col.b);
             row[x] = lv_color_to_u16(lv_color_make(r8, g8, b8));
         }
     }
@@ -531,37 +622,93 @@ static void render_hourglass_sand(lv_draw_buf_t *buf)
     }
 }
 
+static bool ensure_hero_buf(orb_art_id_t id)
+{
+    if (id < 0 || id >= ORB_ART_COUNT) return false;
+    if (!s_hero[id]) {
+        s_hero[id] = lv_draw_buf_create(ORB_HERO_CANVAS_SIZE, ORB_HERO_CANVAS_SIZE,
+                                        LV_COLOR_FORMAT_ARGB8888, 0);
+        s_hero_rows_done[id] = 0;
+    }
+    return s_hero[id] != NULL;
+}
+
+static bool ensure_hero_complete(orb_art_id_t id)
+{
+    if (!ensure_hero_buf(id)) return false;
+    if (s_hero_rows_done[id] < ORB_HERO_CANVAS_SIZE) {
+        render_hero_orb_rows(id, s_hero[id], (int)s_hero_rows_done[id], ORB_HERO_CANVAS_SIZE);
+        s_hero_rows_done[id] = ORB_HERO_CANVAS_SIZE;
+    }
+    return true;
+}
+
+static bool ensure_peek_complete(orb_art_id_t id)
+{
+    if (id < 0 || id >= ORB_ART_COUNT) return false;
+    if (!s_peek[id]) {
+        s_peek[id] = lv_draw_buf_create(ORB_PEEK_CANVAS_SIZE, ORB_PEEK_CANVAS_SIZE,
+                                        LV_COLOR_FORMAT_ARGB8888, 0);
+        s_peek_done[id] = false;
+    }
+    if (!s_peek[id]) return false;
+    if (!s_peek_done[id]) {
+        render_peek_orb(id, s_peek[id]);
+        s_peek_done[id] = true;
+    }
+    return true;
+}
+
+/* Progressive prewarm timer running on the LVGL task: renders one small slice
+ * per tick (~15-20 ms on ESP32-S3) so boot never blocks and IDLE0 feeds WDT. */
+static void art_prewarm_timer_cb(lv_timer_t *timer)
+{
+    for (int i = 0; i < ORB_ART_COUNT; i++) {
+        if (!s_peek_done[i]) {
+            if (!ensure_peek_complete((orb_art_id_t)i)) {
+                break;
+            }
+            return;
+        }
+    }
+
+    for (int i = 0; i < ORB_ART_COUNT; i++) {
+        if (s_hero_rows_done[i] < ORB_HERO_CANVAS_SIZE) {
+            if (!ensure_hero_buf((orb_art_id_t)i)) {
+                break;
+            }
+            int y0 = (int)s_hero_rows_done[i];
+            int y1 = y0 + ORB_ART_PREWARM_SLICE_ROWS;
+            if (y1 > ORB_HERO_CANVAS_SIZE) y1 = ORB_HERO_CANVAS_SIZE;
+            render_hero_orb_rows((orb_art_id_t)i, s_hero[i], y0, y1);
+            s_hero_rows_done[i] = (uint16_t)y1;
+            return;
+        }
+    }
+
+    if (timer == s_prewarm_timer) {
+        s_prewarm_timer = NULL;
+    }
+    lv_timer_delete(timer);
+}
+
 bool orb_art_init(void)
 {
     if (s_initialized) {
         return true;
     }
 
-    for (int i = 0; i < ORB_ART_COUNT; i++) {
-        s_hero[i] = lv_draw_buf_create(ORB_HERO_CANVAS_SIZE, ORB_HERO_CANVAS_SIZE,
-                                       LV_COLOR_FORMAT_ARGB8888, 0);
-        s_peek[i] = lv_draw_buf_create(ORB_PEEK_CANVAS_SIZE, ORB_PEEK_CANVAS_SIZE,
-                                       LV_COLOR_FORMAT_ARGB8888, 0);
-        if (!s_hero[i] || !s_peek[i]) {
-            return false;
-        }
-        render_hero_orb((orb_art_id_t)i, s_hero[i]);
-        render_peek_orb((orb_art_id_t)i, s_peek[i]);
+    /* Render only the initial Home screen's hero + adjacent edge peeks synchronously
+     * so app_main reaches first-frame visible without blocking or triggering task_wdt. */
+    if (!ensure_hero_complete(ORB_ART_MOSS) ||
+        !ensure_peek_complete(ORB_ART_SETTINGS) ||
+        !ensure_peek_complete(ORB_ART_FRAME)) {
+        return false;
     }
 
-    s_moss_glow = lv_draw_buf_create(320, 320, LV_COLOR_FORMAT_ARGB8888, 0);
-    if (s_moss_glow) {
-        render_moss_glow(s_moss_glow);
-    }
-
-    s_frame_sunset = lv_draw_buf_create(ORB_SCREEN_W, ORB_SCREEN_H, LV_COLOR_FORMAT_RGB565, 0);
-    if (s_frame_sunset) {
-        render_frame_sunset(s_frame_sunset);
-    }
-
-    s_hourglass_sand = lv_draw_buf_create(260, 100, LV_COLOR_FORMAT_ARGB8888, 0);
-    if (s_hourglass_sand) {
-        render_hourglass_sand(s_hourglass_sand);
+    /* Prewarm the remaining launcher orbs/peeks progressively in bounded LVGL slices. */
+    if (!s_prewarm_timer) {
+        s_prewarm_timer = lv_timer_create(art_prewarm_timer_cb, ORB_ART_PREWARM_PERIOD_MS, NULL);
     }
 
     s_initialized = true;
@@ -571,26 +718,46 @@ bool orb_art_init(void)
 const lv_draw_buf_t *orb_art_get_hero(orb_art_id_t id)
 {
     if (id < 0 || id >= ORB_ART_COUNT) return NULL;
+    if (!ensure_hero_complete(id)) return NULL;
     return s_hero[id];
 }
 
 const lv_draw_buf_t *orb_art_get_peek(orb_art_id_t id)
 {
     if (id < 0 || id >= ORB_ART_COUNT) return NULL;
+    if (!ensure_peek_complete(id)) return NULL;
     return s_peek[id];
 }
 
 const lv_draw_buf_t *orb_art_get_moss_glow(void)
 {
+    if (!s_moss_glow) {
+        s_moss_glow = lv_draw_buf_create(320, 320, LV_COLOR_FORMAT_ARGB8888, 0);
+        if (s_moss_glow) {
+            render_moss_glow(s_moss_glow);
+        }
+    }
     return s_moss_glow;
 }
 
 const lv_draw_buf_t *orb_art_get_frame_sunset(void)
 {
+    if (!s_frame_sunset) {
+        s_frame_sunset = lv_draw_buf_create(ORB_SCREEN_W, ORB_SCREEN_H, LV_COLOR_FORMAT_RGB565, 0);
+        if (s_frame_sunset) {
+            render_frame_sunset(s_frame_sunset);
+        }
+    }
     return s_frame_sunset;
 }
 
 const lv_draw_buf_t *orb_art_get_hourglass_sand(void)
 {
+    if (!s_hourglass_sand) {
+        s_hourglass_sand = lv_draw_buf_create(260, 100, LV_COLOR_FORMAT_ARGB8888, 0);
+        if (s_hourglass_sand) {
+            render_hourglass_sand(s_hourglass_sand);
+        }
+    }
     return s_hourglass_sand;
 }

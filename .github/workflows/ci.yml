@@ -290,7 +290,7 @@ jobs:
           from pathlib import Path
 
           expected_counts = {
-              "frame_capture": 23,
+              "frame_capture": 12,
               "meeting_capture": 6,
               "moss_ticker_capture": 14,
               "p1_capture": 14,
@@ -304,7 +304,6 @@ jobs:
           # Intentional same-frame dual-name aliases or animation frames
           alias_shots = {
               ("p1_capture", "02_home_1_frame.png"),
-              ("frame_capture", "01_view_fx_default.png"),
               ("p1_moss_capture", "02_emo_happy.png"),
           }
 

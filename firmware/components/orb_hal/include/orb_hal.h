@@ -52,6 +52,8 @@ void      orb_hal_display_touch_notify(void);
 /* ---- IMU (QMI8658 over shared BSP I2C) ---- */
 esp_err_t orb_hal_imu_init(void);
 bool      orb_hal_imu_read(orb_imu_data_t *out);
+void      orb_hal_imu_set_diag(bool enable);
+bool      orb_hal_imu_is_diag(void);
 esp_err_t orb_hal_imu_set_low_power_wom(bool enable);
 bool      orb_hal_imu_clear_wom_status(void);
 esp_err_t orb_hal_imu_power_down(void);
@@ -77,6 +79,10 @@ esp_err_t orb_hal_audio_init(void);
 esp_err_t orb_hal_audio_play_tone(uint32_t freq_hz, uint32_t duration_ms);
 esp_err_t orb_hal_audio_read_mic(void *dst, size_t bytes, size_t *bytes_read);
 void      orb_hal_audio_force_pa_off(void);
+
+/* Optional serial CLI handler for non-audio bring-up commands (e.g. "mem", "tls_probe") */
+typedef void (*orb_hal_cli_cb_t)(const char *line);
+void      orb_hal_audio_set_cli_cb(orb_hal_cli_cb_t cb);
 
 #ifdef __cplusplus
 }

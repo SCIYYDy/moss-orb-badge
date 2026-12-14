@@ -22,7 +22,7 @@ typedef struct {
     orb_imu_data_t raw;
     float          tilt_x;    /**< Clamped [-1.0, +1.0], +1 = tilted right */
     float          tilt_y;    /**< Clamped [-1.0, +1.0], +1 = tilted down */
-    bool           face_down; /**< True when az < -0.55g */
+    bool           face_down; /**< Hysteresis: enter az < -0.70g (>=350ms), exit az > -0.25g (>=200ms) */
     bool           shaken;    /**< One-frame pulse on shake detection */
     bool           flipped;   /**< One-frame pulse on face-up <-> face-down flip */
 } orb_imu_state_t;
@@ -72,6 +72,13 @@ void orb_app_set_back_gesture_enabled(bool enabled);
 
 /** Query whether the global right-swipe back gesture is currently enabled. */
 bool orb_app_is_back_gesture_enabled(void);
+
+/** Diagnostic toggle to enable/disable 60 Hz IMU polling in the LVGL tick (A/B stutter test). */
+void orb_ui_set_imu_poll_enabled(bool enabled);
+
+/** Query IMU polling state and execution latency stats in microseconds. */
+void orb_ui_get_imu_poll_stats(bool *enabled, uint32_t *calls, uint32_t *avg_us,
+                               uint32_t *max_us, bool reset);
 
 #ifdef __cplusplus
 }
