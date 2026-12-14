@@ -69,55 +69,6 @@ const orb_frame_preset_info_t *orb_frame_preset_get(int index)
     return &s_presets[index];
 }
 
-void orb_frame_preset_apply_fx(int index, orb_media_fx_t *fx)
-{
-    if (!fx) return;
-    orb_media_fx_defaults(fx);
-
-    /* Presets only customize particle species/color/direction; all motion, sheen,
-     * fog, wind, and ribbon parameters remain at the finalized global defaults. */
-    switch (index) {
-        case ORB_FRAME_PRESET_XIANXIA:
-            fx->particles.type      = ORB_FX_PARTICLE_DUST;
-            fx->particles.color_rgb = 0xFFD470u;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_CYBER:
-            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
-            fx->particles.color_rgb = 0x00F5FFu;
-            fx->particles.dir       = ORB_FX_DIR_DOWN;
-            break;
-
-        case ORB_FRAME_PRESET_FAIRYTALE:
-            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
-            fx->particles.color_rgb = 0xFFB7F0u;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_COSMOS:
-            fx->particles.type      = ORB_FX_PARTICLE_STAR;
-            fx->particles.color_rgb = 0x7CE8FFu;
-            fx->particles.dir       = ORB_FX_DIR_DRIFT;
-            break;
-
-        case ORB_FRAME_PRESET_DARK_EPIC:
-            fx->particles.type      = ORB_FX_PARTICLE_EMBER;
-            fx->particles.color_rgb = 0xFF5A1Fu;
-            fx->particles.dir       = ORB_FX_DIR_UP;
-            break;
-
-        case ORB_FRAME_PRESET_ANIME:
-            fx->particles.type      = ORB_FX_PARTICLE_PETAL;
-            fx->particles.color_rgb = 0xFF8FB8u;
-            fx->particles.dir       = ORB_FX_DIR_DOWN;
-            break;
-
-        default:
-            break;
-    }
-}
-
 /* ============================================================================
  * Deterministic Fake Backend (reads docs/probe-logs/imagegen/ samples on sim)
  * ============================================================================ */
@@ -195,23 +146,28 @@ static uint8_t *load_probe_sample_jpeg(const char *preset_id, size_t *out_len)
 
 static uint8_t *load_current_orbm_frame0_fallback(size_t *out_len)
 {
-    orb_media_reader_t r;
-    if (orb_media_open(&r, ORB_MEDIA_CURRENT_PATH, false) != ORB_MEDIA_OK) {
+    orb_media_reader_t *r = (orb_media_reader_t *)calloc(1, sizeof(*r));
+    if (!r) return NULL;
+    if (orb_media_open(r, ORB_MEDIA_CURRENT_PATH, false) != ORB_MEDIA_OK) {
+        free(r);
         return NULL;
     }
-    size_t sz = r.index[0].size;
+    size_t sz = r->index[0].size;
     uint8_t *buf = (uint8_t *)malloc(sz);
     if (!buf) {
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         return NULL;
     }
     size_t got = 0;
-    if (orb_media_read_frame(&r, 0, buf, sz, &got) != ORB_MEDIA_OK) {
+    if (orb_media_read_frame(r, 0, buf, sz, &got) != ORB_MEDIA_OK) {
         free(buf);
-        orb_media_close(&r);
+        orb_media_close(r);
+        free(r);
         return NULL;
     }
-    orb_media_close(&r);
+    orb_media_close(r);
+    free(r);
     *out_len = got;
     return buf;
 }

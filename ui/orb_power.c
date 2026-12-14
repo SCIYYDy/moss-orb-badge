@@ -86,6 +86,13 @@ static power_ctx_t s_p;
 
 /* ---- Helpers ---- */
 
+/* Wrap-safe non-negative elapsed time (guards against stale caller now_ms < ref_ms). */
+static inline uint32_t elapsed_ms_safe(uint32_t now_ms, uint32_t ref_ms)
+{
+    int32_t diff = (int32_t)(now_ms - ref_ms);
+    return (diff > 0) ? (uint32_t)diff : 0u;
+}
+
 static uint32_t normalize_screen_off_s(uint32_t s)
 {
     if (s == 0u) return 0u;
@@ -130,7 +137,7 @@ static void apply_brightness(uint8_t pct)
 
 static void refresh_wall_night_mode(uint32_t now_ms, bool force)
 {
-    if (!force && (now_ms - s_p.last_wall_poll_ms) < WALL_POLL_INTERVAL_MS) {
+    if (!force && elapsed_ms_safe(now_ms, s_p.last_wall_poll_ms) < WALL_POLL_INTERVAL_MS) {
         return;
     }
     s_p.last_wall_poll_ms = now_ms;
@@ -201,7 +208,7 @@ static void update_burnin_shift(uint32_t now_ms)
         return;
     }
 
-    uint32_t since_step = now_ms - s_p.shift_last_step_ms;
+    uint32_t since_step = elapsed_ms_safe(now_ms, s_p.shift_last_step_ms);
     if (since_step >= ORB_POWER_BURNIN_STEP_MS) {
         uint32_t steps = since_step / ORB_POWER_BURNIN_STEP_MS;
         s_p.shift_last_step_ms += steps * ORB_POWER_BURNIN_STEP_MS;
@@ -215,7 +222,7 @@ static void update_burnin_shift(uint32_t now_ms)
     if (s_p.shift_animating) {
         float tx = k_shift_orbit[s_p.shift_idx][0];
         float ty = k_shift_orbit[s_p.shift_idx][1];
-        uint32_t el = now_ms - s_p.shift_trans_start_ms;
+        uint32_t el = elapsed_ms_safe(now_ms, s_p.shift_trans_start_ms);
         if (el >= ORB_POWER_BURNIN_TRANS_MS) {
             s_p.shift_cur_x = tx;
             s_p.shift_cur_y = ty;
@@ -618,7 +625,7 @@ void orb_power_tick(uint32_t now_ms)
     }
 
     /* Periodic battery & wall-clock night-mode polling */
-    if ((now_ms - s_p.last_batt_poll_ms) >= BATT_POLL_INTERVAL_MS) {
+    if (elapsed_ms_safe(now_ms, s_p.last_batt_poll_ms) >= BATT_POLL_INTERVAL_MS) {
         orb_power_refresh_battery();
     }
     refresh_wall_night_mode(now_ms, false);
@@ -626,7 +633,7 @@ void orb_power_tick(uint32_t now_ms)
     /* Advance smooth burn-in pixel shift orbit */
     update_burnin_shift(now_ms);
 
-    uint32_t idle_ms = now_ms - s_p.last_activity_ms;
+    uint32_t idle_ms = elapsed_ms_safe(now_ms, s_p.last_activity_ms);
 
     /* Active non-Frame holds (MOSS call, Meeting rec, Hourglass running, Snake playing) */
     uint32_t active_holds = s_p.holds & ~(uint32_t)ORB_POWER_HOLD_FRAME;
@@ -773,7 +780,7 @@ uint32_t orb_power_get_idle_ms(void)
 {
     if (!s_p.inited) return 0u;
     uint32_t now_ms = orb_platform_uptime_ms();
-    return now_ms - s_p.last_activity_ms;
+    return elapsed_ms_safe(now_ms, s_p.last_activity_ms);
 }
 
 void orb_power_get_frame_shift(float *out_dx, float *out_dy)

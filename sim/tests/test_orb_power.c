@@ -527,6 +527,70 @@ static void test_boot_button_wake_consumes_full_gesture(void)
     ORB_TEST_CHECK(orb_power_on_button(&click, s_now_ms));
 }
 
+static void test_stale_now_ms_underflow_does_not_sleep_frame_or_idle(void)
+{
+    /*
+     * Exact regression test for real-board Frame black-screen bug:
+     * orb_ui_tick() captured `t0 = uptime_ms()`, then `frame_on_enter()` took
+     * elapsed time (1 ms .. 6712 ms) and called `orb_power_hold(FRAME, true)`
+     * which recorded a fresher `last_activity_ms = t0 + elapsed`. Passing stale
+     * `t0` to `orb_power_tick(t0)` previously underflowed `uint32_t idle_ms`
+     * to ~4.29e9 ms >= ORB_POWER_FRAME_MAX_ON_MS and immediately put the AMOLED
+     * panel to sleep!
+     */
+    reset_env();
+
+    uint32_t t0 = s_now_ms;
+    s_now_ms = t0 + 1u;
+    orb_power_hold(ORB_POWER_HOLD_FRAME, true);
+    /* Rewind clock to t0 to check orb_power_get_idle_ms() guard, then pass stale t0 to tick */
+    uint32_t saved_now = s_now_ms;
+    s_now_ms = t0;
+    ORB_TEST_EQ_INT(orb_power_get_idle_ms(), 0);
+    s_now_ms = saved_now;
+    orb_power_tick(t0);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    ORB_TEST_EQ_INT(s_ops_off_count, 0);
+    ORB_TEST_EQ_INT(s_hw_brightness, ORB_POWER_DEFAULT_BRIGHTNESS);
+
+    /* Larger entry latency (e.g. 6712 ms as observed before optimization) */
+    t0 = s_now_ms;
+    s_now_ms = t0 + 6712u;
+    orb_power_notify_activity(ORB_POWER_ACT_APP);
+    orb_power_tick(t0);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    ORB_TEST_EQ_INT(s_ops_off_count, 0);
+
+    /* Same guard must protect normal screen_off_s when no wake hold is active */
+    orb_power_hold(ORB_POWER_HOLD_FRAME, false);
+    t0 = s_now_ms;
+    s_now_ms = t0 + 120u;
+    orb_power_notify_activity(ORB_POWER_ACT_TOUCH);
+    orb_power_tick(t0);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    ORB_TEST_EQ_INT(s_ops_off_count, 0);
+
+    /* Genuine 4-hour Frame ceiling must still sleep when time truly advances */
+    orb_power_hold(ORB_POWER_HOLD_FRAME, true);
+    s_now_ms += ORB_POWER_FRAME_MAX_ON_MS - 1000u;
+    orb_power_tick(s_now_ms);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    s_now_ms += 1000u;
+    orb_power_tick(s_now_ms);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_SLEEP);
+    ORB_TEST_EQ_INT(s_ops_off_count, 1);
+
+    /* Genuine 32-bit uptime wraparound (0xFFFFF000 -> 0x00000500) must compute +5376 ms safely */
+    orb_power_hold(ORB_POWER_HOLD_FRAME, false);
+    s_now_ms = 0xFFFFF000u;
+    orb_power_wake(ORB_POWER_ACT_TOUCH);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+    s_now_ms = 0x00000500u;
+    ORB_TEST_EQ_INT(orb_power_get_idle_ms(), 0x1500u);
+    orb_power_tick(s_now_ms);
+    ORB_TEST_EQ_INT(orb_power_get_state(), ORB_POWER_STATE_ACTIVE);
+}
+
 int main(void)
 {
     lv_init();
@@ -551,6 +615,7 @@ int main(void)
     ORB_TEST_RUN(test_pwr_synthetic_short_click_wake_and_next_click_goes_home);
     ORB_TEST_RUN(test_pwr_wake_held_3s_triggers_power_off);
     ORB_TEST_RUN(test_boot_button_wake_consumes_full_gesture);
+    ORB_TEST_RUN(test_stale_now_ms_underflow_does_not_sleep_frame_or_idle);
 
     ORB_TEST_SUMMARY("test_orb_power");
 }

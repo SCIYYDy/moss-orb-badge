@@ -119,7 +119,6 @@ body {
   width: 100%; height: 100%;
   display: block;
 }
-#fxOverlay { pointer-events: none; }
 .crop-reticle {
   position: absolute; inset: 0; border-radius: 50%;
   pointer-events: none; opacity: 0; transition: opacity 0.2s ease;
@@ -417,7 +416,6 @@ input[type="range"]::-webkit-slider-thumb {
     <div class="bezel">
       <div class="screen-circle" id="screenCircle">
         <canvas id="previewCanvas" width="512" height="512"></canvas>
-        <canvas id="fxOverlay" width="512" height="512"></canvas>
         <div class="crop-reticle" id="cropReticle"></div>
         <div class="empty-overlay" id="emptyOverlay">
           <div class="empty-icon">
@@ -522,20 +520,6 @@ input[type="range"]::-webkit-slider-thumb {
       </button>
     </div>
     <div class="estimate-bar" id="estimateBar">选择文件后将计算预计帧数、画质与占用空间</div>
-  </div>
-
-  <!-- 5. Board FX (single switch, writes finalized default FX metadata) -->
-  <div class="card">
-    <div class="card-head" style="margin-bottom:0;">
-      <div>
-        <div class="card-title">屏幕动效</div>
-        <div class="card-sub">开启默认全息流光、轻雾、星尘粒子与陀螺仪视差</div>
-      </div>
-      <label class="switch" aria-label="开启动效">
-        <input type="checkbox" id="fxToggle" checked>
-        <span class="slider-sw"></span>
-      </label>
-    </div>
   </div>
 </div>
 
@@ -820,17 +804,12 @@ const STATE = {
   saturation: 1.0,
   border: 'none',
   qualityMode: 'adaptive',
-  fx: {
-    enabled: true
-  },
   busy: false
 };
 
 const $ = (id) => document.getElementById(id);
 const previewCanvas = $('previewCanvas');
 const pCtx = previewCanvas.getContext('2d', { willReadFrequently: true });
-const fxOverlay = $('fxOverlay');
-const fxCtx = fxOverlay.getContext('2d');
 const workCanvas = document.createElement('canvas');
 workCanvas.width = 512; workCanvas.height = 512;
 const wCtx = workCanvas.getContext('2d', { willReadFrequently: true });
@@ -1084,59 +1063,7 @@ function stepGifToFrame(gif, targetIdx) {
   return gifCompCanvas;
 }
 
-/* ---- Live Preview & FX Overlay Loop ---- */
-const previewParticles = Array.from({ length: 24 }, (_, i) => ({
-  x: (i * 97) % 512,
-  y: (i * 131) % 512,
-  r: 1.5 + (i % 3) * 1.1,
-  vy: -0.4 - (i % 4) * 0.22,
-  vx: ((i % 5) - 2) * 0.16,
-  phase: i * 0.7
-}));
-
-function drawFxPreview(nowMs) {
-  fxCtx.clearRect(0, 0, 512, 512);
-  if (!STATE.media || !STATE.fx.enabled) return;
-  const t = nowMs * 0.001;
-  fxCtx.save();
-  fxCtx.beginPath();
-  fxCtx.arc(256, 256, 233, 0, Math.PI * 2);
-  fxCtx.clip();
-
-  /* Preview finalized default FX: soft warm fog + holo sheen sweep + golden dust */
-  const g = fxCtx.createRadialGradient(256, 420, 30, 256, 380, 240);
-  g.addColorStop(0, 'rgba(255,246,236,0.22)');
-  g.addColorStop(1, 'rgba(255,246,236,0)');
-  fxCtx.fillStyle = g;
-  fxCtx.fillRect(0, 140, 512, 372);
-
-  const sweep = ((t * 0.35) % 1.8) - 0.4;
-  const x0 = sweep * 512;
-  const sg = fxCtx.createLinearGradient(x0 - 110, 0, x0 + 110, 512);
-  sg.addColorStop(0, 'transparent');
-  sg.addColorStop(0.35, 'rgba(124,92,255,0.16)');
-  sg.addColorStop(0.5, 'rgba(47,211,255,0.18)');
-  sg.addColorStop(0.65, 'rgba(255,143,197,0.16)');
-  sg.addColorStop(1, 'transparent');
-  fxCtx.fillStyle = sg;
-  fxCtx.fillRect(0, 0, 512, 512);
-
-  fxCtx.fillStyle = '#ffd68c';
-  for (const p of previewParticles) {
-    p.y += p.vy * 1.2;
-    p.x += p.vx + Math.sin(t * 1.4 + p.phase) * 0.25;
-    if (p.y < 10) p.y = 502;
-    if (p.y > 502) p.y = 10;
-    if (p.x < 10) p.x = 502;
-    if (p.x > 502) p.x = 10;
-    fxCtx.globalAlpha = 0.5 + 0.4 * Math.sin(t * 2 + p.phase);
-    fxCtx.beginPath();
-    fxCtx.arc(p.x, p.y, p.r, 0, Math.PI * 2);
-    fxCtx.fill();
-  }
-  fxCtx.restore();
-}
-
+/* ---- Live Preview Loop ---- */
 function tickPreview(nowMs) {
   if (STATE.media && !STATE.busy) {
     const m = STATE.media;
@@ -1167,7 +1094,6 @@ function tickPreview(nowMs) {
       }
     }
   }
-  drawFxPreview(nowMs);
   requestAnimationFrame(tickPreview);
 }
 requestAnimationFrame(tickPreview);
@@ -1400,9 +1326,8 @@ async function updateEstimate() {
   }
 }
 
-/* ---- ORBM Binary Builder (strict docs/media-format.md, finalized default FX) ---- */
+/* ---- ORBM Binary Builder (strict docs/media-format.md, backward-compatible metadata) ---- */
 function buildOrbmMetadata(keptSec) {
-  const fxOn = STATE.fx.enabled;
   const tzOffsetMin = -new Date().getTimezoneOffset();
   const sign = tzOffsetMin >= 0 ? '+' : '-';
   const absMin = Math.abs(tzOffsetMin);
@@ -1417,13 +1342,7 @@ function buildOrbmMetadata(keptSec) {
     preset: null,
     created,
     fx: {
-      enabled: fxOn,
-      wind: { on: false, mode: 'field', amp: 4, wavelength: 150, speed: 0.8, anchor: 0.6 },
-      ribbons: { on: true, alg: 'v5', feather: 1.5, amp: 8, radius: 12, wavelength: 200, speed: 0.5, strokes: [] },
-      sheen: { on: true, style: 'holo', strength: 0.26, width: 0.45, gyro: true, auto: true },
-      fog: { on: true, density: 0.5, color: '#fff6ec' },
-      particles: { on: true, type: 'dust', color: '#ffd68c', count: 40, dir: 'up' },
-      parallax: { on: true, depth: 1.0 }
+      enabled: false
     }
   };
   if (keptSec > 0) meta.duration_sec = Number(keptSec.toFixed(2));
@@ -1723,10 +1642,6 @@ function wireChips(groupId, attr, cb) {
 wireChips('satGroup', 'sat', (v) => { STATE.saturation = parseFloat(v); markPreviewDirty(); });
 wireChips('borderGroup', 'border', (v) => { STATE.border = v; markPreviewDirty(); });
 wireChips('qualityGroup', 'q', (v) => { STATE.qualityMode = v; updateEstimate(); });
-
-$('fxToggle').addEventListener('change', (e) => {
-  STATE.fx.enabled = e.target.checked;
-});
 
 $('doneOkBtn').addEventListener('click', () => $('progressModal').classList.remove('open'));
 $('errCloseBtn').addEventListener('click', () => $('progressModal').classList.remove('open'));

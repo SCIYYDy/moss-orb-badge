@@ -209,22 +209,6 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
 endif()
 add_test(NAME svc_asr_rt COMMAND test_svc_asr_rt WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
-add_executable(test_ribbon_v5
-    tests/test_ribbon_v5.c
-    ../ui/media/orb_media.c
-    src/sim_fs.c
-)
-target_include_directories(test_ribbon_v5 PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/frame"
-)
-target_link_libraries(test_ribbon_v5 PRIVATE lvgl m)
-if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(test_ribbon_v5 PRIVATE -Wall -Wextra -Wno-unused-parameter)
-endif()
-add_test(NAME ribbon_v5 COMMAND test_ribbon_v5 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
-
 # Register Task D emotion-rule tests with CTest (must follow enable_testing)
 add_test(NAME moss_emotion_rules COMMAND test_moss_emotion_rules WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 # Firmware version string from `git describe` (matches ESP-IDF esp_app_desc_t.version)
@@ -342,7 +326,6 @@ set_tests_properties(
     orb_media
     svc_live
     svc_asr_rt
-    ribbon_v5
     moss_emotion_rules
     orb_ota_setup
     moss_duplex
@@ -567,6 +550,36 @@ endif()
 add_test(NAME imu_cal COMMAND test_imu_cal WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
 set_tests_properties(
     imu_cal
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)
+
+# P4: Electronic Frame lifecycle, corrupt-media resilience, ORBM compat & leak regression tests
+add_executable(test_frame_lifecycle
+    tests/test_frame_lifecycle.c
+    ../ui/apps/orb_app_frame.c
+    ../ui/apps/frame/orb_frame_player.c
+    ../ui/apps/frame/orb_frame_jpeg.c
+    ../ui/apps/frame/orb_frame_fake.c
+    ../ui/media/orb_media.c
+    ../ui/orb_power.c
+    ../ui/orb_theme.c
+    ../ui/orb_orb_art.c
+    ../ui/fonts/orb_fonts.c
+    src/sim_fs.c
+)
+target_include_directories(test_frame_lifecycle PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+)
+target_link_libraries(test_frame_lifecycle PRIVATE lvgl m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_frame_lifecycle PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME frame_lifecycle COMMAND test_frame_lifecycle WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    frame_lifecycle
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )

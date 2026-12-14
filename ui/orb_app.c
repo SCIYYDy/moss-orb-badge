@@ -502,7 +502,8 @@ static void ui_timer_cb(lv_timer_t *t)
 void orb_ui_tick(void)
 {
     uint32_t now_ms = orb_platform_uptime_ms();
-    uint32_t dt_ms = (s_ui.last_tick_ms == 0) ? 16 : (now_ms - s_ui.last_tick_ms);
+    int32_t raw_dt = (s_ui.last_tick_ms == 0) ? 16 : (int32_t)(now_ms - s_ui.last_tick_ms);
+    uint32_t dt_ms = (raw_dt > 0) ? (uint32_t)raw_dt : 0u;
     if (dt_ms > 200) dt_ms = 200;
     s_ui.last_tick_ms = now_ms;
 
@@ -560,9 +561,12 @@ void orb_ui_tick(void)
         }
     }
 
-    /* 6. Update power state machine (face-down sleep, idle dim/sleep, burn-in shift) */
-    orb_power_on_imu(&s_ui.imu, now_ms);
-    orb_power_tick(now_ms);
+    /* 6. Update power state machine (face-down sleep, idle dim/sleep, burn-in shift).
+     *    Sample fresh uptime AFTER app enter/tick callbacks so holds or activity stamps
+     *    recorded during this tick can never be ahead of the timestamp passed to power. */
+    uint32_t pwr_now_ms = orb_platform_uptime_ms();
+    orb_power_on_imu(&s_ui.imu, pwr_now_ms);
+    orb_power_tick(pwr_now_ms);
 
     /* 7. Apply subtle burn-in micro-shift (+/-2 px) to static app containers (except Frame) */
     if (!orb_power_is_sleeping() && s_ui.state == UI_STATE_APP && !s_ui.back_dragging) {
@@ -583,6 +587,15 @@ bool orb_ui_init(void)
     lv_memzero(&s_ui, sizeof(s_ui));
     s_ui.active_idx = -1;
     s_ui.state = UI_STATE_HOME;
+
+#if LV_USE_TJPGD
+    /* JPEGs are decoded directly via tjpgd's jd_prepare()/jd_decomp() in orb_frame_jpeg.c;
+     * no LVGL widget passes JPEG files to lv_image_set_src(). Unregister LVGL's lv_tjpgd
+     * decoder wrapper because its decoder_info() reserves TJPGD_WORKBUFF_SIZE (4 KB) on the
+     * LVGL task stack in its prologue on every lv_image_set_src() call, even for in-memory
+     * RGB565 descriptors. */
+    lv_tjpgd_deinit();
+#endif
 
     if (!orb_art_init()) {
         return false;
