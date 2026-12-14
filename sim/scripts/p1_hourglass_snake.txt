@@ -88,10 +88,18 @@ assert_app snake
 assert_state awake non_black
 shot snake_02_playing.png
 
-# 7. Snake: Steer into circular boundary -> Game Over screen
+# 7. Snake: Wrap smoothly across circular portal, then curl tightly into self -> Game Over screen
 tilt 0.95 0.15
-wait 2800
+wait 2000
 tilt 0.0 0.0
+down 233 233
+drag_to 293 233 260
+drag_to 293 293 260
+drag_to 233 293 260
+drag_to 233 233 260
+drag_to 293 233 260
+drag_to 293 293 260
+up
 wait 260
 assert_app snake
 assert_state awake non_black
