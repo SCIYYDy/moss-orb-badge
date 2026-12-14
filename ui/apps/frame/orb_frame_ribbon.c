@@ -6,56 +6,80 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef ESP_PLATFORM
+#include "esp_heap_caps.h"
+#include "sdkconfig.h"
+#if CONFIG_PM_ENABLE
+#include "esp_pm.h"
+#endif
+#endif
+
 /* ============================================================================
  * Internal Constants & Compact Types
  * ============================================================================ */
 
-#define RIB_MARGIN_X          ((int32_t)(ORB_RIBBON_CANVAS_W - ORB_SCREEN_W) / 2) /* 23 */
-#define RIB_MARGIN_Y          ((int32_t)(ORB_RIBBON_CANVAS_H - ORB_SCREEN_H) / 2) /* 23 */
+#define RIB_MARGIN_X            ((int32_t)(ORB_RIBBON_CANVAS_W - ORB_SCREEN_W) / 2) /* 23 */
+#define RIB_MARGIN_Y            ((int32_t)(ORB_RIBBON_CANVAS_H - ORB_SCREEN_H) / 2) /* 23 */
 
-#define RIB_MAX_CHAIKIN_PTS   256u
-#define RIB_MAX_RESAMPLED_PTS 160u
-#define RIB_MAX_TILE_SEGS     256u
-#define RIB_MAX_RAW_RECTS     512u
-#define RIB_RESAMPLE_STEP_PX  4.0f
+#define RIB_MAX_CHAIKIN_PTS     160u
+#define RIB_MAX_RESAMPLED_PTS   64u
+#define RIB_MAX_TILE_SEGS       64u
+#define RIB_MAX_RAW_RECTS       384u
+#define RIB_RESAMPLE_STEP_PX    16.0f
 
-/* 8-byte naturally aligned sparse active ribbon pixel */
+/* 4-byte compact tile-local active ribbon pixel (40,000 px = only 160 KB PSRAM) */
 typedef struct {
-    uint16_t x;       /**< 0..511 canvas X */
-    uint16_t y;       /**< 0..511 canvas Y */
-    int8_t   tx;      /**< Unit flow tangent X quantized to [-127, +127] */
-    int8_t   ty;      /**< Unit flow tangent Y quantized to [-127, +127] */
-    uint8_t  alpha;   /**< Cross-section + end smoothstep feather weight [1..255] */
-    uint8_t  pad;     /**< Reserved (0) for 8-byte alignment */
+    uint8_t lxy;      /**< (ly << 4) | lx inside its 16x16 tile */
+    int8_t  tx;       /**< Unit flow tangent X quantized to [-127, +127] */
+    int8_t  ty;       /**< Unit flow tangent Y quantized to [-127, +127] */
+    uint8_t alpha;    /**< Cross-section + end smoothstep feather weight [1..255] */
 } orb_ribbon_px_t;
 
-_Static_assert(sizeof(orb_ribbon_px_t) == 8u, "orb_ribbon_px_t must stay 8 bytes");
+_Static_assert(sizeof(orb_ribbon_px_t) == 4u, "orb_ribbon_px_t must stay 4 bytes");
+
+/* 8-byte compact tile descriptor */
+typedef struct {
+    uint8_t  tx;       /**< Tile X (0..31) */
+    uint8_t  ty;       /**< Tile Y (0..31) */
+    uint8_t  interior; /**< 1 iff all advected bilinear samples stay strictly inside [0..510] */
+    uint8_t  pad;
+    uint16_t count;    /**< Active pixels inside this tile (1..256) */
+    uint16_t pad2;
+    uint32_t offset;   /**< Start offset into rb->pixels */
+} rib_tile_hdr_t;
 
 struct orb_frame_ribbon {
     uint16_t          *work_buf;      /**< 512x512 RGB565 working frame (PSRAM, NULL when idle) */
-    orb_ribbon_px_t   *pixels;        /**< Sparse tile-ordered active pixels (PSRAM, NULL when idle) */
+    orb_ribbon_px_t   *pixels;        /**< Sparse tile-grouped 4B active pixels (PSRAM, NULL when idle) */
+    rib_tile_hdr_t    *tiles;         /**< Active tile descriptors (PSRAM, NULL when idle) */
     uint32_t           pixel_count;
     uint32_t           pixel_cap;
+    uint32_t           tile_count;
+    uint32_t           tile_cap;
 
     uint32_t           tile_mask[ORB_RIBBON_TILES_Y]; /**< 32x32 bitmask of active 16x16 tiles */
-    uint32_t           tile_count;
 
     orb_ribbon_rect_t  dirty_rects[ORB_RIBBON_MAX_DIRTY_RECTS];
     uint32_t           dirty_rect_count;
     uint32_t           dirty_area_px;
     uint32_t           target_interval_ms;
 
-    float              flow_amp_px;    /**< Displacement amplitude in pixels (14..20 default 16) */
+    float              flow_amp_px;    /**< Displacement amplitude in pixels (14..22 default 18) */
     float              cycle_rate_hz;  /**< Dual-phase cycles/sec (default ~0.65 Hz) */
     uint32_t           phase_q12;      /**< Current flow phase in Q12 [0..4095] */
     uint32_t           phase_rem_num;  /**< Fractional phase accumulator for drift-free stepping */
     bool               capped;
+#if defined(ESP_PLATFORM) && CONFIG_PM_ENABLE
+    esp_pm_lock_handle_t pm_cpu_lock;  /**< Scoped 240 MHz burst lock (released while idle) */
+#endif
 };
 
-/* Transient build scratch allocated on heap/PSRAM (~40 KB) and freed before build() returns */
+/* Transient build scratch (~19 KB): prefers fast internal SRAM, freed before build() returns */
 typedef struct {
     uint16_t count;
     float    total_len;
+    float    taper;
+    float    inv_taper;
     int16_t  bx0, by0, bx1, by1;
     float    x[RIB_MAX_RESAMPLED_PTS];
     float    y[RIB_MAX_RESAMPLED_PTS];
@@ -69,9 +93,10 @@ typedef struct {
     float    x0, y0;
     float    abx, aby;
     float    inv_ab2;
+    float    min_x, max_x;
+    float    min_y, max_y;
     float    tx0, ty0, dtx, dty;
     float    arc0, darc;
-    float    total_len;
 } rib_tile_seg_t;
 
 typedef struct {
@@ -89,16 +114,77 @@ typedef struct {
     float             best_tx[ORB_MEDIA_MAX_STROKES];
     float             best_ty[ORB_MEDIA_MAX_STROKES];
     float             best_arc[ORB_MEDIA_MAX_STROKES];
-    float             best_len[ORB_MEDIA_MAX_STROKES];
+    uint8_t           blk_segs[RIB_MAX_TILE_SEGS];
 } rib_build_scratch_t;
 
-/* 4x4 Bayer ordered dither offsets in Q8 [8..248], mean = 128 (zero shift on solid colors) */
-static const uint16_t k_bayer4_q8[4][4] = {
-    {   8u, 136u,  40u, 168u },
-    { 200u,  72u, 232u, 104u },
-    {  56u, 184u,  24u, 152u },
-    { 248u, 120u, 216u,  88u },
+/* Packed 0x07E0F81Fu rounding & 4x4 Bayer dither offsets:
+ *   Q4 rounding = (8 << 21) | (8 << 11) | 8 = 0x01004008u
+ *   Q5 dither   = [1..31] (zero drift on solid colors, max G=63*32+31=2047 < 2048) */
+#define RIB_PACK_MASK        0x07E0F81Fu
+#define RIB_BILINEAR_ROUND4  0x01004008u
+#define PACK_D(v) ((((uint32_t)(v)) << 21) | (((uint32_t)(v)) << 11) | ((uint32_t)(v)))
+
+static const uint32_t k_bayer4_p5[4][4] = {
+    { PACK_D( 1), PACK_D(17), PACK_D( 5), PACK_D(21) },
+    { PACK_D(25), PACK_D( 9), PACK_D(29), PACK_D(13) },
+    { PACK_D( 7), PACK_D(23), PACK_D( 3), PACK_D(19) },
+    { PACK_D(31), PACK_D(15), PACK_D(27), PACK_D(11) },
 };
+
+#undef PACK_D
+
+#if defined(__GNUC__) || defined(__clang__)
+#define RIB_NOINLINE __attribute__((noinline))
+#else
+#define RIB_NOINLINE
+#endif
+
+static inline void rib_cpu_boost_enter(orb_frame_ribbon_t *rb)
+{
+#if defined(ESP_PLATFORM) && CONFIG_PM_ENABLE
+    if (rb && rb->pm_cpu_lock) {
+        (void)esp_pm_lock_acquire(rb->pm_cpu_lock);
+    }
+#else
+    (void)rb;
+#endif
+}
+
+static inline void rib_cpu_boost_exit(orb_frame_ribbon_t *rb)
+{
+#if defined(ESP_PLATFORM) && CONFIG_PM_ENABLE
+    if (rb && rb->pm_cpu_lock) {
+        (void)esp_pm_lock_release(rb->pm_cpu_lock);
+    }
+#else
+    (void)rb;
+#endif
+}
+
+static void *rib_fast_sram_calloc(size_t size, size_t min_headroom_bytes)
+{
+#ifdef ESP_PLATFORM
+    size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (largest >= size + min_headroom_bytes) {
+        void *p = heap_caps_calloc(1, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (p) return p;
+    }
+    return orb_frame_psram_calloc(1, size);
+#else
+    (void)min_headroom_bytes;
+    return calloc(1, size);
+#endif
+}
+
+static void rib_fast_free(void *p)
+{
+    if (!p) return;
+#ifdef ESP_PLATFORM
+    heap_caps_free(p);
+#else
+    free(p);
+#endif
+}
 
 /* ============================================================================
  * Geometry & Smoothing Helpers (Build-Time Only)
@@ -180,38 +266,40 @@ static bool smooth_and_resample_stroke(const orb_media_stroke_t *raw,
         n = m;
     }
 
-    /* 3. Compute total polyline length and uniform arc-length resample */
+    /* 3. Compute total arc length */
     float total_len = 0.0f;
     for (uint16_t i = 0; i + 1u < n; i++) {
         float dx = sc->tmp_ax[i + 1u] - sc->tmp_ax[i];
         float dy = sc->tmp_ay[i + 1u] - sc->tmp_ay[i];
         total_len += sqrtf(dx * dx + dy * dy);
     }
-    if (total_len < 4.0f) return false;
+    if (total_len < 6.0f) return false;
 
-    float step = total_len / (float)(RIB_MAX_RESAMPLED_PTS - 1u);
-    if (step < RIB_RESAMPLE_STEP_PX) step = RIB_RESAMPLE_STEP_PX;
+    /* 4. Uniform arc-length resampling (~16 px step, bounded to RIB_MAX_RESAMPLED_PTS) */
+    uint16_t target_segs = (uint16_t)ceilf(total_len / RIB_RESAMPLE_STEP_PX);
+    if (target_segs < 2u) target_segs = 2u;
+    if (target_segs >= RIB_MAX_RESAMPLED_PTS) target_segs = RIB_MAX_RESAMPLED_PTS - 1u;
+    float step = total_len / (float)target_segs;
 
-    uint16_t out_n = 0;
     out->x[0]   = sc->tmp_ax[0];
     out->y[0]   = sc->tmp_ay[0];
     out->arc[0] = 0.0f;
-    out_n = 1;
+    uint16_t out_n = 1;
 
     float accum = 0.0f;
     float next_d = step;
-    for (uint16_t i = 0; i + 1u < n && out_n + 1u < RIB_MAX_RESAMPLED_PTS; i++) {
+    for (uint16_t i = 0; i + 1u < n && out_n < target_segs; i++) {
         float x0 = sc->tmp_ax[i],      y0 = sc->tmp_ay[i];
         float x1 = sc->tmp_ax[i + 1u], y1 = sc->tmp_ay[i + 1u];
-        float dx = x1 - x0;
-        float dy = y1 - y0;
-        float seg_len = sqrtf(dx * dx + dy * dy);
+        float seg_dx = x1 - x0;
+        float seg_dy = y1 - y0;
+        float seg_len = sqrtf(seg_dx * seg_dx + seg_dy * seg_dy);
         if (seg_len < 1e-4f) continue;
 
-        while (accum + seg_len >= next_d && out_n + 1u < RIB_MAX_RESAMPLED_PTS) {
-            float u = (next_d - accum) / seg_len;
-            out->x[out_n]   = x0 + dx * u;
-            out->y[out_n]   = y0 + dy * u;
+        while (accum + seg_len >= next_d && out_n < target_segs) {
+            float t = (next_d - accum) / seg_len;
+            out->x[out_n]   = x0 + seg_dx * t;
+            out->y[out_n]   = y0 + seg_dy * t;
             out->arc[out_n] = next_d;
             out_n++;
             next_d += step;
@@ -219,25 +307,15 @@ static bool smooth_and_resample_stroke(const orb_media_stroke_t *raw,
         accum += seg_len;
     }
 
-    /* Ensure exact final endpoint is always present */
-    float end_dx = sc->tmp_ax[n - 1u] - out->x[out_n - 1u];
-    float end_dy = sc->tmp_ay[n - 1u] - out->y[out_n - 1u];
-    if (end_dx * end_dx + end_dy * end_dy > 0.25f && out_n < RIB_MAX_RESAMPLED_PTS) {
-        out->x[out_n]   = sc->tmp_ax[n - 1u];
-        out->y[out_n]   = sc->tmp_ay[n - 1u];
-        out->arc[out_n] = total_len;
-        out_n++;
-    } else {
-        out->x[out_n - 1u]   = sc->tmp_ax[n - 1u];
-        out->y[out_n - 1u]   = sc->tmp_ay[n - 1u];
-        out->arc[out_n - 1u] = total_len;
-    }
-    if (out_n < 2u) return false;
+    out->x[out_n]   = sc->tmp_ax[n - 1u];
+    out->y[out_n]   = sc->tmp_ay[n - 1u];
+    out->arc[out_n] = total_len;
+    out_n++;
 
-    /* 4. Compute smoothed unit tangents (+/- 2 sample window) */
+    /* 5. Smooth central-difference unit tangents */
     for (uint16_t i = 0; i < out_n; i++) {
-        uint16_t i0 = (i >= 2u) ? (uint16_t)(i - 2u) : 0u;
-        uint16_t i1 = (i + 2u < out_n) ? (uint16_t)(i + 2u) : (uint16_t)(out_n - 1u);
+        uint16_t i0 = (i > 0u) ? (i - 1u) : 0u;
+        uint16_t i1 = (i + 1u < out_n) ? (i + 1u) : (out_n - 1u);
         float dx = out->x[i1] - out->x[i0];
         float dy = out->y[i1] - out->y[i0];
         float len = sqrtf(dx * dx + dy * dy);
@@ -245,22 +323,23 @@ static bool smooth_and_resample_stroke(const orb_media_stroke_t *raw,
             if (i + 1u < out_n) {
                 dx = out->x[i + 1u] - out->x[i];
                 dy = out->y[i + 1u] - out->y[i];
-            } else {
+            } else if (i > 0u) {
                 dx = out->x[i] - out->x[i - 1u];
                 dy = out->y[i] - out->y[i - 1u];
             }
             len = sqrtf(dx * dx + dy * dy);
         }
         if (len >= 1e-4f) {
-            out->tx[i] = dx / len;
-            out->ty[i] = dy / len;
+            float inv = 1.0f / len;
+            out->tx[i] = dx * inv;
+            out->ty[i] = dy * inv;
         } else {
             out->tx[i] = 1.0f;
             out->ty[i] = 0.0f;
         }
     }
 
-    out->count = out_n;
+    out->count     = out_n;
     out->total_len = total_len;
     return true;
 }
@@ -290,6 +369,11 @@ static void compute_stroke_bboxes(rib_build_scratch_t *sc, float r_eff)
         st->by0 = (int16_t)by0;
         st->bx1 = (int16_t)bx1;
         st->by1 = (int16_t)by1;
+
+        float taper = r_eff * 0.85f;
+        if (taper > st->total_len * 0.22f) taper = st->total_len * 0.22f;
+        st->taper     = taper;
+        st->inv_taper = (taper > 1.0f) ? (1.0f / taper) : 0.0f;
     }
 }
 
@@ -376,13 +460,16 @@ static uint32_t collect_tile_segments(rib_build_scratch_t *sc,
             dst->abx        = abx;
             dst->aby        = aby;
             dst->inv_ab2    = 1.0f / ab2;
+            dst->min_x      = min_x - r_eff;
+            dst->max_x      = max_x + r_eff;
+            dst->min_y      = min_y - r_eff;
+            dst->max_y      = max_y + r_eff;
             dst->tx0        = st->tx[i];
             dst->ty0        = st->ty[i];
             dst->dtx        = st->tx[i + 1u] - st->tx[i];
             dst->dty        = st->ty[i + 1u] - st->ty[i];
             dst->arc0       = st->arc[i];
             dst->darc       = st->arc[i + 1u] - st->arc[i];
-            dst->total_len  = st->total_len;
         }
     }
     return n_seg;
@@ -420,14 +507,13 @@ static void merge_dirty_tiles(orb_frame_ribbon_t *rb, rib_build_scratch_t *sc)
             orb_ribbon_rect_t rect = {
                 .x1 = (int16_t)(tx0 * ORB_RIBBON_TILE_SIZE),
                 .y1 = (int16_t)(ty  * ORB_RIBBON_TILE_SIZE),
-                .x2 = (int16_t)(tx1 * ORB_RIBBON_TILE_SIZE + ORB_RIBBON_TILE_SIZE - 1u),
-                .y2 = (int16_t)(ty1 * ORB_RIBBON_TILE_SIZE + ORB_RIBBON_TILE_SIZE - 1u),
+                .x2 = (int16_t)((tx1 + 1u) * ORB_RIBBON_TILE_SIZE - 1u),
+                .y2 = (int16_t)((ty1 + 1u) * ORB_RIBBON_TILE_SIZE - 1u),
             };
             if (raw_n < RIB_MAX_RAW_RECTS) {
                 sc->raw_rects[raw_n++] = rect;
             } else {
-                /* Union into last rect if raw limit ever reached (never drops coverage) */
-                orb_ribbon_rect_t *last = &sc->raw_rects[RIB_MAX_RAW_RECTS - 1u];
+                orb_ribbon_rect_t *last = &sc->raw_rects[raw_n - 1u];
                 if (rect.x1 < last->x1) last->x1 = rect.x1;
                 if (rect.y1 < last->y1) last->y1 = rect.y1;
                 if (rect.x2 > last->x2) last->x2 = rect.x2;
@@ -436,71 +522,97 @@ static void merge_dirty_tiles(orb_frame_ribbon_t *rb, rib_build_scratch_t *sc)
         }
     }
 
-    /* Coalesce down to <= ORB_RIBBON_MAX_DIRTY_RECTS (24 < LV_INV_BUF_SIZE=32)
-     * by greedily merging the pair with minimum bounding-box area overhead. */
+    /* Greedily merge minimum-waste rectangle pairs until count <= ORB_RIBBON_MAX_DIRTY_RECTS */
     while (raw_n > ORB_RIBBON_MAX_DIRTY_RECTS) {
         uint32_t best_i = 0, best_j = 1;
-        uint32_t best_cost = UINT32_MAX;
+        uint32_t best_waste = 0xFFFFFFFFu;
+        orb_ribbon_rect_t best_u = sc->raw_rects[0];
+
         for (uint32_t i = 0; i < raw_n; i++) {
             uint32_t ai = rect_area(&sc->raw_rects[i]);
             for (uint32_t j = i + 1u; j < raw_n; j++) {
-                const orb_ribbon_rect_t *ri = &sc->raw_rects[i];
-                const orb_ribbon_rect_t *rj = &sc->raw_rects[j];
-                orb_ribbon_rect_t u = {
-                    .x1 = ri->x1 < rj->x1 ? ri->x1 : rj->x1,
-                    .y1 = ri->y1 < rj->y1 ? ri->y1 : rj->y1,
-                    .x2 = ri->x2 > rj->x2 ? ri->x2 : rj->x2,
-                    .y2 = ri->y2 > rj->y2 ? ri->y2 : rj->y2,
-                };
+                orb_ribbon_rect_t u;
+                u.x1 = sc->raw_rects[i].x1 < sc->raw_rects[j].x1 ? sc->raw_rects[i].x1 : sc->raw_rects[j].x1;
+                u.y1 = sc->raw_rects[i].y1 < sc->raw_rects[j].y1 ? sc->raw_rects[i].y1 : sc->raw_rects[j].y1;
+                u.x2 = sc->raw_rects[i].x2 > sc->raw_rects[j].x2 ? sc->raw_rects[i].x2 : sc->raw_rects[j].x2;
+                u.y2 = sc->raw_rects[i].y2 > sc->raw_rects[j].y2 ? sc->raw_rects[i].y2 : sc->raw_rects[j].y2;
                 uint32_t au = rect_area(&u);
-                uint32_t aj = rect_area(rj);
-                uint32_t cost = (au > ai + aj) ? (au - ai - aj) : 0u;
-                if (cost < best_cost) {
-                    best_cost = cost;
+                uint32_t sum_ij = ai + rect_area(&sc->raw_rects[j]);
+                uint32_t waste = (au > sum_ij) ? (au - sum_ij) : 0u;
+                if (waste < best_waste) {
+                    best_waste = waste;
                     best_i = i;
                     best_j = j;
-                    if (cost == 0u) break;
+                    best_u = u;
+                    if (waste == 0u) break;
                 }
             }
-            if (best_cost == 0u) break;
+            if (best_waste == 0u) break;
         }
-        orb_ribbon_rect_t *ri = &sc->raw_rects[best_i];
-        const orb_ribbon_rect_t *rj = &sc->raw_rects[best_j];
-        if (rj->x1 < ri->x1) ri->x1 = rj->x1;
-        if (rj->y1 < ri->y1) ri->y1 = rj->y1;
-        if (rj->x2 > ri->x2) ri->x2 = rj->x2;
-        if (rj->y2 > ri->y2) ri->y2 = rj->y2;
+
+        sc->raw_rects[best_i] = best_u;
         sc->raw_rects[best_j] = sc->raw_rects[raw_n - 1u];
         raw_n--;
     }
 
-    rb->dirty_rect_count = raw_n;
-    rb->dirty_area_px = 0;
+    uint32_t area_sum = 0;
     for (uint32_t i = 0; i < raw_n; i++) {
         rb->dirty_rects[i] = sc->raw_rects[i];
-        rb->dirty_area_px += rect_area(&sc->raw_rects[i]);
+        area_sum += rect_area(&sc->raw_rects[i]);
     }
+    rb->dirty_rect_count = raw_n;
+    rb->dirty_area_px    = area_sum;
 
-    /* Adaptive frame pacing so Core 0 always retains generous IDLE/touch headroom */
-    if (rb->dirty_area_px <= 42000u && rb->pixel_count <= 22000u) {
-        rb->target_interval_ms = 33u; /* ~30 fps for typical 1-2 ribbons */
-    } else if (rb->dirty_area_px <= 70000u && rb->pixel_count <= 33000u) {
-        rb->target_interval_ms = 40u; /* ~25 fps for medium coverage */
+    /* Adaptive gentle throttle keeping Core 0 touch headroom generous */
+    if (area_sum > 62000u || rb->pixel_count > 30000u) {
+        rb->target_interval_ms = 50u; /* ~20 fps for very dense strokes */
+    } else if (area_sum > 34000u || rb->pixel_count > 20000u) {
+        rb->target_interval_ms = 40u; /* ~25 fps for medium-large coverage */
     } else {
-        rb->target_interval_ms = 50u; /* ~20 fps for heavy 4-5 full-screen ribbons */
+        rb->target_interval_ms = 33u; /* ~30 fps for typical 1-2 ribbons */
     }
 }
 
 /* ============================================================================
- * Fixed-Point Dual-Phase Bilinear Advection Inner Loop (Zero float / Zero trig)
+ * Tight, Branchless Packed-32b Dual-Phase Advection Kernels (Zero Float)
  * ============================================================================ */
 
-static inline void sample_rgb565_q8(const uint16_t *src,
-                                    int32_t sx_q8,
-                                    int32_t sy_q8,
-                                    uint32_t *out_r_q8,
-                                    uint32_t *out_g_q8,
-                                    uint32_t *out_b_q8)
+static inline uint32_t pack_565_gap(uint32_t c)
+{
+    /* [26..21] = G (6b), [15..11] = R (5b), [4..0] = B (5b) — 5-bit gap above every channel */
+    return (c | (c << 16)) & RIB_PACK_MASK;
+}
+
+static inline uint16_t unpack_565_gap(uint32_t p)
+{
+    return (uint16_t)(p | (p >> 16));
+}
+
+/* Branchless 4-tap bilinear on 512x512 RGB565 (caller guarantees 0 <= sx,sy <= 510<<8) */
+static inline uint32_t sample_512_interior_p4(const uint16_t *src_512,
+                                              uint32_t sx_q8,
+                                              uint32_t sy_q8)
+{
+    uint32_t fx  = (sx_q8 >> 4) & 15u;
+    uint32_t fy  = (sy_q8 >> 4) & 15u;
+    uint32_t w11 = (fx * fy + 8u) >> 4;
+    uint32_t w10 = fx - w11;
+    uint32_t w01 = fy - w11;
+    uint32_t w00 = 16u - fx - fy + w11;
+
+    const uint16_t *p = src_512 + (((sy_q8 & ~0xFFu) << 1) | (sx_q8 >> 8));
+    uint32_t acc = pack_565_gap(p[0])   * w00
+                 + pack_565_gap(p[1])   * w10
+                 + pack_565_gap(p[512]) * w01
+                 + pack_565_gap(p[513]) * w11
+                 + RIB_BILINEAR_ROUND4;
+    return (acc >> 4) & RIB_PACK_MASK;
+}
+
+/* Boundary-safe 4-tap bilinear on 512x512 RGB565 for rare edge tiles */
+static inline uint32_t sample_512_clamped_p4(const uint16_t *src_512,
+                                             int32_t sx_q8,
+                                             int32_t sy_q8)
 {
     const int32_t max_q8 = (int32_t)(ORB_RIBBON_CANVAS_W - 1u) << 8;
     if (sx_q8 < 0) sx_q8 = 0;
@@ -513,39 +625,152 @@ static inline void sample_rgb565_q8(const uint16_t *src,
     uint32_t x1 = (x0 + 1u < ORB_RIBBON_CANVAS_W) ? (x0 + 1u) : x0;
     uint32_t y1 = (y0 + 1u < ORB_RIBBON_CANVAS_H) ? (y0 + 1u) : y0;
 
-    uint32_t fx  = (uint32_t)sx_q8 & 0xFFu;
-    uint32_t fy  = (uint32_t)sy_q8 & 0xFFu;
-    uint32_t ifx = 256u - fx;
-    uint32_t ify = 256u - fy;
+    uint32_t fx  = ((uint32_t)sx_q8 >> 4) & 15u;
+    uint32_t fy  = ((uint32_t)sy_q8 >> 4) & 15u;
+    uint32_t w11 = (fx * fy + 8u) >> 4;
+    uint32_t w10 = fx - w11;
+    uint32_t w01 = fy - w11;
+    uint32_t w00 = 16u - fx - fy + w11;
 
-    /* Guaranteed: w10 + w01 + w11 <= 255 and w00 + w10 + w01 + w11 == 256 */
-    uint32_t w10 = (fx  * ify) >> 8;
-    uint32_t w01 = (ifx * fy)  >> 8;
-    uint32_t w11 = (fx  * fy)  >> 8;
-    uint32_t w00 = 256u - w10 - w01 - w11;
+    const uint16_t *r0 = src_512 + ((size_t)y0 << 9);
+    const uint16_t *r1 = src_512 + ((size_t)y1 << 9);
+    uint32_t acc = pack_565_gap(r0[x0]) * w00
+                 + pack_565_gap(r0[x1]) * w10
+                 + pack_565_gap(r1[x0]) * w01
+                 + pack_565_gap(r1[x1]) * w11
+                 + RIB_BILINEAR_ROUND4;
+    return (acc >> 4) & RIB_PACK_MASK;
+}
 
-    const uint16_t *r0 = src + ((size_t)y0 << 9);
-    const uint16_t *r1 = src + ((size_t)y1 << 9);
-    uint32_t c00 = r0[x0];
-    uint32_t c10 = r0[x1];
-    uint32_t c01 = r1[x0];
-    uint32_t c11 = r1[x1];
+/* Small, noinline hot kernel: 100% interior dual-phase advection (zero bounds checks, fits ICache) */
+static RIB_NOINLINE void render_tile_dual_interior(const orb_ribbon_px_t *px,
+                                                   uint32_t count,
+                                                   uint32_t px0,
+                                                   uint32_t py0,
+                                                   const uint16_t *src_512,
+                                                   uint16_t *dst_buf,
+                                                   int32_t scale0_q8,
+                                                   int32_t scale1_q8,
+                                                   uint32_t w0_5,
+                                                   uint32_t w1_5)
+{
+    const uint32_t px0_q8 = px0 << 8;
+    const uint32_t py0_q8 = py0 << 8;
+    const uint32_t base_idx = (py0 << 9) | px0;
 
-    /* Pack R (bits 20..16) and B (bits 4..0) in one 32-bit word: max 31*256 = 7936 < 65536 */
-    uint32_t rb00 = ((c00 & 0xF800u) << 5) | (c00 & 0x001Fu);
-    uint32_t rb10 = ((c10 & 0xF800u) << 5) | (c10 & 0x001Fu);
-    uint32_t rb01 = ((c01 & 0xF800u) << 5) | (c01 & 0x001Fu);
-    uint32_t rb11 = ((c11 & 0xF800u) << 5) | (c11 & 0x001Fu);
+    for (uint32_t i = 0; i < count; i++, px++) {
+        uint32_t lxy = px->lxy;
+        uint32_t lx  = lxy & 0x0Fu;
+        uint32_t ly  = lxy >> 4;
+        int32_t  tx  = (int32_t)px->tx;
+        int32_t  ty  = (int32_t)px->ty;
+        uint32_t d5  = k_bayer4_p5[ly & 3u][lx & 3u];
 
-    uint32_t rb = rb00 * w00 + rb10 * w10 + rb01 * w01 + rb11 * w11;
-    uint32_t g  = (((c00 >> 5) & 0x3Fu) * w00 +
-                   ((c10 >> 5) & 0x3Fu) * w10 +
-                   ((c01 >> 5) & 0x3Fu) * w01 +
-                   ((c11 >> 5) & 0x3Fu) * w11);
+        uint32_t bx_q8 = px0_q8 + (lx << 8);
+        uint32_t by_q8 = py0_q8 + (ly << 8);
 
-    *out_r_q8 = rb >> 16;
-    *out_g_q8 = g;
-    *out_b_q8 = rb & 0xFFFFu;
+        uint32_t sx0_q8 = (uint32_t)((int32_t)bx_q8 - ((tx * scale0_q8) >> 7));
+        uint32_t sy0_q8 = (uint32_t)((int32_t)by_q8 - ((ty * scale0_q8) >> 7));
+        uint32_t sx1_q8 = (uint32_t)((int32_t)bx_q8 - ((tx * scale1_q8) >> 7));
+        uint32_t sy1_q8 = (uint32_t)((int32_t)by_q8 - ((ty * scale1_q8) >> 7));
+
+        uint32_t p0 = sample_512_interior_p4(src_512, sx0_q8, sy0_q8);
+        uint32_t p1 = sample_512_interior_p4(src_512, sx1_q8, sy1_q8);
+        uint32_t flow_p = ((p0 * w0_5 + p1 * w1_5 + d5) >> 5) & RIB_PACK_MASK;
+
+        size_t dst_idx = (size_t)(base_idx + (ly << 9) + lx);
+        uint32_t a5 = ((uint32_t)px->alpha + 4u) >> 3;
+        if (a5 < 32u) {
+            uint32_t src_p = pack_565_gap(src_512[dst_idx]);
+            flow_p = ((src_p * (32u - a5) + flow_p * a5 + d5) >> 5) & RIB_PACK_MASK;
+        }
+        dst_buf[dst_idx] = unpack_565_gap(flow_p);
+    }
+}
+
+/* Single-phase interior fast kernel (when w0_5 == 0 or w0_5 == 32) */
+static RIB_NOINLINE void render_tile_single_interior(const orb_ribbon_px_t *px,
+                                                     uint32_t count,
+                                                     uint32_t px0,
+                                                     uint32_t py0,
+                                                     const uint16_t *src_512,
+                                                     uint16_t *dst_buf,
+                                                     int32_t scale_q8)
+{
+    const uint32_t px0_q8 = px0 << 8;
+    const uint32_t py0_q8 = py0 << 8;
+    const uint32_t base_idx = (py0 << 9) | px0;
+
+    for (uint32_t i = 0; i < count; i++, px++) {
+        uint32_t lxy = px->lxy;
+        uint32_t lx  = lxy & 0x0Fu;
+        uint32_t ly  = lxy >> 4;
+        int32_t  tx  = (int32_t)px->tx;
+        int32_t  ty  = (int32_t)px->ty;
+
+        uint32_t sx_q8 = (uint32_t)((int32_t)(px0_q8 + (lx << 8)) - ((tx * scale_q8) >> 7));
+        uint32_t sy_q8 = (uint32_t)((int32_t)(py0_q8 + (ly << 8)) - ((ty * scale_q8) >> 7));
+        uint32_t flow_p = sample_512_interior_p4(src_512, sx_q8, sy_q8);
+
+        size_t dst_idx = (size_t)(base_idx + (ly << 9) + lx);
+        uint32_t a5 = ((uint32_t)px->alpha + 4u) >> 3;
+        if (a5 < 32u) {
+            uint32_t d5    = k_bayer4_p5[ly & 3u][lx & 3u];
+            uint32_t src_p = pack_565_gap(src_512[dst_idx]);
+            flow_p = ((src_p * (32u - a5) + flow_p * a5 + d5) >> 5) & RIB_PACK_MASK;
+        }
+        dst_buf[dst_idx] = unpack_565_gap(flow_p);
+    }
+}
+
+/* Clamped fallback kernel for rare border tiles near 512x512 canvas edge */
+static RIB_NOINLINE void render_tile_clamped(const orb_ribbon_px_t *px,
+                                             uint32_t count,
+                                             int32_t px0,
+                                             int32_t py0,
+                                             const uint16_t *src_512,
+                                             uint16_t *dst_buf,
+                                             int32_t scale0_q8,
+                                             int32_t scale1_q8,
+                                             uint32_t w0_5,
+                                             uint32_t w1_5)
+{
+    for (uint32_t i = 0; i < count; i++, px++) {
+        uint32_t lxy = px->lxy;
+        int32_t  x   = px0 + (int32_t)(lxy & 0x0Fu);
+        int32_t  y   = py0 + (int32_t)(lxy >> 4);
+        uint32_t d5  = k_bayer4_p5[y & 3][x & 3];
+
+        int32_t bx_q8 = x << 8;
+        int32_t by_q8 = y << 8;
+
+        uint32_t flow_p;
+        if (w0_5 == 0u) {
+            flow_p = sample_512_clamped_p4(src_512,
+                                           bx_q8 - (((int32_t)px->tx * scale1_q8) >> 7),
+                                           by_q8 - (((int32_t)px->ty * scale1_q8) >> 7));
+        } else if (w0_5 == 32u) {
+            flow_p = sample_512_clamped_p4(src_512,
+                                           bx_q8 - (((int32_t)px->tx * scale0_q8) >> 7),
+                                           by_q8 - (((int32_t)px->ty * scale0_q8) >> 7));
+        } else {
+            uint32_t p0 = sample_512_clamped_p4(src_512,
+                                                bx_q8 - (((int32_t)px->tx * scale0_q8) >> 7),
+                                                by_q8 - (((int32_t)px->ty * scale0_q8) >> 7));
+            uint32_t p1 = sample_512_clamped_p4(src_512,
+                                                bx_q8 - (((int32_t)px->tx * scale1_q8) >> 7),
+                                                by_q8 - (((int32_t)px->ty * scale1_q8) >> 7));
+            flow_p = ((p0 * w0_5 + p1 * w1_5 + d5) >> 5) & RIB_PACK_MASK;
+        }
+
+        size_t dst_idx = ((size_t)y << 9) | (size_t)x;
+        uint32_t a5 = ((uint32_t)px->alpha + 4u) >> 3;
+        if (a5 < 32u) {
+            uint32_t src_p = pack_565_gap(src_512[dst_idx]);
+            flow_p = ((src_p * (32u - a5) + flow_p * a5 + d5) >> 5) & RIB_PACK_MASK;
+        }
+        dst_buf[dst_idx] = unpack_565_gap(flow_p);
+    }
 }
 
 /* ============================================================================
@@ -556,9 +781,12 @@ orb_frame_ribbon_t *orb_frame_ribbon_create(void)
 {
     orb_frame_ribbon_t *rb = (orb_frame_ribbon_t *)calloc(1, sizeof(orb_frame_ribbon_t));
     if (!rb) return NULL;
-    rb->flow_amp_px        = 16.0f;
+    rb->flow_amp_px        = 18.0f;
     rb->cycle_rate_hz      = 0.65f;
     rb->target_interval_ms = 33u;
+#if defined(ESP_PLATFORM) && CONFIG_PM_ENABLE
+    (void)esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "orb_ribbon", &rb->pm_cpu_lock);
+#endif
     return rb;
 }
 
@@ -566,27 +794,37 @@ void orb_frame_ribbon_clear(orb_frame_ribbon_t *rb)
 {
     if (!rb) return;
     orb_frame_psram_free(rb->pixels);
-    rb->pixels = NULL;
+    rb->pixels      = NULL;
     rb->pixel_count = 0;
-    rb->pixel_cap = 0;
+    rb->pixel_cap   = 0;
+
+    orb_frame_psram_free(rb->tiles);
+    rb->tiles      = NULL;
+    rb->tile_count = 0;
+    rb->tile_cap   = 0;
 
     orb_frame_psram_free(rb->work_buf);
     rb->work_buf = NULL;
 
     memset(rb->tile_mask, 0, sizeof(rb->tile_mask));
-    rb->tile_count = 0;
-    rb->dirty_rect_count = 0;
-    rb->dirty_area_px = 0;
+    rb->dirty_rect_count   = 0;
+    rb->dirty_area_px      = 0;
     rb->target_interval_ms = 33u;
-    rb->phase_q12 = 0;
-    rb->phase_rem_num = 0;
-    rb->capped = false;
+    rb->phase_q12          = 0;
+    rb->phase_rem_num      = 0;
+    rb->capped             = false;
 }
 
 void orb_frame_ribbon_destroy(orb_frame_ribbon_t *rb)
 {
     if (!rb) return;
     orb_frame_ribbon_clear(rb);
+#if defined(ESP_PLATFORM) && CONFIG_PM_ENABLE
+    if (rb->pm_cpu_lock) {
+        (void)esp_pm_lock_delete(rb->pm_cpu_lock);
+        rb->pm_cpu_lock = NULL;
+    }
+#endif
     free(rb);
 }
 
@@ -600,22 +838,28 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
         return true;
     }
 
-    /* Release previous sparse pixel buffer first to minimize peak PSRAM during rebuild */
+    /* Release previous sparse arrays first to minimize peak PSRAM during rebuild */
     orb_frame_psram_free(rb->pixels);
-    rb->pixels = NULL;
+    rb->pixels      = NULL;
     rb->pixel_count = 0;
-    rb->pixel_cap = 0;
-    memset(rb->tile_mask, 0, sizeof(rb->tile_mask));
+    rb->pixel_cap   = 0;
+    orb_frame_psram_free(rb->tiles);
+    rb->tiles      = NULL;
     rb->tile_count = 0;
+    rb->tile_cap   = 0;
+    memset(rb->tile_mask, 0, sizeof(rb->tile_mask));
     rb->dirty_rect_count = 0;
-    rb->dirty_area_px = 0;
-    rb->capped = false;
+    rb->dirty_area_px    = 0;
+    rb->capped           = false;
 
-    rib_build_scratch_t *sc = (rib_build_scratch_t *)orb_frame_psram_calloc(1, sizeof(rib_build_scratch_t));
+    rib_build_scratch_t *sc = (rib_build_scratch_t *)rib_fast_sram_calloc(
+        sizeof(rib_build_scratch_t), 20u * 1024u);
     if (!sc) {
         orb_frame_ribbon_clear(rb);
         return false;
     }
+
+    rib_cpu_boost_enter(rb);
 
     uint8_t max_s = meta->fx.ribbons.stroke_count;
     if (max_s > ORB_MEDIA_MAX_STROKES) max_s = ORB_MEDIA_MAX_STROKES;
@@ -629,20 +873,20 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
     }
 
     if (sc->stroke_count == 0u) {
-        orb_frame_psram_free(sc);
+        rib_cpu_boost_exit(rb);
+        rib_fast_free(sc);
         orb_frame_ribbon_clear(rb);
         return true;
     }
 
-    /* Compute flow amplitude (14..20 px, default 18 px) & speed (default ~0.65 Hz) */
+    /* Flow amplitude (14..22 px, default 18 px) & speed (default ~0.65 Hz) */
     float amp = (meta->fx.ribbons.amp > 0.1f) ? (meta->fx.ribbons.amp * 2.25f) : 18.0f;
     rb->flow_amp_px = clampf_val(amp, 14.0f, 22.0f);
 
     float spd = (meta->fx.ribbons.speed > 0.05f) ? (meta->fx.ribbons.speed * 1.3f) : 0.65f;
     rb->cycle_rate_hz = clampf_val(spd, 0.25f, 2.0f);
 
-    /* Determine cross-section half-width and smoothly auto-narrow if many long strokes
-     * would otherwise saturate ORB_RIBBON_MAX_PIXELS so ALL strokes stay complete end-to-end. */
+    /* Cross-section half-width with smooth auto-narrowing inside ORB_RIBBON_MAX_PIXELS */
     float base_radius = clampf_val(meta->fx.ribbons.radius > 1.0f ? meta->fx.ribbons.radius : 12.0f, 8.0f, 20.0f);
     float feather     = clampf_val(meta->fx.ribbons.feather >= 0.0f ? meta->fx.ribbons.feather : 1.5f, 0.3f, 2.5f);
     float r_eff       = clampf_val(base_radius * (1.0f + 0.45f * feather), 14.0f, 24.0f);
@@ -652,26 +896,28 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
         r_eff = clampf_val(r_eff * scale, 7.5f, r_eff);
         rb->capped = true;
     }
-    float r_core = r_eff * 0.42f;
-    float inv_feather_span = 1.0f / (r_eff - r_core);
-    float r_eff2  = r_eff * r_eff;
-    float r_core2 = r_core * r_core;
+    float r_core      = r_eff * 0.42f;
+    float r_eff2      = r_eff * r_eff;
+    float r_core2     = r_core * r_core;
+    float inv_r2_span = 1.0f / (r_eff2 - r_core2);
+    float blk_r2      = (r_eff + 3.0f) * (r_eff + 3.0f); /* 4x4 sub-block coarse reject radius */
 
     compute_stroke_bboxes(sc, r_eff);
 
     uint32_t cand_tiles = mark_candidate_tiles(sc, r_eff, sc->cand_mask);
     if (cand_tiles == 0u) {
-        orb_frame_psram_free(sc);
+        rib_cpu_boost_exit(rb);
+        rib_fast_free(sc);
         orb_frame_ribbon_clear(rb);
         return true;
     }
 
-    /* Ensure single 512x512 RGB565 working display buffer (reuse across rebuilds) */
     if (!rb->work_buf) {
         rb->work_buf = (uint16_t *)orb_frame_psram_malloc(
             (size_t)ORB_RIBBON_CANVAS_W * (size_t)ORB_RIBBON_CANVAS_H * sizeof(uint16_t));
         if (!rb->work_buf) {
-            orb_frame_psram_free(sc);
+            rib_cpu_boost_exit(rb);
+            rib_fast_free(sc);
             orb_frame_ribbon_clear(rb);
             return false;
         }
@@ -681,15 +927,20 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
     if (cap > ORB_RIBBON_MAX_PIXELS) cap = ORB_RIBBON_MAX_PIXELS;
 
     rb->pixels = (orb_ribbon_px_t *)orb_frame_psram_malloc((size_t)cap * sizeof(orb_ribbon_px_t));
-    if (!rb->pixels) {
-        orb_frame_psram_free(sc);
+    rb->tiles  = (rib_tile_hdr_t *)orb_frame_psram_malloc((size_t)cand_tiles * sizeof(rib_tile_hdr_t));
+    if (!rb->pixels || !rb->tiles) {
+        rib_cpu_boost_exit(rb);
+        rib_fast_free(sc);
         orb_frame_ribbon_clear(rb);
         return false;
     }
     rb->pixel_cap = cap;
+    rb->tile_cap  = cand_tiles;
 
-    /* Tile-by-tile sparse emission (zero full-screen temporary arrays, cache-friendly scan order) */
-    uint32_t emitted = 0;
+    int32_t safe_margin = (int32_t)ceilf(rb->flow_amp_px) + 2;
+
+    /* Tile-by-tile sparse emission with 4x4 sub-block coarse segment culling */
+    uint32_t emitted      = 0;
     uint32_t active_tiles = 0;
 
     for (uint32_t ty = 0; ty < ORB_RIBBON_TILES_Y && emitted < cap; ty++) {
@@ -708,104 +959,161 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
 
             uint32_t tile_start = emitted;
 
-            for (int32_t y = py0; y <= py1 && emitted < cap; y++) {
-                float fy = (float)y;
-                for (int32_t x = px0; x <= px1 && emitted < cap; x++) {
-                    float fx = (float)x;
+            /* Process each 16x16 tile as sixteen 4x4 sub-blocks for fast segment rejection */
+            for (int32_t by = 0; by < (int32_t)ORB_RIBBON_TILE_SIZE && emitted < cap; by += 4) {
+                float bcy = (float)(py0 + by) + 1.5f;
+                for (int32_t bx = 0; bx < (int32_t)ORB_RIBBON_TILE_SIZE && emitted < cap; bx += 4) {
+                    float bcx = (float)(px0 + bx) + 1.5f;
 
-                    /* Track closest segment independently per stroke so overlapping strokes blend smoothly */
-                    uint8_t hit_mask = 0u;
-
+                    uint32_t bseg_n = 0;
                     for (uint32_t k = 0; k < n_seg; k++) {
                         const rib_tile_seg_t *sg = &sc->tile_segs[k];
-                        float apx = fx - sg->x0;
-                        float apy = fy - sg->y0;
-                        float u = (apx * sg->abx + apy * sg->aby) * sg->inv_ab2;
+                        if (bcx + 2.0f < sg->min_x || bcx - 2.0f > sg->max_x ||
+                            bcy + 2.0f < sg->min_y || bcy - 2.0f > sg->max_y) {
+                            continue;
+                        }
+                        float apx = bcx - sg->x0;
+                        float apy = bcy - sg->y0;
+                        float u   = (apx * sg->abx + apy * sg->aby) * sg->inv_ab2;
                         if (u < 0.0f) u = 0.0f;
                         else if (u > 1.0f) u = 1.0f;
-
                         float dx = apx - sg->abx * u;
                         float dy = apy - sg->aby * u;
-                        float d2 = dx * dx + dy * dy;
-                        if (d2 >= r_eff2) continue;
-
-                        uint8_t si = sg->stroke_idx;
-                        uint8_t bit = (uint8_t)(1u << si);
-                        if ((hit_mask & bit) == 0u || d2 < sc->best_d2[si]) {
-                            hit_mask |= bit;
-                            sc->best_d2[si]  = d2;
-                            sc->best_tx[si]  = sg->tx0 + sg->dtx * u;
-                            sc->best_ty[si]  = sg->ty0 + sg->dty * u;
-                            sc->best_arc[si] = sg->arc0 + sg->darc * u;
-                            sc->best_len[si] = sg->total_len;
+                        if (dx * dx + dy * dy <= blk_r2) {
+                            sc->blk_segs[bseg_n++] = (uint8_t)k;
                         }
                     }
+                    if (bseg_n == 0u) continue;
 
-                    if (hit_mask == 0u) continue;
+                    for (int32_t ly = by; ly < by + 4 && emitted < cap; ly++) {
+                        float fy = (float)(py0 + ly);
+                        for (int32_t lx = bx; lx < bx + 4 && emitted < cap; lx++) {
+                            float fx = (float)(px0 + lx);
+                            uint8_t hit_mask = 0u;
+                            uint8_t first_si = 0u;
 
-                    float sum_tx = 0.0f;
-                    float sum_ty = 0.0f;
-                    float max_w  = 0.0f;
+                            for (uint32_t bk = 0; bk < bseg_n; bk++) {
+                                const rib_tile_seg_t *sg = &sc->tile_segs[sc->blk_segs[bk]];
+                                float apx = fx - sg->x0;
+                                float apy = fy - sg->y0;
+                                float u = (apx * sg->abx + apy * sg->aby) * sg->inv_ab2;
+                                if (u < 0.0f) u = 0.0f;
+                                else if (u > 1.0f) u = 1.0f;
 
-                    for (uint8_t s = 0; s < sc->stroke_count; s++) {
-                        if ((hit_mask & (uint8_t)(1u << s)) == 0u) continue;
-                        float d2 = sc->best_d2[s];
-                        float w_rad;
-                        if (d2 <= r_core2) {
-                            w_rad = 1.0f;
-                        } else {
-                            float d = sqrtf(d2);
-                            float t = (d - r_core) * inv_feather_span;
-                            w_rad = 1.0f - smoothstep01(t);
+                                float dx = apx - sg->abx * u;
+                                float dy = apy - sg->aby * u;
+                                float d2 = dx * dx + dy * dy;
+                                if (d2 >= r_eff2) continue;
+
+                                uint8_t si = sg->stroke_idx;
+                                uint8_t bit = (uint8_t)(1u << si);
+                                if ((hit_mask & bit) == 0u || d2 < sc->best_d2[si]) {
+                                    hit_mask |= bit;
+                                    first_si = si;
+                                    sc->best_d2[si]  = d2;
+                                    sc->best_tx[si]  = sg->tx0 + sg->dtx * u;
+                                    sc->best_ty[si]  = sg->ty0 + sg->dty * u;
+                                    sc->best_arc[si] = sg->arc0 + sg->darc * u;
+                                }
+                            }
+
+                            if (hit_mask == 0u) continue;
+
+                            float out_tx, out_ty, max_w;
+                            if ((hit_mask & (uint8_t)(hit_mask - 1u)) == 0u) {
+                                const rib_poly_t *st = &sc->strokes[first_si];
+                                float d2 = sc->best_d2[first_si];
+                                float w_rad = (d2 <= r_core2)
+                                            ? 1.0f
+                                            : (1.0f - smoothstep01((d2 - r_core2) * inv_r2_span));
+                                float w_end = 1.0f;
+                                if (st->inv_taper > 0.0f) {
+                                    float a_pos = sc->best_arc[first_si];
+                                    if (a_pos < st->taper) {
+                                        w_end *= smoothstep01(a_pos * st->inv_taper);
+                                    }
+                                    float rem_len = st->total_len - a_pos;
+                                    if (rem_len < st->taper) {
+                                        w_end *= smoothstep01(rem_len * st->inv_taper);
+                                    }
+                                }
+                                max_w = w_rad * w_end;
+                                if (max_w <= 0.005f) continue;
+                                out_tx = sc->best_tx[first_si];
+                                out_ty = sc->best_ty[first_si];
+                            } else {
+                                float sum_tx = 0.0f;
+                                float sum_ty = 0.0f;
+                                max_w = 0.0f;
+                                for (uint8_t s = 0; s < sc->stroke_count; s++) {
+                                    if ((hit_mask & (uint8_t)(1u << s)) == 0u) continue;
+                                    const rib_poly_t *st = &sc->strokes[s];
+                                    float d2 = sc->best_d2[s];
+                                    float w_rad = (d2 <= r_core2)
+                                                ? 1.0f
+                                                : (1.0f - smoothstep01((d2 - r_core2) * inv_r2_span));
+                                    float w_end = 1.0f;
+                                    if (st->inv_taper > 0.0f) {
+                                        float a_pos = sc->best_arc[s];
+                                        if (a_pos < st->taper) {
+                                            w_end *= smoothstep01(a_pos * st->inv_taper);
+                                        }
+                                        float rem_len = st->total_len - a_pos;
+                                        if (rem_len < st->taper) {
+                                            w_end *= smoothstep01(rem_len * st->inv_taper);
+                                        }
+                                    }
+                                    float w = w_rad * w_end;
+                                    if (w <= 0.005f) continue;
+                                    sum_tx += sc->best_tx[s] * w;
+                                    sum_ty += sc->best_ty[s] * w;
+                                    if (w > max_w) max_w = w;
+                                }
+                                if (max_w <= 0.005f) continue;
+                                float norm = sqrtf(sum_tx * sum_tx + sum_ty * sum_ty);
+                                if (norm < 1e-4f) continue;
+                                float inv_n = 1.0f / norm;
+                                out_tx = sum_tx * inv_n;
+                                out_ty = sum_ty * inv_n;
+                            }
+
+                            float ftx = out_tx * 127.0f;
+                            float fty = out_ty * 127.0f;
+                            int32_t qtx = (int32_t)(ftx >= 0.0f ? (ftx + 0.5f) : (ftx - 0.5f));
+                            int32_t qty = (int32_t)(fty >= 0.0f ? (fty + 0.5f) : (fty - 0.5f));
+                            if (qtx < -127) qtx = -127;
+                            else if (qtx > 127) qtx = 127;
+                            if (qty < -127) qty = -127;
+                            else if (qty > 127) qty = 127;
+
+                            int32_t alpha_u8 = (int32_t)(max_w * 255.0f + 0.5f);
+                            if (alpha_u8 < 1) continue;
+                            if (alpha_u8 > 255) alpha_u8 = 255;
+
+                            orb_ribbon_px_t *dst = &rb->pixels[emitted++];
+                            dst->lxy   = (uint8_t)(((uint32_t)ly << 4) | (uint32_t)lx);
+                            dst->tx    = (int8_t)qtx;
+                            dst->ty    = (int8_t)qty;
+                            dst->alpha = (uint8_t)alpha_u8;
                         }
-
-                        /* Gentle root/tip longitudinal fade so flow enters and dissolves without hard seam */
-                        float L = sc->best_len[s];
-                        float taper = r_eff * 0.85f;
-                        if (taper > L * 0.22f) taper = L * 0.22f;
-                        float w_end = 1.0f;
-                        if (taper > 1.0f) {
-                            float a_pos = sc->best_arc[s];
-                            float w_start = smoothstep01(a_pos / taper);
-                            float w_stop  = smoothstep01((L - a_pos) / taper);
-                            w_end = w_start * w_stop;
-                        }
-
-                        float w = w_rad * w_end;
-                        if (w <= 0.005f) continue;
-
-                        sum_tx += sc->best_tx[s] * w;
-                        sum_ty += sc->best_ty[s] * w;
-                        if (w > max_w) max_w = w;
                     }
-
-                    uint32_t alpha_u8 = (uint32_t)lroundf(max_w * 255.0f);
-                    if (alpha_u8 < 2u) continue;
-                    if (alpha_u8 > 255u) alpha_u8 = 255u;
-
-                    float tlen = sqrtf(sum_tx * sum_tx + sum_ty * sum_ty);
-                    if (tlen < 1e-4f) continue;
-                    float inv_t = 127.0f / tlen;
-                    int32_t qtx = (int32_t)lroundf(sum_tx * inv_t);
-                    int32_t qty = (int32_t)lroundf(sum_ty * inv_t);
-                    if (qtx < -127) qtx = -127;
-                    else if (qtx > 127) qtx = 127;
-                    if (qty < -127) qty = -127;
-                    else if (qty > 127) qty = 127;
-
-                    orb_ribbon_px_t *dst = &rb->pixels[emitted++];
-                    dst->x     = (uint16_t)x;
-                    dst->y     = (uint16_t)y;
-                    dst->tx    = (int8_t)qtx;
-                    dst->ty    = (int8_t)qty;
-                    dst->alpha = (uint8_t)alpha_u8;
-                    dst->pad   = 0u;
                 }
             }
 
             if (emitted > tile_start) {
                 rb->tile_mask[ty] |= (1u << tx);
-                active_tiles++;
+                bool is_interior = (px0 >= safe_margin) &&
+                                   (py0 >= safe_margin) &&
+                                   (px1 + safe_margin < (int32_t)ORB_RIBBON_CANVAS_W - 1) &&
+                                   (py1 + safe_margin < (int32_t)ORB_RIBBON_CANVAS_H - 1);
+                rib_tile_hdr_t *th = &rb->tiles[active_tiles++];
+                th->tx       = (uint8_t)tx;
+                th->ty       = (uint8_t)ty;
+                th->interior = is_interior ? 1u : 0u;
+                th->pad      = 0u;
+                th->count    = (uint16_t)(emitted - tile_start);
+                th->pad2     = 0u;
+                th->offset   = tile_start;
             }
         }
     }
@@ -817,20 +1125,22 @@ bool orb_frame_ribbon_build(orb_frame_ribbon_t *rb,
     rb->pixel_count = emitted;
     rb->tile_count  = active_tiles;
 
-    if (rb->pixel_count == 0u) {
-        orb_frame_psram_free(sc);
+    if (rb->pixel_count == 0u || rb->tile_count == 0u) {
+        rib_cpu_boost_exit(rb);
+        rib_fast_free(sc);
         orb_frame_ribbon_clear(rb);
         return true;
     }
 
     merge_dirty_tiles(rb, sc);
-    orb_frame_psram_free(sc);
+    rib_fast_free(sc);
 
     /* Seed untouched background pixels once from src_512 and render initial phase */
     memcpy(rb->work_buf, src_512,
            (size_t)ORB_RIBBON_CANVAS_W * (size_t)ORB_RIBBON_CANVAS_H * sizeof(uint16_t));
-    rb->phase_q12 = 0u;
+    rb->phase_q12     = 0u;
     rb->phase_rem_num = 0u;
+    rib_cpu_boost_exit(rb);
     (void)orb_frame_ribbon_render_phase(rb, src_512, rb->phase_q12);
     return true;
 }
@@ -847,85 +1157,60 @@ bool orb_frame_ribbon_render_phase(orb_frame_ribbon_t *rb,
                                    const uint16_t *src_512,
                                    uint32_t phase_q12)
 {
-    if (!rb || !src_512 || !rb->work_buf || !rb->pixels || rb->pixel_count == 0u) {
+    if (!rb || !src_512 || !rb->work_buf || !rb->pixels || !rb->tiles ||
+        rb->pixel_count == 0u || rb->tile_count == 0u) {
         return false;
     }
 
     uint32_t p0_q12 = phase_q12 & 0xFFFu;
     uint32_t p1_q12 = (p0_q12 + 2048u) & 0xFFFu;
 
-    /* Triangle cross-fade window w0 = 1 - |2 * p0 - 1| in [0..256]:
-     *   p0 = 0 (wrap point)    -> w0 = 0   (100% phase 1 at mid-cycle 0.5)
-     *   p0 = 0.5 (mid-cycle)   -> w0 = 256 (100% phase 0, hiding phase 1 wrap!) */
+    /* Triangle cross-fade window w0_5 = 1 - |2 * p0 - 1| quantized to [0..32] */
     int32_t dist = (int32_t)p0_q12 - 2048;
     if (dist < 0) dist = -dist;
-    uint32_t w0 = (uint32_t)(2048 - dist) >> 3;
-    uint32_t w1 = 256u - w0;
+    uint32_t w0_5 = (uint32_t)(2048 - dist + 32) >> 6;
+    if (w0_5 > 32u) w0_5 = 32u;
+    uint32_t w1_5 = 32u - w0_5;
 
-    /* Precompute Q8 unit-tangent displacement scales ONCE per frame.
-     * tx, ty are stored in [-127, 127], so multiply by 128/127 to get exact amplitude. */
     int32_t amp_q8_norm = (int32_t)lroundf(rb->flow_amp_px * (256.0f * 128.0f / 127.0f));
     int32_t scale0_q8   = (int32_t)(((int64_t)amp_q8_norm * (int64_t)p0_q12) >> 12);
     int32_t scale1_q8   = (int32_t)(((int64_t)amp_q8_norm * (int64_t)p1_q12) >> 12);
 
-    const orb_ribbon_px_t *px = rb->pixels;
-    uint32_t count = rb->pixel_count;
+    rib_cpu_boost_enter(rb);
+
+    const uint32_t n_tiles = rb->tile_count;
+    const rib_tile_hdr_t *th = rb->tiles;
     uint16_t *dst_buf = rb->work_buf;
 
-    for (uint32_t i = 0; i < count; i++, px++) {
-        int32_t bx_q8 = (int32_t)px->x << 8;
-        int32_t by_q8 = (int32_t)px->y << 8;
-
-        uint32_t r_flow, g_flow, b_flow;
-        if (w0 == 0u) {
-            int32_t sx1_q8 = bx_q8 - ((int32_t)px->tx * scale1_q8) / 128;
-            int32_t sy1_q8 = by_q8 - ((int32_t)px->ty * scale1_q8) / 128;
-            sample_rgb565_q8(src_512, sx1_q8, sy1_q8, &r_flow, &g_flow, &b_flow);
-        } else if (w0 == 256u) {
-            int32_t sx0_q8 = bx_q8 - ((int32_t)px->tx * scale0_q8) / 128;
-            int32_t sy0_q8 = by_q8 - ((int32_t)px->ty * scale0_q8) / 128;
-            sample_rgb565_q8(src_512, sx0_q8, sy0_q8, &r_flow, &g_flow, &b_flow);
-        } else {
-            uint32_t r0, g0, b0, r1, g1, b1;
-            int32_t sx0_q8 = bx_q8 - ((int32_t)px->tx * scale0_q8) / 128;
-            int32_t sy0_q8 = by_q8 - ((int32_t)px->ty * scale0_q8) / 128;
-            int32_t sx1_q8 = bx_q8 - ((int32_t)px->tx * scale1_q8) / 128;
-            int32_t sy1_q8 = by_q8 - ((int32_t)px->ty * scale1_q8) / 128;
-            sample_rgb565_q8(src_512, sx0_q8, sy0_q8, &r0, &g0, &b0);
-            sample_rgb565_q8(src_512, sx1_q8, sy1_q8, &r1, &g1, &b1);
-            r_flow = (r0 * w0 + r1 * w1 + 128u) >> 8;
-            g_flow = (g0 * w0 + g1 * w1 + 128u) >> 8;
-            b_flow = (b0 * w0 + b1 * w1 + 128u) >> 8;
+    if (w0_5 == 0u || w0_5 == 32u) {
+        int32_t sc_q8 = (w0_5 == 32u) ? scale0_q8 : scale1_q8;
+        for (uint32_t ti = 0; ti < n_tiles; ti++, th++) {
+            const orb_ribbon_px_t *tpx = rb->pixels + th->offset;
+            uint32_t px0 = (uint32_t)th->tx * ORB_RIBBON_TILE_SIZE;
+            uint32_t py0 = (uint32_t)th->ty * ORB_RIBBON_TILE_SIZE;
+            if (th->interior) {
+                render_tile_single_interior(tpx, th->count, px0, py0, src_512, dst_buf, sc_q8);
+            } else {
+                render_tile_clamped(tpx, th->count, (int32_t)px0, (int32_t)py0,
+                                    src_512, dst_buf, scale0_q8, scale1_q8, w0_5, w1_5);
+            }
         }
-
-        size_t dst_idx = ((size_t)px->y << 9) | (size_t)px->x;
-        uint32_t a = px->alpha;
-        uint32_t r_out, g_out, b_out;
-        if (a >= 255u) {
-            r_out = r_flow;
-            g_out = g_flow;
-            b_out = b_flow;
-        } else {
-            uint32_t sp = src_512[dst_idx];
-            uint32_t sr = (sp >> 11) << 8;
-            uint32_t sg = ((sp >> 5) & 0x3Fu) << 8;
-            uint32_t sb = (sp & 0x1Fu) << 8;
-            uint32_t ia = 256u - a;
-            r_out = (sr * ia + r_flow * a + 128u) >> 8;
-            g_out = (sg * ia + g_flow * a + 128u) >> 8;
-            b_out = (sb * ia + b_flow * a + 128u) >> 8;
+    } else {
+        for (uint32_t ti = 0; ti < n_tiles; ti++, th++) {
+            const orb_ribbon_px_t *tpx = rb->pixels + th->offset;
+            uint32_t px0 = (uint32_t)th->tx * ORB_RIBBON_TILE_SIZE;
+            uint32_t py0 = (uint32_t)th->ty * ORB_RIBBON_TILE_SIZE;
+            if (th->interior) {
+                render_tile_dual_interior(tpx, th->count, px0, py0, src_512, dst_buf,
+                                          scale0_q8, scale1_q8, w0_5, w1_5);
+            } else {
+                render_tile_clamped(tpx, th->count, (int32_t)px0, (int32_t)py0,
+                                    src_512, dst_buf, scale0_q8, scale1_q8, w0_5, w1_5);
+            }
         }
-
-        uint32_t d  = k_bayer4_q8[px->y & 3u][px->x & 3u];
-        uint32_t r5 = (r_out + d) >> 8;
-        uint32_t g6 = (g_out + d) >> 8;
-        uint32_t b5 = (b_out + d) >> 8;
-        if (r5 > 31u) r5 = 31u;
-        if (g6 > 63u) g6 = 63u;
-        if (b5 > 31u) b5 = 31u;
-        dst_buf[dst_idx] = (uint16_t)((r5 << 11) | (g6 << 5) | b5);
     }
 
+    rib_cpu_boost_exit(rb);
     return true;
 }
 
@@ -949,7 +1234,8 @@ bool orb_frame_ribbon_step(orb_frame_ribbon_t *rb,
 
 bool orb_frame_ribbon_is_active(const orb_frame_ribbon_t *rb)
 {
-    return rb && rb->work_buf != NULL && rb->pixels != NULL && rb->pixel_count > 0u;
+    return rb && rb->work_buf != NULL && rb->pixels != NULL &&
+           rb->tiles != NULL && rb->pixel_count > 0u && rb->tile_count > 0u;
 }
 
 const uint16_t *orb_frame_ribbon_get_frame(const orb_frame_ribbon_t *rb)
@@ -992,6 +1278,9 @@ void orb_frame_ribbon_get_stats(const orb_frame_ribbon_t *rb, orb_ribbon_stats_t
     }
     if (rb->pixels) {
         bytes += (size_t)rb->pixel_cap * sizeof(orb_ribbon_px_t);
+    }
+    if (rb->tiles) {
+        bytes += (size_t)rb->tile_cap * sizeof(rib_tile_hdr_t);
     }
     out->psram_bytes = bytes;
 }

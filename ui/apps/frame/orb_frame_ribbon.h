@@ -18,10 +18,11 @@ extern "C" {
  *    fog, sheen, or full-screen distortion).
  *  - Zero-copy idle mode: when no ribbon strokes are active, allocates 0 B of
  *    PSRAM working buffers and emits 0 dirty rectangles.
- *  - Strictly bounded PSRAM budget: sparse 8-byte active pixel table capped at
- *    ORB_RIBBON_MAX_PIXELS (40,000 px = 312.5 KB) + single 512x512 RGB565 work
- *    buffer (512 KB), tile-by-tile construction with zero full-screen staging
- *    arrays (< 860 KB total peak PSRAM even for 5 cross-screen strokes).
+ *  - Strictly bounded PSRAM budget: sparse 4-byte tile-local active pixel table
+ *    capped at ORB_RIBBON_MAX_PIXELS (40,000 px = 156.25 KB) + compact tile headers
+ *    (<= 12 KB) + single 512x512 RGB565 work buffer (512 KB), tile-by-tile
+ *    construction with zero full-screen staging arrays (< 685 KB total steady-state
+ *    PSRAM even for 5 cross-screen strokes).
  *  - Dirty-tile invalidation: merges active 16x16 tiles into <= 24 tight
  *    rectangles in 512x512 canvas coordinates for partial `lv_obj_invalidate_area`.
  */

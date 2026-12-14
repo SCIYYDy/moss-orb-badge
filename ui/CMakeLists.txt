@@ -44,7 +44,7 @@ if(ESP_PLATFORM)
         SRCS ${ORB_UI_SRCS}
         INCLUDE_DIRS "."
         REQUIRES lvgl
-        PRIV_REQUIRES svc orb_net orb_ota espressif__dl_fft
+        PRIV_REQUIRES svc orb_net orb_ota espressif__dl_fft esp_pm
     )
     set_property(TARGET ${COMPONENT_LIB} PROPERTY LINK_INTERFACE_MULTIPLICITY 4)
 else()
