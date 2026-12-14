@@ -44,6 +44,16 @@ typedef struct {
 
 void orb_frame_live_get_stats(orb_frame_live_stats_t *out);
 
+/**
+ * Format user-facing Chinese error messages for Frame ASR and ImageGen failures.
+ * Exposed for direct offline unit testing of error-to-toast mapping.
+ */
+void orb_frame_live_format_asr_error(int rc, int http_status, bool empty_text,
+                                     char *out_buf, size_t out_cap);
+
+void orb_frame_live_format_gen_error(int rc, int api_http_status, int dl_http_status,
+                                     int fail_stage, char *out_buf, size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

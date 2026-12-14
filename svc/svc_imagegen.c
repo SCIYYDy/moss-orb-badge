@@ -104,6 +104,14 @@ static const svc_img_preset_t s_presets[SVC_IMG_PRESET_COUNT] = {
     },
 };
 
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
 static char *dup_net_str(const char *s)
 {
     if (!s) return NULL;
@@ -111,6 +119,105 @@ static char *dup_net_str(const char *s)
     char *out = (char *)orb_net_malloc(n + 1);
     if (out) memcpy(out, s, n + 1);
     return out;
+}
+
+static char *extract_api_error_msg(const uint8_t *body, size_t body_len, const char *fallback)
+{
+    if (body && body_len > 0) {
+        cJSON *root = cJSON_ParseWithLength((const char *)body, body_len);
+        if (root) {
+            const char *msg = NULL;
+            const cJSON *jerr = cJSON_GetObjectItemCaseSensitive(root, "error");
+            if (cJSON_IsObject(jerr)) {
+                const cJSON *jm = cJSON_GetObjectItemCaseSensitive(jerr, "message");
+                if (cJSON_IsString(jm) && jm->valuestring && jm->valuestring[0]) {
+                    msg = jm->valuestring;
+                }
+            } else if (cJSON_IsString(jerr) && jerr->valuestring && jerr->valuestring[0]) {
+                msg = jerr->valuestring;
+            }
+            if (!msg) {
+                const cJSON *jm = cJSON_GetObjectItemCaseSensitive(root, "message");
+                if (cJSON_IsString(jm) && jm->valuestring && jm->valuestring[0]) {
+                    msg = jm->valuestring;
+                }
+            }
+            if (!msg) {
+                const cJSON *jd = cJSON_GetObjectItemCaseSensitive(root, "detail");
+                if (cJSON_IsString(jd) && jd->valuestring && jd->valuestring[0]) {
+                    msg = jd->valuestring;
+                }
+            }
+            if (msg) {
+                size_t len = strlen(msg);
+                if (len > 160U) len = 160U;
+                char *out = (char *)orb_net_malloc(len + 1U);
+                if (out) {
+                    for (size_t i = 0; i < len; i++) {
+                        char c = msg[i];
+                        out[i] = (c == '\r' || c == '\n') ? ' ' : c;
+                    }
+                    out[len] = '\0';
+                }
+                cJSON_Delete(root);
+                return out;
+            }
+            cJSON_Delete(root);
+        }
+    }
+    return dup_net_str(fallback);
+}
+
+static bool is_png_signature(const uint8_t *data, size_t len)
+{
+    static const uint8_t k_png_sig[8] = {0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A};
+    return (data && len >= 8U && memcmp(data, k_png_sig, 8U) == 0);
+}
+
+static bool is_valid_baseline_jpeg_512(const uint8_t *data, size_t len)
+{
+    if (!data || len < 16U || len > SVC_IMG_MAX_JPEG_BYTES) return false;
+    if (data[0] != 0xFF || data[1] != 0xD8) return false;
+
+    size_t pos = 2U;
+    bool found_sof0 = false;
+    while (pos + 1U < len) {
+        if (data[pos] != 0xFF) return false;
+        while (pos < len && data[pos] == 0xFF) pos++;
+        if (pos >= len) return false;
+        uint8_t marker = data[pos++];
+
+        if (marker == 0xD9 || marker == 0xDA) { /* EOI / SOS */
+            break;
+        }
+        if (marker == 0xD8 || marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+            continue;
+        }
+        if (pos + 2U > len) return false;
+        uint16_t seg_len = (uint16_t)(((uint16_t)data[pos] << 8) | data[pos + 1U]);
+        if (seg_len < 2U || pos + seg_len > len) return false;
+
+        if (marker == 0xC0) { /* SOF0: Baseline DCT */
+            if (seg_len < 8U) return false;
+            uint8_t prec = data[pos + 2U];
+            uint16_t h = (uint16_t)(((uint16_t)data[pos + 3U] << 8) | data[pos + 4U]);
+            uint16_t w = (uint16_t)(((uint16_t)data[pos + 5U] << 8) | data[pos + 6U]);
+            uint8_t ncomp = data[pos + 7U];
+            if (prec != 8U || ncomp != 3U ||
+                w != SVC_IMG_TARGET_SIZE || h != SVC_IMG_TARGET_SIZE) {
+                return false;
+            }
+            found_sof0 = true;
+        } else if ((marker >= 0xC1 && marker <= 0xC3) ||
+                   (marker >= 0xC5 && marker <= 0xC7) ||
+                   (marker >= 0xC9 && marker <= 0xCB) ||
+                   (marker >= 0xCD && marker <= 0xCF)) {
+            /* Progressive / Extended / Lossless SOF unsupported by tjpgd */
+            return false;
+        }
+        pos += seg_len;
+    }
+    return found_sof0;
 }
 
 static void put_le16(uint8_t *p, uint16_t v)
@@ -278,17 +385,22 @@ int svc_imagegen_write_orbm(const char *target_path,
     put_le32(crc_le, crc);
 
     /* Write atomically to sibling incoming.orbm, then rename -> target_path */
-    char tmp_path[512];
+    size_t tmp_cap = strlen(target_path) + 32U;
+    char *tmp_path = (char *)orb_net_malloc(tmp_cap);
+    if (!tmp_path) return ORB_NET_ERR_NOMEM;
     const char *slash = strrchr(target_path, '/');
     if (slash) {
         size_t dir_len = (size_t)(slash - target_path);
-        snprintf(tmp_path, sizeof(tmp_path), "%.*s/incoming.orbm", (int)dir_len, target_path);
+        snprintf(tmp_path, tmp_cap, "%.*s/incoming.orbm", (int)dir_len, target_path);
     } else {
-        snprintf(tmp_path, sizeof(tmp_path), "incoming.orbm");
+        snprintf(tmp_path, tmp_cap, "incoming.orbm");
     }
 
     FILE *fp = fopen(tmp_path, "wb");
-    if (!fp) return ORB_NET_ERR_IO;
+    if (!fp) {
+        orb_net_free(tmp_path);
+        return ORB_NET_ERR_IO;
+    }
 
     bool ok = (fwrite(header, 1, sizeof(header), fp) == sizeof(header)) &&
               (fwrite(meta, 1, meta_len, fp) == meta_len) &&
@@ -300,13 +412,16 @@ int svc_imagegen_write_orbm(const char *target_path,
 
     if (!ok) {
         remove(tmp_path);
+        orb_net_free(tmp_path);
         return ORB_NET_ERR_IO;
     }
 
     if (rename(tmp_path, target_path) != 0) {
         remove(tmp_path);
+        orb_net_free(tmp_path);
         return ORB_NET_ERR_IO;
     }
+    orb_net_free(tmp_path);
 
     if (out_total_bytes) {
         *out_total_bytes = sizeof(header) + meta_len + sizeof(idx_entry) + jpeg_len + sizeof(crc_le);
@@ -326,6 +441,12 @@ void svc_imagegen_result_free(svc_imagegen_result_t *res)
     res->error_msg = NULL;
 }
 
+typedef struct {
+    char key_buf[256];
+    char prompt_buf[1536];
+    char auth_val[300];
+} imagegen_scratch_t;
+
 int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *out_res)
 {
     if (!req || !out_res) return ORB_NET_ERR_INVALID;
@@ -339,32 +460,44 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     uint32_t dl_to = req->dl_timeout_ms ? req->dl_timeout_ms : 60000;
     uint8_t quality = req->jpeg_quality ? req->jpeg_quality : 88;
 
-    char key_buf[256] = {0};
+    imagegen_scratch_t *sc = (imagegen_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) {
+        out_res->err = ORB_NET_ERR_NOMEM;
+        out_res->fail_stage = SVC_IMG_STAGE_CONFIG;
+        out_res->error_msg = dup_net_str("Out of memory preparing image request");
+        return out_res->err;
+    }
+
     const char *key = (req->api_key && req->api_key[0]) ? req->api_key : NULL;
     if (!key) {
-        if (!orb_net_get_api_key(key_buf, sizeof(key_buf))) {
+        if (!orb_net_get_api_key(sc->key_buf, sizeof(sc->key_buf))) {
+            secure_zero(sc, sizeof(*sc));
+            orb_net_free(sc);
             out_res->err = ORB_NET_ERR_INVALID;
+            out_res->fail_stage = SVC_IMG_STAGE_CONFIG;
             out_res->error_msg = dup_net_str("MOSS API key not configured");
             return out_res->err;
         }
-        key = key_buf;
+        key = sc->key_buf;
     }
 
-    char prompt_buf[1536];
-    svc_imagegen_format_prompt(preset->id, req->user_text, prompt_buf, sizeof(prompt_buf));
+    svc_imagegen_format_prompt(preset->id, req->user_text, sc->prompt_buf, sizeof(sc->prompt_buf));
 
     cJSON *root = cJSON_CreateObject();
     cJSON *wm = cJSON_CreateObject();
     if (!root || !wm) {
         cJSON_Delete(root);
         cJSON_Delete(wm);
-        memset(key_buf, 0, sizeof(key_buf));
+        secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         out_res->err = ORB_NET_ERR_NOMEM;
+        out_res->fail_stage = SVC_IMG_STAGE_API;
+        out_res->error_msg = dup_net_str("Out of memory building image request");
         return out_res->err;
     }
 
     cJSON_AddStringToObject(root, "model", model);
-    cJSON_AddStringToObject(root, "prompt", prompt_buf);
+    cJSON_AddStringToObject(root, "prompt", sc->prompt_buf);
     cJSON_AddStringToObject(root, "negative_prompt", preset->negative_prompt);
     cJSON_AddBoolToObject(root, "prompt_enhance", req->prompt_enhance ? 1 : 0);
     cJSON_AddStringToObject(root, "size", "512x512");
@@ -379,15 +512,17 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) {
-        memset(key_buf, 0, sizeof(key_buf));
+        secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         out_res->err = ORB_NET_ERR_NOMEM;
+        out_res->fail_stage = SVC_IMG_STAGE_API;
+        out_res->error_msg = dup_net_str("Out of memory serializing image request");
         return out_res->err;
     }
 
-    char auth_val[300];
-    snprintf(auth_val, sizeof(auth_val), "Bearer %s", key);
+    snprintf(sc->auth_val, sizeof(sc->auth_val), "Bearer %s", key);
     orb_http_header_t hdrs[2] = {
-        {.name = "Authorization", .value = auth_val},
+        {.name = "Authorization", .value = sc->auth_val},
         {.name = "Content-Type",  .value = "application/json"},
     };
 
@@ -397,12 +532,13 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     out_res->api_ms = (uint32_t)(orb_net_now_ms() - t0);
     out_res->http_status = api_resp.status_code;
     free(body);
-    memset(key_buf, 0, sizeof(key_buf));
-    memset(auth_val, 0, sizeof(auth_val));
+    secure_zero(sc, sizeof(*sc));
+    orb_net_free(sc);
 
     if (rc != ORB_NET_OK || api_resp.status_code < 200 || api_resp.status_code >= 300) {
         out_res->err = (rc != ORB_NET_OK) ? rc : ORB_NET_ERR_IO;
-        out_res->error_msg = dup_net_str(api_resp.body ? (const char *)api_resp.body : "Image API failed");
+        out_res->fail_stage = SVC_IMG_STAGE_API;
+        out_res->error_msg = extract_api_error_msg(api_resp.body, api_resp.body_len, "Image API failed");
         orb_http_response_free(&api_resp);
         return out_res->err;
     }
@@ -412,6 +548,7 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     orb_http_response_free(&api_resp);
     if (!jresp) {
         out_res->err = ORB_NET_ERR_IO;
+        out_res->fail_stage = SVC_IMG_STAGE_PARSE;
         out_res->error_msg = dup_net_str("Invalid image API JSON");
         return out_res->err;
     }
@@ -422,6 +559,7 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     if (!cJSON_IsString(jurl) || !jurl->valuestring || jurl->valuestring[0] == '\0') {
         cJSON_Delete(jresp);
         out_res->err = ORB_NET_ERR_IO;
+        out_res->fail_stage = SVC_IMG_STAGE_PARSE;
         out_res->error_msg = dup_net_str("Missing data[0].url");
         return out_res->err;
     }
@@ -429,45 +567,95 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
     cJSON_Delete(jresp);
     if (!img_url) {
         out_res->err = ORB_NET_ERR_NOMEM;
+        out_res->fail_stage = SVC_IMG_STAGE_PARSE;
+        out_res->error_msg = dup_net_str("Out of memory copying image URL");
         return out_res->err;
     }
 
-    /* Immediately download PNG into PSRAM (512x512 PNG ~= 770 KB; cap 4 MB) */
+    /* Immediately download PNG/JPEG into PSRAM (512x512 PNG ~= 770 KB; cap 4 MB).
+     * Retry once after 400 ms on transient transport or 5xx/408/429 failure. */
     uint64_t t_dl = orb_net_now_ms();
     orb_http_response_t dl_resp = {0};
-    rc = orb_http_get_to_mem(img_url, NULL, 0, conn_to, dl_to, 4 * 1024 * 1024, &dl_resp);
+    for (int attempt = 0; attempt < 2; attempt++) {
+        memset(&dl_resp, 0, sizeof(dl_resp));
+        rc = orb_http_get_to_mem(img_url, NULL, 0, conn_to, dl_to, 4 * 1024 * 1024, &dl_resp);
+        out_res->dl_http_status = dl_resp.status_code;
+        if (rc == ORB_NET_OK && dl_resp.status_code >= 200 && dl_resp.status_code < 300 &&
+            dl_resp.body && dl_resp.body_len > 0) {
+            break;
+        }
+        bool transient =
+            (rc == ORB_NET_ERR_IO || rc == ORB_NET_ERR_TIMEOUT || rc == ORB_NET_ERR_CLOSED) ||
+            (rc == ORB_NET_OK && (dl_resp.status_code == 408 || dl_resp.status_code == 429 ||
+                                  (dl_resp.status_code >= 500 && dl_resp.status_code < 600)));
+        if (attempt == 0 && transient) {
+            orb_http_response_free(&dl_resp);
+            orb_net_sleep_ms(400);
+            continue;
+        }
+        break;
+    }
     out_res->download_ms = (uint32_t)(orb_net_now_ms() - t_dl);
     orb_net_free(img_url);
 
-    if (rc != ORB_NET_OK || dl_resp.status_code < 200 || dl_resp.status_code >= 300 || !dl_resp.body) {
+    if (rc != ORB_NET_OK || dl_resp.status_code < 200 || dl_resp.status_code >= 300 ||
+        !dl_resp.body || dl_resp.body_len == 0) {
         out_res->err = (rc != ORB_NET_OK) ? rc : ORB_NET_ERR_IO;
-        out_res->error_msg = dup_net_str("Failed to download generated PNG");
+        out_res->fail_stage = SVC_IMG_STAGE_DOWNLOAD;
+        out_res->error_msg = dup_net_str("Failed to download generated image");
         orb_http_response_free(&dl_resp);
         return out_res->err;
     }
     out_res->png_bytes = dl_resp.body_len;
 
-    /* Decode PNG -> encode 512x512 baseline 4:2:0 JPEG (<= 256 KB) in PSRAM */
+    /* Decode PNG -> encode 512x512 baseline 4:2:0 JPEG (<= 256 KB) in PSRAM,
+     * or pass through directly if server returned a valid 512x512 baseline JPEG. */
     uint64_t t_tr = orb_net_now_ms();
-    rc = orb_net_png_to_jpeg(
-        dl_resp.body, dl_resp.body_len,
-        SVC_IMG_TARGET_SIZE, SVC_IMG_TARGET_SIZE,
-        quality, SVC_IMG_MAX_JPEG_BYTES,
-        &out_res->jpeg_data, &out_res->jpeg_len
-    );
-    out_res->transcode_ms = (uint32_t)(orb_net_now_ms() - t_tr);
-    orb_http_response_free(&dl_resp);
-
-    if (rc != ORB_NET_OK) {
-        out_res->err = rc;
-        out_res->error_msg = dup_net_str("PNG->JPEG transcode failed");
-        return rc;
+    if (is_png_signature(dl_resp.body, dl_resp.body_len)) {
+        rc = orb_net_png_to_jpeg(
+            dl_resp.body, dl_resp.body_len,
+            SVC_IMG_TARGET_SIZE, SVC_IMG_TARGET_SIZE,
+            quality, SVC_IMG_MAX_JPEG_BYTES,
+            &out_res->jpeg_data, &out_res->jpeg_len
+        );
+        out_res->transcode_ms = (uint32_t)(orb_net_now_ms() - t_tr);
+        orb_http_response_free(&dl_resp);
+        if (rc != ORB_NET_OK) {
+            out_res->err = rc;
+            out_res->fail_stage = SVC_IMG_STAGE_TRANSCODE;
+            out_res->error_msg = dup_net_str("PNG->JPEG transcode failed");
+            return rc;
+        }
+    } else if (dl_resp.body_len >= 2U && dl_resp.body[0] == 0xFF && dl_resp.body[1] == 0xD8) {
+        if (is_valid_baseline_jpeg_512(dl_resp.body, dl_resp.body_len)) {
+            out_res->jpeg_data = dl_resp.body;
+            out_res->jpeg_len = dl_resp.body_len;
+            dl_resp.body = NULL;
+            dl_resp.body_len = 0;
+            out_res->transcode_ms = (uint32_t)(orb_net_now_ms() - t_tr);
+        } else {
+            out_res->transcode_ms = (uint32_t)(orb_net_now_ms() - t_tr);
+            orb_http_response_free(&dl_resp);
+            out_res->err = ORB_NET_ERR_UNSUPPORTED;
+            out_res->fail_stage = SVC_IMG_STAGE_TRANSCODE;
+            out_res->error_msg = dup_net_str("Unsupported JPEG format");
+            return out_res->err;
+        }
+    } else {
+        out_res->transcode_ms = (uint32_t)(orb_net_now_ms() - t_tr);
+        orb_http_response_free(&dl_resp);
+        out_res->err = ORB_NET_ERR_UNSUPPORTED;
+        out_res->fail_stage = SVC_IMG_STAGE_TRANSCODE;
+        out_res->error_msg = dup_net_str("Unsupported image format");
+        return out_res->err;
     }
 
     out_res->metadata_json = svc_imagegen_build_orbm_metadata(preset->id, req->user_text, req->created_iso);
     if (!out_res->metadata_json) {
         svc_imagegen_result_free(out_res);
         out_res->err = ORB_NET_ERR_NOMEM;
+        out_res->fail_stage = SVC_IMG_STAGE_ORBM;
+        out_res->error_msg = dup_net_str("Out of memory building ORBM metadata");
         return ORB_NET_ERR_NOMEM;
     }
 
@@ -477,11 +665,13 @@ int svc_imagegen_generate(const svc_imagegen_req_t *req, svc_imagegen_result_t *
                                      &out_res->orbm_bytes);
         if (rc != ORB_NET_OK) {
             out_res->err = rc;
+            out_res->fail_stage = SVC_IMG_STAGE_ORBM;
             out_res->error_msg = dup_net_str("Failed to write ORBM file");
             return rc;
         }
     }
 
     out_res->err = ORB_NET_OK;
+    out_res->fail_stage = SVC_IMG_STAGE_NONE;
     return ORB_NET_OK;
 }

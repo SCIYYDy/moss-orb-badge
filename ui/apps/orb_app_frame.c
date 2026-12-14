@@ -336,12 +336,13 @@ static void show_error_toast(const char *msg)
     if (!s_f.err_pill || !s_f.err_lbl) return;
     lv_label_set_text(s_f.err_lbl, (msg && msg[0]) ? msg : "操作失败");
     set_obj_visible(s_f.err_pill, true);
-    s_f.error_hide_ms = s_f.elapsed_ms + 2500u;
+    s_f.error_hide_ms = s_f.elapsed_ms + 3500u;
     orb_feedback(ORB_FB_WARN, s_f.err_pill);
 }
 
 static void start_voice_recording(bool tap_mode)
 {
+    free_preview_buffers();
     s_f.rec_tap_mode = tap_mode;
     s_f.mic_level    = 0.25f;
     s_f.mic_smooth   = 0.25f;
@@ -475,6 +476,7 @@ static void preset_touch_cb(lv_event_t *e)
 static void preset_generate_cb(lv_event_t *e)
 {
     (void)e;
+    free_preview_buffers();
     const orb_frame_preset_info_t *p = orb_frame_preset_get(s_f.preset_idx);
     s_f.gen_pct = 0;
     snprintf(s_f.gen_stage, sizeof(s_f.gen_stage), "启动生图...");
@@ -1154,6 +1156,7 @@ static void build_error_toast(lv_obj_t *parent)
     s_f.err_pill = lv_obj_create(parent);
     orb_theme_style_clean(s_f.err_pill);
     lv_obj_set_size(s_f.err_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_style_max_width(s_f.err_pill, 256, 0);
     lv_obj_set_style_pad_hor(s_f.err_pill, 18, 0);
     lv_obj_set_style_pad_ver(s_f.err_pill, 10, 0);
     lv_obj_set_style_radius(s_f.err_pill, LV_RADIUS_CIRCLE, 0);
@@ -1167,6 +1170,9 @@ static void build_error_toast(lv_obj_t *parent)
     s_f.err_lbl = lv_label_create(s_f.err_pill);
     lv_obj_set_style_text_font(s_f.err_lbl, ORB_FONT_BODY, 0);
     lv_obj_set_style_text_color(s_f.err_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_obj_set_style_max_width(s_f.err_lbl, 220, 0);
+    lv_label_set_long_mode(s_f.err_lbl, LV_LABEL_LONG_DOT);
+    lv_obj_set_style_text_align(s_f.err_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_add_flag(s_f.err_pill, LV_OBJ_FLAG_HIDDEN);
 }
 

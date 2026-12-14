@@ -43,6 +43,7 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "afe_fetch_task",
     "audio_play_task",
     "lvgl_worker",
+    "frm_worker_task_fn",
 )
 
 # Prebuilt third-party library functions with known bounded VLAs whose stack cost
@@ -162,6 +163,25 @@ FUNCTION_LIMITS: dict[str, int] = {
     "orb_media_wipe_all": 128,
     "handle_api_media_post": 768,
     "handle_api_info_get": 384,
+    # Electronic Frame live worker, ASR file, ImageGen, HTTP & PNG->JPEG (8192 B PSRAM stack)
+    "frm_worker_task_fn": 128,
+    "frm_worker_loop": 160,
+    "worker_do_start_rec": 160,
+    "worker_do_stop_rec_and_asr": 256,
+    "worker_do_generate": 320,
+    "svc_imagegen_generate": 256,
+    "svc_imagegen_write_orbm": 160,
+    "svc_asr_file_transcribe_pcm": 128,
+    "svc_asr_file_transcribe_wav": 256,
+    "orb_http_post_json": 320,
+    "orb_http_post_multipart": 320,
+    "orb_http_get_to_mem": 320,
+    "open_get_follow_redirects": 128,
+    "read_body_to_mem": 160,
+    "orb_net_png_to_jpeg": 160,
+    "transcode_png_streaming_pass": 192,
+    "transcode_png_full_fallback": 288,
+    "orb_frame_jpeg_decode_512": 384,
 }
 
 
@@ -544,6 +564,82 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
         ),
         notes="Internal SRAM stack; previously handle_api_info_get alone was 4,928 B.",
     ),
+    CallChainSpec(
+        name="Frame live ImageGen -> HTTPS POST /v1/images/generations",
+        task_name="orb_frame_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "frm_worker_task_fn",
+            "frm_worker_loop",
+            "worker_do_generate",
+            "svc_imagegen_generate",
+            "orb_http_post_json",
+            "read_body_to_mem",
+        ),
+        notes="PSRAM stack; svc_imagegen_generate was 2,240 B and frm_worker_loop 688 B before heap/ctx offload. Reserve covers mbedTLS + LwIP.",
+    ),
+    CallChainSpec(
+        name="Frame live ImageGen -> HTTPS GET asset download",
+        task_name="orb_frame_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "frm_worker_task_fn",
+            "frm_worker_loop",
+            "worker_do_generate",
+            "svc_imagegen_generate",
+            "orb_http_get_to_mem",
+            "read_body_to_mem",
+        ),
+        notes="PSRAM stack; exact Content-Length allocation + bounded HTTPS redirect; reserve covers mbedTLS + LwIP.",
+    ),
+    CallChainSpec(
+        name="Frame live ImageGen -> PNG->JPEG block-streaming transcode",
+        task_name="orb_frame_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "frm_worker_task_fn",
+            "frm_worker_loop",
+            "worker_do_generate",
+            "svc_imagegen_generate",
+            "orb_net_png_to_jpeg",
+            "transcode_png_streaming_pass",
+        ),
+        notes="PSRAM stack; 16-row MCU strip streaming; reserve covers libpng + esp_new_jpeg.",
+    ),
+    CallChainSpec(
+        name="Frame live ImageGen -> PNG->JPEG full-frame fallback",
+        task_name="orb_frame_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "frm_worker_task_fn",
+            "frm_worker_loop",
+            "worker_do_generate",
+            "svc_imagegen_generate",
+            "orb_net_png_to_jpeg",
+            "transcode_png_full_fallback",
+        ),
+        notes="PSRAM stack; fallback for non-512 or interlaced PNGs; reserve covers libpng + esp_new_jpeg.",
+    ),
+    CallChainSpec(
+        name="Frame live ASR -> multipart WAV upload",
+        task_name="orb_frame_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "frm_worker_task_fn",
+            "frm_worker_loop",
+            "worker_do_stop_rec_and_asr",
+            "svc_asr_file_transcribe_pcm",
+            "svc_asr_file_transcribe_wav",
+            "orb_http_post_multipart",
+            "read_body_to_mem",
+        ),
+        notes="PSRAM stack; svc_asr_file_transcribe_wav was 704 B and orb_http_post_multipart 960 B before heap offload.",
+    ),
 )
 
 
@@ -669,6 +765,7 @@ def load_task_stack_budgets(
 ) -> dict[str, TaskBudget]:
     """Resolve task stack sizes from authoritative C definitions & sdkconfig."""
     moss_src = repo_root / "ui/apps/moss/orb_moss_live.c"
+    frame_src = repo_root / "ui/apps/frame/orb_frame_live.c"
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
     wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
     audio_src = repo_root / "firmware/components/orb_hal/orb_hal_audio.c"
@@ -684,6 +781,7 @@ def load_task_stack_budgets(
     )
 
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
+    frame_stack = _extract_c_macro(frame_src, "FRM_WORKER_STACK_BYTES")
     ws_tx_stack = _extract_c_macro(ws_src, "ORB_WS_TX_TASK_STACK")
     net_evt_stack = _extract_c_macro(wifi_src, "ORB_NET_EVT_TASK_STACK_BYTES")
     afe_feed_stack = _extract_c_macro(audio_src, "ORB_AFE_FEED_STACK_BYTES")
@@ -780,6 +878,12 @@ def load_task_stack_budgets(
             stack_bytes=httpd_stack,
             stack_region="Internal SRAM",
             source_desc="firmware/components/orb_web/orb_web.c (ORB_WEB_HTTPD_STACK_BYTES)",
+        ),
+        "orb_frame_live": TaskBudget(
+            task_name="orb_frame_live",
+            stack_bytes=frame_stack,
+            stack_region="PSRAM",
+            source_desc="ui/apps/frame/orb_frame_live.c (FRM_WORKER_STACK_BYTES)",
         ),
     }
 

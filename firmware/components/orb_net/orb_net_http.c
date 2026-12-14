@@ -1,16 +1,26 @@
+#ifdef ORB_NET_HTTP_HOST_TEST
+#define ORB_NET_HTTP_HOST_TEST_IMPL 1
+#include "orb_net_http_host_test.h"
+#else
 #include "orb_platform_net.h"
 
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
+#include "esp_tls_errors.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#endif
 
 static const char *TAG = "orb_net_http";
-#define ORB_HTTP_DEFAULT_CONN_MS 10000
-#define ORB_HTTP_CHUNK_READ_SZ   4096
+#define ORB_HTTP_DEFAULT_CONN_MS  10000
+#define ORB_HTTP_CHUNK_READ_SZ    4096U
+#define ORB_HTTP_GROW_LINEAR_STEP (64U * 1024U)
+#define ORB_HTTP_MAX_REDIRECTS    3
+#define ORB_HTTP_GET_TX_BUF_SZ    2048
 
 void orb_http_response_free(orb_http_response_t *resp)
 {
@@ -31,17 +41,114 @@ static void apply_headers(esp_http_client_handle_t client,
     }
 }
 
-static int read_response_to_mem(esp_http_client_handle_t client,
-                                size_t max_bytes,
-                                orb_http_response_t *out_resp)
+static bool is_timeout_errno(int err_no)
 {
-    int64_t content_len = esp_http_client_fetch_headers(client);
-    out_resp->status_code = esp_http_client_get_status_code(client);
+    return (err_no == ETIMEDOUT || err_no == EAGAIN || err_no == EWOULDBLOCK);
+}
 
-    size_t cap = (content_len > 0 && content_len < (int64_t)(4 * 1024 * 1024))
-                 ? (size_t)content_len + 1
-                 : 4096;
-    if (max_bytes > 0 && cap > max_bytes + 1) cap = max_bytes + 1;
+static int classify_client_err(esp_http_client_handle_t client, esp_err_t esp_err, int saved_errno)
+{
+    int mbedtls_code = 0;
+    int cert_flags = 0;
+    esp_err_t tls_err = esp_http_client_get_and_clear_last_tls_error(client, &mbedtls_code, &cert_flags);
+    int sock_err = esp_http_client_get_errno(client);
+    if (sock_err <= 0) sock_err = saved_errno;
+
+    if (esp_err == ESP_ERR_TIMEOUT || esp_err == ESP_ERR_HTTP_EAGAIN ||
+        tls_err == ESP_ERR_ESP_TLS_CONNECTION_TIMEOUT ||
+        tls_err == ESP_ERR_ESP_TLS_SERVER_HANDSHAKE_TIMEOUT ||
+        is_timeout_errno(sock_err)) {
+        return ORB_NET_ERR_TIMEOUT;
+    }
+
+    if (esp_err == ESP_ERR_HTTP_REDIRECT_DOWNGRADE ||
+        (tls_err >= ESP_ERR_ESP_TLS_BASE + 0x10 && tls_err < ESP_ERR_ESP_TLS_BASE + 0x40) ||
+        mbedtls_code != 0 || cert_flags != 0) {
+        return ORB_NET_ERR_TLS;
+    }
+
+    return ORB_NET_ERR_IO;
+}
+
+static bool is_redirect_status(int status)
+{
+    return (status == 301 || status == 302 || status == 303 ||
+            status == 307 || status == 308);
+}
+
+static int open_get_follow_redirects(esp_http_client_handle_t client,
+                                     int64_t *out_content_len,
+                                     int *out_status_code)
+{
+    for (int hop = 0; hop <= ORB_HTTP_MAX_REDIRECTS; hop++) {
+        errno = 0;
+        esp_err_t err = esp_http_client_open(client, 0);
+        if (err != ESP_OK) {
+            int rc = classify_client_err(client, err, errno);
+            ESP_LOGW(TAG, "GET open failed: %s (rc=%d)", esp_err_to_name(err), rc);
+            return rc;
+        }
+
+        errno = 0;
+        int64_t cl = esp_http_client_fetch_headers(client);
+        if (cl < 0) {
+            int rc = classify_client_err(client, ESP_FAIL, errno);
+            ESP_LOGW(TAG, "GET fetch_headers failed (cl=%lld rc=%d)", (long long)cl, rc);
+            return rc;
+        }
+
+        int st = esp_http_client_get_status_code(client);
+        if (is_redirect_status(st) && hop < ORB_HTTP_MAX_REDIRECTS) {
+            (void)esp_http_client_flush_response(client, NULL);
+            esp_err_t rerr = esp_http_client_set_redirection(client);
+            esp_http_client_close(client);
+            if (rerr != ESP_OK) {
+                int rc = (rerr == ESP_ERR_HTTP_REDIRECT_DOWNGRADE) ? ORB_NET_ERR_TLS : ORB_NET_ERR_IO;
+                ESP_LOGW(TAG, "GET redirect (%d) rejected: %s", st, esp_err_to_name(rerr));
+                return rc;
+            }
+            continue;
+        }
+
+        if (out_content_len) *out_content_len = cl;
+        if (out_status_code) *out_status_code = st;
+        return ORB_NET_OK;
+    }
+
+    return ORB_NET_ERR_IO;
+}
+
+static int read_body_to_mem(esp_http_client_handle_t client,
+                            int64_t content_len,
+                            size_t max_bytes,
+                            orb_http_response_t *out_resp)
+{
+    if (content_len < 0) {
+        int rc = classify_client_err(client, ESP_FAIL, errno);
+        out_resp->err = rc;
+        return rc;
+    }
+
+    if (max_bytes > 0 && content_len > (int64_t)max_bytes) {
+        ESP_LOGW(TAG, "HTTP body too large (%lld > %u B)",
+                 (long long)content_len, (unsigned)max_bytes);
+        out_resp->err = ORB_NET_ERR_NOMEM;
+        return ORB_NET_ERR_NOMEM;
+    }
+
+    bool is_chunked = esp_http_client_is_chunked_response(client);
+    size_t cap;
+    if (content_len > 0) {
+        /* Exact pre-allocation for known Content-Length: avoids any realloc spike */
+        cap = (size_t)content_len + 1U;
+    } else if (!is_chunked) {
+        cap = 1U;
+    } else {
+        cap = ORB_HTTP_CHUNK_READ_SZ;
+        if (max_bytes > 0 && cap > max_bytes + 1U) {
+            cap = max_bytes + 1U;
+        }
+    }
 
     uint8_t *buf = (uint8_t *)orb_net_malloc(cap);
     if (!buf) {
@@ -50,13 +157,27 @@ static int read_response_to_mem(esp_http_client_handle_t client,
     }
 
     size_t total = 0;
-    while (true) {
-        if (total + ORB_HTTP_CHUNK_READ_SZ + 1 > cap) {
-            size_t next_cap = cap * 2;
-            if (max_bytes > 0 && next_cap > max_bytes + 1) {
-                next_cap = max_bytes + 1;
+    for (;;) {
+        if (!is_chunked && content_len >= 0 && total >= (size_t)content_len) {
+            break;
+        }
+        /* Grow ONLY when buffer is genuinely full (never pre-double fixed-size buffers) */
+        if (total + 1U >= cap) {
+            size_t next_cap;
+            if (cap < ORB_HTTP_GROW_LINEAR_STEP) {
+                next_cap = cap * 2U;
+                if (next_cap < ORB_HTTP_CHUNK_READ_SZ) next_cap = ORB_HTTP_CHUNK_READ_SZ;
+            } else {
+                next_cap = cap + ORB_HTTP_GROW_LINEAR_STEP;
             }
-            if (next_cap <= total + 1) {
+            if (next_cap < cap) {
+                /* Overflow guard */
+                next_cap = (max_bytes > 0) ? (max_bytes + 1U) : cap;
+            }
+            if (max_bytes > 0 && next_cap > max_bytes + 1U) {
+                next_cap = max_bytes + 1U;
+            }
+            if (next_cap <= total + 1U) {
                 orb_net_free(buf);
                 out_resp->err = ORB_NET_ERR_NOMEM;
                 return ORB_NET_ERR_NOMEM;
@@ -70,20 +191,40 @@ static int read_response_to_mem(esp_http_client_handle_t client,
             buf = nb;
             cap = next_cap;
         }
-        size_t to_read = cap - total - 1;
+
+        size_t to_read = cap - total - 1U;
         if (to_read > ORB_HTTP_CHUNK_READ_SZ) to_read = ORB_HTTP_CHUNK_READ_SZ;
+
+        errno = 0;
         int r = esp_http_client_read(client, (char *)(buf + total), (int)to_read);
         if (r < 0) {
+            int rc = classify_client_err(client, ESP_FAIL, errno);
+            ESP_LOGW(TAG, "HTTP read error at %u/%lld B (rc=%d)",
+                     (unsigned)total, (long long)content_len, rc);
             orb_net_free(buf);
-            out_resp->err = ORB_NET_ERR_IO;
-            return ORB_NET_ERR_IO;
+            out_resp->err = rc;
+            return rc;
         }
         if (r == 0) {
-            if (esp_http_client_is_complete_data_received(client)) break;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            break;
+            if (esp_http_client_is_complete_data_received(client)) {
+                break;
+            }
+            int rc = classify_client_err(client, ESP_FAIL, errno);
+            ESP_LOGW(TAG, "HTTP premature EOF/timeout at %u/%lld B (rc=%d)",
+                     (unsigned)total, (long long)content_len, rc);
+            orb_net_free(buf);
+            out_resp->err = rc;
+            return rc;
         }
         total += (size_t)r;
+    }
+
+    if (!esp_http_client_is_complete_data_received(client) ||
+        (content_len > 0 && total < (size_t)content_len)) {
+        ESP_LOGW(TAG, "HTTP incomplete body (%u/%lld B)", (unsigned)total, (long long)content_len);
+        orb_net_free(buf);
+        out_resp->err = ORB_NET_ERR_IO;
+        return ORB_NET_ERR_IO;
     }
 
     buf[total] = '\0';
@@ -91,6 +232,22 @@ static int read_response_to_mem(esp_http_client_handle_t client,
     out_resp->body_len = total;
     out_resp->err = ORB_NET_OK;
     return ORB_NET_OK;
+}
+
+static int read_response_to_mem(esp_http_client_handle_t client,
+                                size_t max_bytes,
+                                orb_http_response_t *out_resp)
+{
+    errno = 0;
+    int64_t content_len = esp_http_client_fetch_headers(client);
+    if (content_len < 0) {
+        int rc = classify_client_err(client, ESP_FAIL, errno);
+        ESP_LOGW(TAG, "HTTP fetch_headers failed (cl=%lld rc=%d)", (long long)content_len, rc);
+        out_resp->err = rc;
+        return rc;
+    }
+    out_resp->status_code = esp_http_client_get_status_code(client);
+    return read_body_to_mem(client, content_len, max_bytes, out_resp);
 }
 
 int orb_http_post_json(
@@ -124,21 +281,25 @@ int orb_http_post_json(
     esp_http_client_set_header(client, "Content-Type", "application/json");
     apply_headers(client, headers, header_count);
 
+    errno = 0;
     esp_err_t err = esp_http_client_open(client, (int)json_len);
     if (err != ESP_OK) {
-        ESP_LOGE(TAG, "POST open failed: %s", esp_err_to_name(err));
+        int rc = classify_client_err(client, err, errno);
+        ESP_LOGE(TAG, "POST open failed: %s (rc=%d)", esp_err_to_name(err), rc);
         esp_http_client_cleanup(client);
-        out_resp->err = ORB_NET_ERR_IO;
-        return ORB_NET_ERR_IO;
+        out_resp->err = rc;
+        return rc;
     }
 
     if (json_len > 0 && json_body) {
+        errno = 0;
         int wrote = esp_http_client_write(client, json_body, (int)json_len);
         if (wrote < 0 || (size_t)wrote != json_len) {
+            int rc = classify_client_err(client, ESP_FAIL, errno);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            out_resp->err = ORB_NET_ERR_IO;
-            return ORB_NET_ERR_IO;
+            out_resp->err = rc;
+            return rc;
         }
     }
 
@@ -147,6 +308,12 @@ int orb_http_post_json(
     esp_http_client_cleanup(client);
     return rc;
 }
+
+typedef struct {
+    char hdr_scratch[512];
+    char ct_val[128];
+    char closing[96];
+} multipart_scratch_t;
 
 int orb_http_post_multipart(
     const char                      *url,
@@ -165,27 +332,36 @@ int orb_http_post_multipart(
         orb_net_sntp_sync(connect_timeout_ms ? connect_timeout_ms : ORB_HTTP_DEFAULT_CONN_MS);
     }
 
+    multipart_scratch_t *sc = (multipart_scratch_t *)orb_net_malloc(sizeof(*sc));
+    if (!sc) {
+        out_resp->err = ORB_NET_ERR_NOMEM;
+        return ORB_NET_ERR_NOMEM;
+    }
+
     static const char *boundary = "----OrbBadgeBoundary7MA4YWxkTrZu0gW";
     /* Compute exact total payload size so we can stream directly without doubling PSRAM */
     size_t total_len = 0;
-    char hdr_scratch[512];
     for (size_t i = 0; i < part_count; i++) {
         int n = 0;
         if (parts[i].filename) {
-            n = snprintf(hdr_scratch, sizeof(hdr_scratch),
+            n = snprintf(sc->hdr_scratch, sizeof(sc->hdr_scratch),
                          "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
                          "Content-Type: %s\r\n\r\n",
                          boundary, parts[i].name, parts[i].filename,
                          parts[i].content_type ? parts[i].content_type : "application/octet-stream");
         } else {
-            n = snprintf(hdr_scratch, sizeof(hdr_scratch),
+            n = snprintf(sc->hdr_scratch, sizeof(sc->hdr_scratch),
                          "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n",
                          boundary, parts[i].name);
         }
+        if (n < 0 || (size_t)n >= sizeof(sc->hdr_scratch)) {
+            orb_net_free(sc);
+            out_resp->err = ORB_NET_ERR_INVALID;
+            return ORB_NET_ERR_INVALID;
+        }
         total_len += (size_t)n + parts[i].len + 2; /* trailing \r\n */
     }
-    char closing[96];
-    int closing_len = snprintf(closing, sizeof(closing), "--%s--\r\n", boundary);
+    int closing_len = snprintf(sc->closing, sizeof(sc->closing), "--%s--\r\n", boundary);
     total_len += (size_t)closing_len;
 
     esp_http_client_config_t cfg = {
@@ -197,57 +373,84 @@ int orb_http_post_multipart(
         .buffer_size_tx = 4096,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) return ORB_NET_ERR_NOMEM;
+    if (!client) {
+        orb_net_free(sc);
+        out_resp->err = ORB_NET_ERR_NOMEM;
+        return ORB_NET_ERR_NOMEM;
+    }
 
-    char ct_val[128];
-    snprintf(ct_val, sizeof(ct_val), "multipart/form-data; boundary=%s", boundary);
-    esp_http_client_set_header(client, "Content-Type", ct_val);
+    snprintf(sc->ct_val, sizeof(sc->ct_val), "multipart/form-data; boundary=%s", boundary);
+    esp_http_client_set_header(client, "Content-Type", sc->ct_val);
     apply_headers(client, headers, header_count);
 
+    errno = 0;
     esp_err_t err = esp_http_client_open(client, (int)total_len);
     if (err != ESP_OK) {
+        int rc = classify_client_err(client, err, errno);
+        ESP_LOGW(TAG, "Multipart POST open failed: %s (rc=%d)", esp_err_to_name(err), rc);
         esp_http_client_cleanup(client);
-        out_resp->err = ORB_NET_ERR_IO;
-        return ORB_NET_ERR_IO;
+        orb_net_free(sc);
+        out_resp->err = rc;
+        return rc;
     }
 
     bool write_ok = true;
+    int write_errno = 0;
     for (size_t i = 0; i < part_count && write_ok; i++) {
         int n = 0;
         if (parts[i].filename) {
-            n = snprintf(hdr_scratch, sizeof(hdr_scratch),
+            n = snprintf(sc->hdr_scratch, sizeof(sc->hdr_scratch),
                          "--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
                          "Content-Type: %s\r\n\r\n",
                          boundary, parts[i].name, parts[i].filename,
                          parts[i].content_type ? parts[i].content_type : "application/octet-stream");
         } else {
-            n = snprintf(hdr_scratch, sizeof(hdr_scratch),
+            n = snprintf(sc->hdr_scratch, sizeof(sc->hdr_scratch),
                          "--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n",
                          boundary, parts[i].name);
         }
-        if (esp_http_client_write(client, hdr_scratch, n) != n) write_ok = false;
+        errno = 0;
+        if (esp_http_client_write(client, sc->hdr_scratch, n) != n) {
+            write_errno = errno;
+            write_ok = false;
+            break;
+        }
         size_t off = 0;
         while (off < parts[i].len && write_ok) {
             size_t chunk = parts[i].len - off;
             if (chunk > 4096) chunk = 4096;
+            errno = 0;
             int w = esp_http_client_write(client, (const char *)(parts[i].data + off), (int)chunk);
             if (w <= 0) {
+                write_errno = errno;
                 write_ok = false;
                 break;
             }
             off += (size_t)w;
         }
-        if (write_ok && esp_http_client_write(client, "\r\n", 2) != 2) write_ok = false;
+        if (write_ok) {
+            errno = 0;
+            if (esp_http_client_write(client, "\r\n", 2) != 2) {
+                write_errno = errno;
+                write_ok = false;
+            }
+        }
     }
-    if (write_ok && esp_http_client_write(client, closing, closing_len) != closing_len) {
-        write_ok = false;
+    if (write_ok) {
+        errno = 0;
+        if (esp_http_client_write(client, sc->closing, closing_len) != closing_len) {
+            write_errno = errno;
+            write_ok = false;
+        }
     }
+    orb_net_free(sc);
 
     int rc = ORB_NET_ERR_IO;
     if (write_ok) {
         rc = read_response_to_mem(client, 2 * 1024 * 1024, out_resp);
     } else {
-        out_resp->err = ORB_NET_ERR_IO;
+        rc = classify_client_err(client, ESP_FAIL, write_errno);
+        out_resp->err = rc;
     }
 
     esp_http_client_close(client);
@@ -291,21 +494,32 @@ int orb_http_post_json_stream(
     apply_headers(client, headers, header_count);
 
     uint64_t t0 = orb_net_now_ms();
+    errno = 0;
     esp_err_t err = esp_http_client_open(client, (int)json_len);
     if (err != ESP_OK) {
+        int rc = classify_client_err(client, err, errno);
         esp_http_client_cleanup(client);
-        return ORB_NET_ERR_IO;
+        return rc;
     }
 
     if (json_len > 0 && json_body) {
+        errno = 0;
         if (esp_http_client_write(client, json_body, (int)json_len) != (int)json_len) {
+            int rc = classify_client_err(client, ESP_FAIL, errno);
             esp_http_client_close(client);
             esp_http_client_cleanup(client);
-            return ORB_NET_ERR_IO;
+            return rc;
         }
     }
 
-    (void)esp_http_client_fetch_headers(client);
+    errno = 0;
+    int64_t cl = esp_http_client_fetch_headers(client);
+    if (cl < 0) {
+        int rc = classify_client_err(client, ESP_FAIL, errno);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return rc;
+    }
     if (out_status_code) {
         *out_status_code = esp_http_client_get_status_code(client);
     }
@@ -318,19 +532,20 @@ int orb_http_post_json_stream(
     }
 
     int rc = ORB_NET_OK;
-    while (true) {
+    for (;;) {
         if (total_timeout_ms > 0 && (orb_net_now_ms() - t0) > total_timeout_ms) {
             rc = ORB_NET_ERR_TIMEOUT;
             break;
         }
+        errno = 0;
         int r = esp_http_client_read(client, (char *)buf, ORB_HTTP_CHUNK_READ_SZ);
         if (r < 0) {
-            rc = ORB_NET_ERR_IO;
+            rc = classify_client_err(client, ESP_FAIL, errno);
             break;
         }
         if (r == 0) {
             if (esp_http_client_is_complete_data_received(client)) break;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            rc = classify_client_err(client, ESP_FAIL, errno);
             break;
         }
         if (!on_chunk(buf, (size_t)r, user_data)) {
@@ -367,19 +582,25 @@ int orb_http_get_to_mem(
         .timeout_ms = (int)(read_timeout_ms ? read_timeout_ms : 60000),
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 4096,
+        .buffer_size_tx = ORB_HTTP_GET_TX_BUF_SZ,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) return ORB_NET_ERR_NOMEM;
 
     apply_headers(client, headers, header_count);
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
+
+    int64_t content_len = 0;
+    int status_code = 0;
+    int rc = open_get_follow_redirects(client, &content_len, &status_code);
+    out_resp->status_code = status_code;
+    if (rc != ORB_NET_OK) {
+        out_resp->err = rc;
+        esp_http_client_close(client);
         esp_http_client_cleanup(client);
-        out_resp->err = ORB_NET_ERR_IO;
-        return ORB_NET_ERR_IO;
+        return rc;
     }
 
-    int rc = read_response_to_mem(client, max_bytes, out_resp);
+    rc = read_body_to_mem(client, content_len, max_bytes, out_resp);
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     return rc;
@@ -412,6 +633,7 @@ int orb_http_get_to_file(
         .timeout_ms = (int)(read_timeout_ms ? read_timeout_ms : 60000),
         .crt_bundle_attach = esp_crt_bundle_attach,
         .buffer_size = 4096,
+        .buffer_size_tx = ORB_HTTP_GET_TX_BUF_SZ,
     };
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
@@ -420,16 +642,16 @@ int orb_http_get_to_file(
     }
 
     apply_headers(client, headers, header_count);
-    esp_err_t err = esp_http_client_open(client, 0);
-    if (err != ESP_OK) {
-        fclose(fp);
-        esp_http_client_cleanup(client);
-        return ORB_NET_ERR_IO;
-    }
 
-    (void)esp_http_client_fetch_headers(client);
-    if (out_status_code) {
-        *out_status_code = esp_http_client_get_status_code(client);
+    int64_t content_len = 0;
+    int status_code = 0;
+    int rc = open_get_follow_redirects(client, &content_len, &status_code);
+    if (out_status_code) *out_status_code = status_code;
+    if (rc != ORB_NET_OK) {
+        fclose(fp);
+        esp_http_client_close(client);
+        esp_http_client_cleanup(client);
+        return rc;
     }
 
     uint8_t *buf = (uint8_t *)orb_net_malloc(ORB_HTTP_CHUNK_READ_SZ);
@@ -440,17 +662,21 @@ int orb_http_get_to_file(
         return ORB_NET_ERR_NOMEM;
     }
 
-    int rc = ORB_NET_OK;
+    bool is_chunked = esp_http_client_is_chunked_response(client);
     size_t total = 0;
-    while (true) {
+    for (;;) {
+        if (!is_chunked && content_len >= 0 && total >= (size_t)content_len) {
+            break;
+        }
+        errno = 0;
         int r = esp_http_client_read(client, (char *)buf, ORB_HTTP_CHUNK_READ_SZ);
         if (r < 0) {
-            rc = ORB_NET_ERR_IO;
+            rc = classify_client_err(client, ESP_FAIL, errno);
             break;
         }
         if (r == 0) {
             if (esp_http_client_is_complete_data_received(client)) break;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
+            rc = classify_client_err(client, ESP_FAIL, errno);
             break;
         }
         if (fwrite(buf, 1, (size_t)r, fp) != (size_t)r) {
@@ -460,8 +686,16 @@ int orb_http_get_to_file(
         total += (size_t)r;
     }
 
+    if (rc == ORB_NET_OK &&
+        (!esp_http_client_is_complete_data_received(client) ||
+         (content_len > 0 && total < (size_t)content_len))) {
+        rc = ORB_NET_ERR_IO;
+    }
+
     orb_net_free(buf);
-    fclose(fp);
+    if (fclose(fp) != 0 && rc == ORB_NET_OK) {
+        rc = ORB_NET_ERR_IO;
+    }
     esp_http_client_close(client);
     esp_http_client_cleanup(client);
     if (out_bytes_written) *out_bytes_written = total;

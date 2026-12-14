@@ -71,6 +71,15 @@ typedef struct {
     char      gen_preset_id[32];
     char      gen_created_iso[40];
 
+    /* Worker-thread-only active job snapshot (keeps large buffers off 8 KB PSRAM stack) */
+    char      work_key[256];
+    char      work_text[ORB_MEDIA_STR_TITLE_MAX];
+    char      work_preset_id[32];
+    char      work_created_iso[40];
+
+    /* LVGL-thread-only scratch key buffer */
+    char      lvgl_key_buf[256];
+
     /* Recording buffer in PSRAM (protected by pcm_mu) */
     uint8_t *pcm_buf;
     size_t   pcm_len;
@@ -80,6 +89,93 @@ typedef struct {
 } frm_live_ctx_t;
 
 static frm_live_ctx_t s_fl;
+
+static void secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+void orb_frame_live_format_asr_error(int rc, int http_status, bool empty_text,
+                                     char *out_buf, size_t out_cap)
+{
+    if (!out_buf || out_cap == 0) return;
+
+    const char *msg = "网络连接失败，请查 Wi-Fi";
+    if (rc == ORB_NET_OK && empty_text) {
+        msg = "未听清语音，请重试";
+    } else if (http_status == 401 || http_status == 403) {
+        msg = "API Key 无效或无权限";
+    } else if (http_status == 429) {
+        msg = "请求频繁，请稍后重试";
+    } else if (http_status >= 500) {
+        msg = "语音服务繁忙，请重试";
+    } else if (http_status >= 400) {
+        msg = "语音请求失败，请重试";
+    } else if (rc == ORB_NET_ERR_TIMEOUT) {
+        msg = "语音识别超时，请重试";
+    } else if (rc == ORB_NET_ERR_TLS) {
+        msg = "安全连接失败，请查网络";
+    } else if (rc == ORB_NET_ERR_NOMEM) {
+        msg = "内存不足，请稍后重试";
+    } else if (rc == ORB_NET_ERR_INVALID) {
+        msg = "未配置 API Key";
+    }
+    snprintf(out_buf, out_cap, "%s", msg);
+}
+
+void orb_frame_live_format_gen_error(int rc, int api_http_status, int dl_http_status,
+                                     int fail_stage, char *out_buf, size_t out_cap)
+{
+    if (!out_buf || out_cap == 0) return;
+
+    const char *msg = "生图失败，请稍后重试";
+    if (fail_stage == SVC_IMG_STAGE_CONFIG ||
+        (rc == ORB_NET_ERR_INVALID && fail_stage == SVC_IMG_STAGE_NONE)) {
+        msg = "未配置 API Key";
+    } else if (rc == ORB_NET_ERR_NOMEM) {
+        msg = "内存不足，请稍后重试";
+    } else if (rc == ORB_NET_ERR_TIMEOUT) {
+        msg = (fail_stage == SVC_IMG_STAGE_DOWNLOAD)
+            ? "图片下载超时，请重试"
+            : "云端生图超时，请重试";
+    } else if (rc == ORB_NET_ERR_TLS) {
+        msg = "安全连接失败，请查网络";
+    } else if (fail_stage == SVC_IMG_STAGE_API) {
+        if (api_http_status == 401 || api_http_status == 403) {
+            msg = "API Key 无效或无权限";
+        } else if (api_http_status == 429) {
+            msg = "请求频繁，请稍后重试";
+        } else if (api_http_status == 400 || api_http_status == 422) {
+            msg = "画面描述受限，换句试试";
+        } else if (api_http_status >= 500) {
+            msg = "生图服务繁忙，请重试";
+        } else if (api_http_status > 0) {
+            msg = "生图请求失败，请重试";
+        } else {
+            msg = "网络连接失败，请查 Wi-Fi";
+        }
+    } else if (fail_stage == SVC_IMG_STAGE_PARSE) {
+        msg = "云端响应异常，请重试";
+    } else if (fail_stage == SVC_IMG_STAGE_DOWNLOAD) {
+        if (dl_http_status == 403 || dl_http_status == 404) {
+            msg = "图片地址失效，请重试";
+        } else if (dl_http_status >= 500) {
+            msg = "图片服务繁忙，请重试";
+        } else {
+            msg = "图片下载失败，请重试";
+        }
+    } else if (fail_stage == SVC_IMG_STAGE_TRANSCODE) {
+        msg = (rc == ORB_NET_ERR_UNSUPPORTED)
+            ? "图片格式不支持"
+            : "图片转码失败，请重试";
+    } else if (fail_stage == SVC_IMG_STAGE_ORBM) {
+        msg = "写入存储失败";
+    }
+    snprintf(out_buf, out_cap, "%s", msg);
+}
 
 /* ---- Lock Helpers ---- */
 
@@ -313,7 +409,7 @@ static void worker_free_rec_buf(void)
     orb_net_free(old);
 }
 
-static void worker_do_start_rec(uint32_t gen)
+static __attribute__((noinline)) void worker_do_start_rec(uint32_t gen)
 {
     if (orb_audio_mic_is_running()) {
         orb_audio_mic_stop();
@@ -322,6 +418,13 @@ static void worker_do_start_rec(uint32_t gen)
 
     uint8_t *buf = (uint8_t *)orb_net_malloc(FRM_REC_MAX_BYTES);
     if (!buf) {
+        lock_mu();
+        if (s_fl.job_gen == gen) {
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "录音缓冲分配失败");
+        }
+        unlock_mu();
         post_error(gen, "录音缓冲分配失败");
         return;
     }
@@ -338,6 +441,13 @@ static void worker_do_start_rec(uint32_t gen)
     mcfg.enable_vad = true;
     if (!orb_audio_mic_start(&mcfg, frame_mic_cb, &s_fl)) {
         worker_free_rec_buf();
+        lock_mu();
+        if (s_fl.job_gen == gen) {
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "麦克风启动失败");
+        }
+        unlock_mu();
         post_error(gen, "麦克风启动失败");
         return;
     }
@@ -346,7 +456,7 @@ static void worker_do_start_rec(uint32_t gen)
              (unsigned)gen, (unsigned)(FRM_REC_MAX_BYTES / 1024U));
 }
 
-static void worker_do_stop_rec_and_asr(uint32_t gen, const char *api_key)
+static __attribute__((noinline)) void worker_do_stop_rec_and_asr(uint32_t gen, const char *api_key)
 {
     orb_audio_mic_stop();
 
@@ -362,22 +472,28 @@ static void worker_do_stop_rec_and_asr(uint32_t gen, const char *api_key)
         orb_net_free(pcm);
         FRM_LOGW("recording too short (%zu bytes)", plen);
         lock_mu();
-        s_fl.stats.busy = false;
-        s_fl.stats.has_error = true;
-        snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "录音太短，请按住说话");
+        bool still_valid = (s_fl.job_gen == gen);
+        if (still_valid) {
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "录音太短，请按住说话");
+        }
         unlock_mu();
-        post_error(gen, "录音太短，请按住说话");
+        if (still_valid) post_error(gen, "录音太短，请按住说话");
         return;
     }
 
     if (!api_key || api_key[0] == '\0') {
         orb_net_free(pcm);
         lock_mu();
-        s_fl.stats.busy = false;
-        s_fl.stats.has_error = true;
-        snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未配置 API Key");
+        bool still_valid = (s_fl.job_gen == gen);
+        if (still_valid) {
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未配置 API Key");
+        }
         unlock_mu();
-        post_error(gen, "未配置 API Key");
+        if (still_valid) post_error(gen, "未配置 API Key");
         return;
     }
 
@@ -396,45 +512,61 @@ static void worker_do_stop_rec_and_asr(uint32_t gen, const char *api_key)
     int rc = svc_asr_file_transcribe_pcm(&acfg, pcm, plen, &res);
     orb_net_free(pcm);
 
-    FRM_LOGI("asr_file done rc=%d http=%d elapsed=%ums text=\"%s\"",
-             rc, res.http_status, res.elapsed_ms, res.text ? res.text : "");
+    bool ok = (rc == ORB_NET_OK && res.text && res.text[0] != '\0');
+    char ui_err[64] = "";
+    if (!ok) {
+        orb_frame_live_format_asr_error(rc, res.http_status,
+                                        (!res.text || res.text[0] == '\0'),
+                                        ui_err, sizeof(ui_err));
+        FRM_LOGW("asr_file failed rc=%d http=%d elapsed=%ums err=%s ui=\"%s\"",
+                 rc, res.http_status, res.elapsed_ms,
+                 res.error_msg ? res.error_msg : "-", ui_err);
+    } else {
+        FRM_LOGI("asr_file done rc=%d http=%d elapsed=%ums text=\"%s\"",
+                 rc, res.http_status, res.elapsed_ms, res.text);
+    }
 
     lock_mu();
     bool still_valid = (s_fl.job_gen == gen);
-    s_fl.stats.busy = false;
-    s_fl.stats.asr_elapsed_ms = res.elapsed_ms;
-    if (rc == ORB_NET_OK && res.text && res.text[0] != '\0') {
-        s_fl.stats.asr_done = true;
-        s_fl.stats.has_error = false;
-        snprintf(s_fl.stats.last_asr_text, sizeof(s_fl.stats.last_asr_text), "%s", res.text);
-    } else {
-        s_fl.stats.has_error = true;
-        snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error),
-                 "%s", res.error_msg ? res.error_msg : "语音识别失败");
+    if (still_valid) {
+        s_fl.stats.busy = false;
+        s_fl.stats.asr_elapsed_ms = res.elapsed_ms;
+        if (ok) {
+            s_fl.stats.asr_done = true;
+            s_fl.stats.has_error = false;
+            s_fl.stats.last_error[0] = '\0';
+            snprintf(s_fl.stats.last_asr_text, sizeof(s_fl.stats.last_asr_text), "%s", res.text);
+        } else {
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "%s", ui_err);
+        }
     }
     unlock_mu();
 
     if (still_valid) {
-        if (rc == ORB_NET_OK && res.text && res.text[0] != '\0') {
+        if (ok) {
             post_asr_text(gen, res.text);
         } else {
-            post_error(gen, "未识别到语音，请重试");
+            post_error(gen, ui_err);
         }
     }
     svc_asr_file_result_free(&res);
 }
 
-static void worker_do_generate(uint32_t gen, const char *api_key,
-                               const char *text, const char *preset_id,
-                               const char *created_iso)
+static __attribute__((noinline)) void worker_do_generate(uint32_t gen, const char *api_key,
+                                                         const char *text, const char *preset_id,
+                                                         const char *created_iso)
 {
     if (!api_key || api_key[0] == '\0') {
         lock_mu();
-        s_fl.stats.busy = false;
-        s_fl.stats.has_error = true;
-        snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未配置 API Key");
+        bool still_valid = (s_fl.job_gen == gen);
+        if (still_valid) {
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未配置 API Key");
+        }
         unlock_mu();
-        post_error(gen, "未配置 API Key");
+        if (still_valid) post_error(gen, "未配置 API Key");
         return;
     }
 
@@ -458,44 +590,57 @@ static void worker_do_generate(uint32_t gen, const char *api_key,
     svc_imagegen_result_t res;
     int rc = svc_imagegen_generate(&req, &res);
 
-    FRM_LOGI("imagegen done rc=%d http=%d api=%ums dl=%ums trans=%ums png=%zuB jpeg=%zuB",
-             rc, res.http_status, res.api_ms, res.download_ms, res.transcode_ms,
-             res.png_bytes, res.jpeg_len);
+    bool ok = (rc == ORB_NET_OK && res.jpeg_data && res.jpeg_len > 0);
+    char ui_err[64] = "";
+    if (!ok) {
+        orb_frame_live_format_gen_error(rc, res.http_status, res.dl_http_status,
+                                        (int)res.fail_stage, ui_err, sizeof(ui_err));
+        FRM_LOGW("imagegen failed rc=%d stage=%d api_http=%d dl_http=%d api=%ums dl=%ums trans=%ums err=%s ui=\"%s\"",
+                 rc, (int)res.fail_stage, res.http_status, res.dl_http_status,
+                 res.api_ms, res.download_ms, res.transcode_ms,
+                 res.error_msg ? res.error_msg : "-", ui_err);
+    } else {
+        FRM_LOGI("imagegen done rc=%d http=%d dl_http=%d api=%ums dl=%ums trans=%ums png=%zuB jpeg=%zuB",
+                 rc, res.http_status, res.dl_http_status, res.api_ms, res.download_ms,
+                 res.transcode_ms, res.png_bytes, res.jpeg_len);
+    }
 
     lock_mu();
     bool still_valid = (s_fl.job_gen == gen);
-    s_fl.stats.busy             = false;
-    s_fl.stats.gen_api_ms       = res.api_ms;
-    s_fl.stats.gen_download_ms  = res.download_ms;
-    s_fl.stats.gen_transcode_ms = res.transcode_ms;
-    s_fl.stats.gen_png_bytes    = res.png_bytes;
-    s_fl.stats.gen_jpeg_bytes   = res.jpeg_len;
-    if (rc == ORB_NET_OK && res.jpeg_data && res.jpeg_len > 0) {
-        s_fl.stats.gen_done = true;
-        s_fl.stats.has_error = false;
-    } else {
-        s_fl.stats.has_error = true;
-        snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error),
-                 "%s", res.error_msg ? res.error_msg : "生图失败");
+    if (still_valid) {
+        s_fl.stats.busy             = false;
+        s_fl.stats.gen_api_ms       = res.api_ms;
+        s_fl.stats.gen_download_ms  = res.download_ms;
+        s_fl.stats.gen_transcode_ms = res.transcode_ms;
+        s_fl.stats.gen_png_bytes    = res.png_bytes;
+        s_fl.stats.gen_jpeg_bytes   = res.jpeg_len;
+        if (ok) {
+            s_fl.stats.gen_done = true;
+            s_fl.stats.has_error = false;
+            s_fl.stats.last_error[0] = '\0';
+        } else {
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "%s", ui_err);
+        }
     }
     unlock_mu();
 
     if (still_valid) {
-        if (rc == ORB_NET_OK && res.jpeg_data && res.jpeg_len > 0) {
+        if (ok) {
             uint8_t *owned = res.jpeg_data;
             size_t   olen  = res.jpeg_len;
             res.jpeg_data  = NULL;
             res.jpeg_len   = 0;
             post_gen_result(gen, owned, olen);
         } else {
-            post_error(gen, "生图失败，请稍后重试");
+            post_error(gen, ui_err);
         }
     }
 
     svc_imagegen_result_free(&res);
 }
 
-static void frm_worker_loop(void)
+static __attribute__((noinline)) void frm_worker_loop(void)
 {
     while (true) {
         wait_for_cmd();
@@ -503,22 +648,19 @@ static void frm_worker_loop(void)
         frm_cmd_t cmd = FRM_CMD_NONE;
         uint32_t  gen = 0;
         bool      shut = false;
-        char      key[256] = {0};
-        char      txt[ORB_MEDIA_STR_TITLE_MAX] = {0};
-        char      pid[32] = {0};
-        char      iso[40] = {0};
 
         lock_mu();
         shut = s_fl.shutdown_req;
         cmd  = s_fl.pending_cmd;
         gen  = s_fl.job_gen;
+        s_fl.work_key[0] = '\0';
         if (cmd == FRM_CMD_STOP_REC_ASR || cmd == FRM_CMD_GENERATE) {
-            snprintf(key, sizeof(key), "%s", s_fl.api_key);
+            snprintf(s_fl.work_key, sizeof(s_fl.work_key), "%s", s_fl.api_key);
         }
         if (cmd == FRM_CMD_GENERATE) {
-            snprintf(txt, sizeof(txt), "%s", s_fl.gen_text);
-            snprintf(pid, sizeof(pid), "%s", s_fl.gen_preset_id);
-            snprintf(iso, sizeof(iso), "%s", s_fl.gen_created_iso);
+            snprintf(s_fl.work_text, sizeof(s_fl.work_text), "%s", s_fl.gen_text);
+            snprintf(s_fl.work_preset_id, sizeof(s_fl.work_preset_id), "%s", s_fl.gen_preset_id);
+            snprintf(s_fl.work_created_iso, sizeof(s_fl.work_created_iso), "%s", s_fl.gen_created_iso);
         }
         s_fl.pending_cmd = FRM_CMD_NONE;
         unlock_mu();
@@ -526,7 +668,7 @@ static void frm_worker_loop(void)
         if (shut) {
             if (orb_audio_mic_is_running()) orb_audio_mic_stop();
             worker_free_rec_buf();
-            memset(key, 0, sizeof(key));
+            secure_zero(s_fl.work_key, sizeof(s_fl.work_key));
             break;
         }
 
@@ -535,23 +677,26 @@ static void frm_worker_loop(void)
                 worker_do_start_rec(gen);
                 break;
             case FRM_CMD_STOP_REC_ASR:
-                worker_do_stop_rec_and_asr(gen, key);
+                worker_do_stop_rec_and_asr(gen, s_fl.work_key);
                 break;
             case FRM_CMD_GENERATE:
-                worker_do_generate(gen, key, txt, pid, iso);
+                worker_do_generate(gen, s_fl.work_key, s_fl.work_text,
+                                   s_fl.work_preset_id, s_fl.work_created_iso);
                 break;
             case FRM_CMD_CANCEL:
                 if (orb_audio_mic_is_running()) orb_audio_mic_stop();
                 worker_free_rec_buf();
                 lock_mu();
-                s_fl.stats.busy = false;
+                if (s_fl.job_gen == gen) {
+                    s_fl.stats.busy = false;
+                }
                 unlock_mu();
                 break;
             case FRM_CMD_NONE:
             default:
                 break;
         }
-        memset(key, 0, sizeof(key));
+        secure_zero(s_fl.work_key, sizeof(s_fl.work_key));
     }
 }
 
@@ -614,32 +759,73 @@ static bool ensure_worker_started(void)
 
 /* ---- orb_frame_backend_t Vtable (LVGL Thread) ---- */
 
+static bool preflight_net_and_key_on_lvgl(void)
+{
+    /* Runs strictly on LVGL thread (internal SRAM stack; safe for NVS/flash access). */
+#ifdef ESP_PLATFORM
+    orb_net_status_t nst;
+    memset(&nst, 0, sizeof(nst));
+    orb_net_get_status(&nst);
+    if (nst.state != ORB_WIFI_CONNECTED) {
+        if (s_fl.worker_started) {
+            lock_mu();
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未连接 Wi-Fi");
+            unlock_mu();
+        }
+        FRM_LOGW("preflight blocked: Wi-Fi state=%d", (int)nst.state);
+        orb_frame_push_error("未连接 Wi-Fi");
+        return false;
+    }
+#endif
+    s_fl.lvgl_key_buf[0] = '\0';
+    if (!orb_net_get_api_key(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf)) ||
+        s_fl.lvgl_key_buf[0] == '\0') {
+        secure_zero(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf));
+        if (s_fl.worker_started) {
+            lock_mu();
+            s_fl.stats.busy = false;
+            s_fl.stats.has_error = true;
+            snprintf(s_fl.stats.last_error, sizeof(s_fl.stats.last_error), "未配置 API Key");
+            unlock_mu();
+        }
+        FRM_LOGW("preflight blocked: API key missing");
+        orb_frame_push_error("未配置 API Key");
+        return false;
+    }
+    return true;
+}
+
 static void frame_live_start_record(void *user_data)
 {
     (void)user_data;
+    stop_gen_timer();
+    stop_mic_timer();
+
+    if (!preflight_net_and_key_on_lvgl()) {
+        return;
+    }
     if (!ensure_worker_started()) {
+        secure_zero(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf));
         orb_frame_push_error("无法启动录音任务");
         return;
     }
 
-    stop_gen_timer();
-    stop_mic_timer();
     s_fl.mic_timer = lv_timer_create(mic_level_timer_cb, 48, NULL);
-
-    char key_buf[256] = {0};
-    (void)orb_net_get_api_key(key_buf, sizeof(key_buf));
 
     lock_mu();
     s_fl.job_gen++;
-    snprintf(s_fl.api_key, sizeof(s_fl.api_key), "%s", key_buf);
-    s_fl.stats.busy      = true;
-    s_fl.stats.asr_done  = false;
-    s_fl.stats.has_error = false;
-    s_fl.pending_cmd     = FRM_CMD_START_REC;
+    snprintf(s_fl.api_key, sizeof(s_fl.api_key), "%s", s_fl.lvgl_key_buf);
+    s_fl.stats.busy          = true;
+    s_fl.stats.asr_done      = false;
+    s_fl.stats.has_error     = false;
+    s_fl.stats.last_error[0] = '\0';
+    s_fl.pending_cmd         = FRM_CMD_START_REC;
     wake_worker();
     unlock_mu();
 
-    memset(key_buf, 0, sizeof(key_buf));
+    secure_zero(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf));
 }
 
 static void frame_live_stop_record(void *user_data)
@@ -657,19 +843,21 @@ static void frame_live_stop_record(void *user_data)
 static void frame_live_generate(const char *text, const char *preset_id, void *user_data)
 {
     (void)user_data;
+    stop_mic_timer();
+    stop_gen_timer();
+
+    if (!preflight_net_and_key_on_lvgl()) {
+        return;
+    }
     if (!ensure_worker_started()) {
+        secure_zero(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf));
         orb_frame_push_error("无法启动生图任务");
         return;
     }
 
-    stop_mic_timer();
-    stop_gen_timer();
     s_fl.gen_start_uptime_ms = orb_platform_uptime_ms();
     s_fl.gen_timer = lv_timer_create(gen_progress_timer_cb, 120, NULL);
     orb_frame_push_gen_progress(5u, "连接云端画师...");
-
-    char key_buf[256] = {0};
-    (void)orb_net_get_api_key(key_buf, sizeof(key_buf));
 
     char iso[40] = "";
     orb_wall_time_t wt;
@@ -680,19 +868,20 @@ static void frame_live_generate(const char *text, const char *preset_id, void *u
 
     lock_mu();
     s_fl.job_gen++;
-    snprintf(s_fl.api_key, sizeof(s_fl.api_key), "%s", key_buf);
+    snprintf(s_fl.api_key, sizeof(s_fl.api_key), "%s", s_fl.lvgl_key_buf);
     snprintf(s_fl.gen_text, sizeof(s_fl.gen_text), "%s", text ? text : "");
     snprintf(s_fl.gen_preset_id, sizeof(s_fl.gen_preset_id), "%s",
              (preset_id && preset_id[0]) ? preset_id : "xianxia");
     snprintf(s_fl.gen_created_iso, sizeof(s_fl.gen_created_iso), "%s", iso);
-    s_fl.stats.busy      = true;
-    s_fl.stats.gen_done  = false;
-    s_fl.stats.has_error = false;
-    s_fl.pending_cmd     = FRM_CMD_GENERATE;
+    s_fl.stats.busy          = true;
+    s_fl.stats.gen_done      = false;
+    s_fl.stats.has_error     = false;
+    s_fl.stats.last_error[0] = '\0';
+    s_fl.pending_cmd         = FRM_CMD_GENERATE;
     wake_worker();
     unlock_mu();
 
-    memset(key_buf, 0, sizeof(key_buf));
+    secure_zero(s_fl.lvgl_key_buf, sizeof(s_fl.lvgl_key_buf));
 }
 
 static void frame_live_cancel(void *user_data)
