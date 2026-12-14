@@ -642,7 +642,7 @@ set_tests_properties(
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
 
-# P4: Nokia monochrome pixel Snake engine, 2-step dir queue, dirty-rect bounds & app lifecycle tests
+# P4: Circular 360-deg Nokia monochrome pixel Snake engine, dirty-rect diff & app lifecycle tests
 add_executable(test_snake_engine
     tests/test_snake_engine.c
     ../ui/apps/orb_app_snake.c
