@@ -246,8 +246,11 @@ def build_gif(
     fps: int = 10,
     size: int = 320,
     bg_hex: str = "0x0D1117",
+    max_colors: int = 128,
 ) -> None:
     """Composite device frame onto a sequence of PNGs and encode a compact GIF."""
+    if not frame_paths:
+        raise RuntimeError(f"No frames found for {dst_gif.name}")
     with tempfile.TemporaryDirectory() as seq_dir:
         seq = Path(seq_dir)
         for idx, src in enumerate(frame_paths):
@@ -263,7 +266,7 @@ def build_gif(
             f"[c1][bz]overlay=0:0:shortest=1:format=auto,"
             f"scale={size}:{size}:flags=lanczos,"
             f"split[s0][s1];"
-            f"[s0]palettegen=max_colors=128:stats_mode=diff[p];"
+            f"[s0]palettegen=max_colors={max_colors}:stats_mode=diff[p];"
             f"[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle[out]"
         )
         run_cmd([
@@ -355,10 +358,14 @@ def main() -> int:
         home_frames = sorted(raw_dir.glob("gif_home_*.png"))
         moss_frames = sorted(raw_dir.glob("gif_moss_*.png"))
         frame_frames = sorted(raw_dir.glob("gif_frame_*.png"))
+        hourglass_frames = sorted(raw_dir.glob("gif_hourglass_*.png"))
+        snake_frames = sorted(raw_dir.glob("gif_snake_*.png"))
 
-        build_gif(home_frames, args.out / "home_swipe.gif", mask_png, bezel_png, fps=10, size=320)
-        build_gif(moss_frames, args.out / "moss_emotions.gif", mask_png, bezel_png, fps=10, size=320)
-        build_gif(frame_frames, args.out / "frame_motion.gif", mask_png, bezel_png, fps=12, size=320)
+        build_gif(home_frames, args.out / "home_swipe.gif", mask_png, bezel_png, fps=10, size=320, max_colors=128)
+        build_gif(moss_frames, args.out / "moss_emotions.gif", mask_png, bezel_png, fps=9, size=320, max_colors=128)
+        build_gif(frame_frames, args.out / "frame_motion.gif", mask_png, bezel_png, fps=10, size=320, max_colors=128)
+        build_gif(hourglass_frames, args.out / "hourglass_flow.gif", mask_png, bezel_png, fps=10, size=320, max_colors=96)
+        build_gif(snake_frames, args.out / "snake_nokia.gif", mask_png, bezel_png, fps=12, size=320, max_colors=64)
 
     # Report sizes and enforce limits
     total_bytes = 0
