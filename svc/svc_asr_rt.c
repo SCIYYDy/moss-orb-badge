@@ -582,6 +582,9 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
     wcfg.on_event = asr_ws_event_cb;
     wcfg.on_tx_result = asr_ws_tx_result_cb;
     wcfg.user_data = asr;
+    /* Meeting ASR requires lossless backpressure (no stale eviction) and strict FIFO wire order
+     * so session.stop never overtakes queued tail input_audio_buffer.append frames. */
+    wcfg.lossless_audio_tx = true;
 
     asr->ws = orb_ws_connect(&wcfg);
     asr_secure_zero(sc, sizeof(*sc));

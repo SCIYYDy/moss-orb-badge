@@ -33,16 +33,21 @@ static const char *TAG = "orb_meeting_live";
 #define MTG_LOGW(fmt, ...) do { fprintf(stderr, "[meeting-live] WARN: " fmt "\n", ##__VA_ARGS__); fflush(stderr); } while (0)
 #endif
 
-#define MTG_UPLINK_RING_BYTES     16384U /* 500 ms @ 16 kHz mono s16le */
-#define MTG_FEED_CHUNK_BYTES      1600U  /* 50 ms chunks matching svc_asr_rt */
-#define MTG_MAX_TRACKED_SEGS      64U
-#define MTG_MAX_DROP_GAPS         8U
-#define MTG_STOP_MAX_WIRE_RETRIES 3U
-#define MTG_RECONNECT_MAX_MS      30000U
-#define MTG_TRANSCRIPT_MAX_B      (96U * 1024U)
-#define MTG_WORKER_STACK_BYTES    8192U
-#define MTG_WORKER_PRIO           4
-#define MTG_WORKER_CORE           0
+/* 256 KiB (~8.19 s @ 16 kHz mono s16le) in PSRAM: absorbs startup TLS/WS handshake
+ * (~0.6-2.5 s) and transient Wi-Fi jitter without dropping speech; freed on stop/abort. */
+#define MTG_UPLINK_RING_BYTES        (256U * 1024U)
+#define MTG_FEED_CHUNK_BYTES         1600U /* 50 ms chunks matching svc_asr_rt */
+#define MTG_MAX_TRACKED_SEGS         64U
+#define MTG_MAX_DROP_GAPS            8U
+#define MTG_STOP_MAX_WIRE_RETRIES    3U
+#define MTG_STOP_HANDSHAKE_WAIT_MS   3000U
+#define MTG_STOP_FLUSH_DEADLINE_MS   8000U
+#define MTG_STOP_CONFIRM_DEADLINE_MS 6000U
+#define MTG_RECONNECT_MAX_MS         30000U
+#define MTG_TRANSCRIPT_MAX_B         (96U * 1024U)
+#define MTG_WORKER_STACK_BYTES       8192U
+#define MTG_WORKER_PRIO              4
+#define MTG_WORKER_CORE              0
 
 typedef struct {
     uint32_t start_rel_ms;
@@ -1581,15 +1586,22 @@ static __attribute__((noinline)) void worker_start_recording(uint32_t gen, const
     s_mtg.session_t0_ms = orb_net_now_ms();
     uplink_clear();
 
-    s_mtg.asr = open_asr_session(api_key);
-    if (!s_mtg.asr) {
-        mtg_release_session_buffers();
-        post_error(gen, "转写建连失败", false);
-        return;
-    }
+    /* Switch Wi-Fi to WIFI_PS_NONE BEFORE opening ASR TLS/WS so the initial handshake
+     * avoids DTIM modem sleep latency; released on any start failure, stop, or abort. */
     if (!s_mtg.rt_ps_held) {
         orb_net_set_realtime_ps(true);
         s_mtg.rt_ps_held = true;
+    }
+
+    s_mtg.asr = open_asr_session(api_key);
+    if (!s_mtg.asr) {
+        if (s_mtg.rt_ps_held) {
+            orb_net_set_realtime_ps(false);
+            s_mtg.rt_ps_held = false;
+        }
+        mtg_release_session_buffers();
+        post_error(gen, "转写建连失败", false);
+        return;
     }
 
     atomic_store(&s_mtg.recording, true);
@@ -1614,16 +1626,32 @@ static __attribute__((noinline)) void mtg_finish_asr_session(uint8_t *tail_buf, 
         return;
     }
 
+    /* If stop arrived during initial/reconnect handshake, wait briefly for session.created
+     * so audio already buffered in uplink_ring can flush cleanly without false gap reporting. */
+    if (!svc_asr_rt_is_ready(s_mtg.asr) &&
+        !svc_asr_rt_is_closed(s_mtg.asr) &&
+        !svc_asr_rt_is_completed(s_mtg.asr)) {
+        uint64_t hs_deadline = orb_net_now_ms() + MTG_STOP_HANDSHAKE_WAIT_MS;
+        while (!svc_asr_rt_is_ready(s_mtg.asr) &&
+               !svc_asr_rt_is_closed(s_mtg.asr) &&
+               !svc_asr_rt_is_completed(s_mtg.asr) &&
+               !atomic_load(&s_mtg.persist_barrier) &&
+               orb_net_now_ms() < hs_deadline) {
+            orb_net_sleep_ms(20);
+        }
+    }
+
     if (svc_asr_rt_is_ready(s_mtg.asr)) {
         /* 1. Flush remaining buffered mic audio with peek+consume so QUEUE_FULL never drops tail */
-        uint64_t flush_deadline = orb_net_now_ms() + 3000;
-        while (true) {
+        uint64_t flush_deadline = orb_net_now_ms() + MTG_STOP_FLUSH_DEADLINE_MS;
+        while (!atomic_load(&s_mtg.persist_barrier)) {
             uint64_t peek_seq = 0;
             size_t got = uplink_peek(tail_buf, tail_cap, &peek_seq);
             if (got == 0) break;
             int frc = ORB_NET_OK;
             while ((frc = svc_asr_rt_feed_pcm(s_mtg.asr, tail_buf, got)) == ORB_NET_ERR_QUEUE_FULL &&
                    !svc_asr_rt_is_closed(s_mtg.asr) &&
+                   !atomic_load(&s_mtg.persist_barrier) &&
                    orb_net_now_ms() < flush_deadline) {
                 orb_net_sleep_ms(20);
             }
@@ -1636,14 +1664,15 @@ static __attribute__((noinline)) void mtg_finish_asr_session(uint8_t *tail_buf, 
         mtg_account_remaining_ring_as_dropped();
 
         /* 2. Send session.stop and confirm actual wire write (distinguishing ENQUEUED vs SENT).
-         *    Retry on QUEUE_FULL or wire write failure while socket stays open; abort promptly
-         *    on disconnect/drop instead of hanging 10s waiting for session.completed. */
+         *    With lossless_audio_tx enabled on ASR WS, session.stop is strictly ordered behind
+         *    all queued tail audio frames on wire; abort promptly on disconnect/drop instead of
+         *    hanging 10s waiting for session.completed. */
         MTG_LOGI("t=+%ums sending session.stop (no event_id)", rel_ms());
-        uint64_t stop_deadline = orb_net_now_ms() + 3000;
+        uint64_t stop_deadline = orb_net_now_ms() + MTG_STOP_CONFIRM_DEADLINE_MS;
         uint32_t wire_retries = 0;
         bool stop_wire_confirmed = false;
 
-        while (orb_net_now_ms() < stop_deadline) {
+        while (!atomic_load(&s_mtg.persist_barrier) && orb_net_now_ms() < stop_deadline) {
             if (svc_asr_rt_is_completed(s_mtg.asr)) {
                 stop_wire_confirmed = true;
                 break;
@@ -2359,6 +2388,11 @@ size_t orb_meeting_live_test_uplink_count(void)
     size_t c = s_mtg.uplink_count;
     unlock_uplink();
     return c;
+}
+
+size_t orb_meeting_live_test_uplink_cap(void)
+{
+    return MTG_UPLINK_RING_BYTES;
 }
 
 void orb_meeting_live_test_get_stats(orb_meeting_live_stats_t *out)

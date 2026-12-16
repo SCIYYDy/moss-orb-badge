@@ -299,6 +299,8 @@ typedef struct {
     orb_ws_event_cb_t        on_event;           /**< Invoked from WS network task/thread */
     void                    *user_data;
     orb_ws_tx_result_cb_t    on_tx_result;       /**< Optional: invoked from TX task after write/drop */
+    bool                     lossless_audio_tx;  /**< false (default, MOSS Live): drop-oldest audio + ctrl preempts audio;
+                                                  *   true (Meeting ASR): backpressure QUEUE_FULL + strict FIFO TX order */
 } orb_ws_config_t;
 
 /**

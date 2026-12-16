@@ -29,10 +29,12 @@ static const char *TAG = "orb_net_ws";
  *    ALWAYS preempts queued uplink audio frames (zero HOL blocking).
  *  - Bounded AUDIO queue capped at ~240 ms (12 x 20 ms frames); when full, oldest stale
  *    audio frames are evicted instead of building up 400-1500 ms uplink stalls. */
-#define ORB_WS_TX_CTRL_MAX_ITEMS     32U
-#define ORB_WS_TX_CTRL_MAX_BYTES     (32U * 1024U)
-#define ORB_WS_TX_AUDIO_MAX_ITEMS    12U               /* 12 x 20 ms = 240 ms max audio backlog */
-#define ORB_WS_TX_AUDIO_MAX_BYTES    (24U * 1024U)     /* Fits 12 binary PCM or Base64 ASR frames */
+#define ORB_WS_TX_CTRL_MAX_ITEMS           32U
+#define ORB_WS_TX_CTRL_MAX_BYTES           (32U * 1024U)
+#define ORB_WS_TX_AUDIO_MAX_ITEMS          12U           /* 12 x 20 ms = 240 ms max audio backlog (realtime drop-oldest) */
+#define ORB_WS_TX_AUDIO_MAX_BYTES          (24U * 1024U) /* Fits 12 binary PCM frames */
+#define ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS 24U           /* 24 x 50 ms = 1.2 s lossless ASR TX backlog (backpressure) */
+#define ORB_WS_TX_LOSSLESS_AUDIO_MAX_BYTES (64U * 1024U) /* Fits 24 Base64 ASR JSON frames (~53 KiB) */
 #define ORB_WS_TX_SEND_TIMEOUT_MS    2000U
 /* Give SDK close handshake (>= 1s poll_read + close wait) clean headroom before forced stop */
 #define ORB_WS_TX_CLOSE_TIMEOUT_MS   2000U
@@ -75,6 +77,7 @@ struct orb_ws {
     bool     closed_notified;
     bool     destroying;
     bool     close_req;
+    bool     lossless_audio_tx;
     uint16_t req_close_code;
     char     req_close_reason[128];
     char     tx_close_reason[128];
@@ -83,11 +86,13 @@ struct orb_ws {
     char     last_close_reason[128];
     char     notify_close_reason[128];
 
-    /* Priority TX queues (protected by q_mu):
-     *  - ctrl_head/tail: high-priority CONTROL frames (always dequeued before audio)
-     *  - audio_head/tail: bounded AUDIO frames (drop-oldest when > 12 frames / 24 KiB)
-     *  - evicted_head/tail: payload-freed metadata of stale-dropped audio frames so TX task
-     *    delivers on_tx_result(DROPPED) strictly serialized on the TX thread in FIFO order. */
+    /* Priority / ordered TX queues (protected by q_mu):
+     *  - Default (!lossless_audio_tx, MOSS Live):
+     *      ctrl_head/tail preempts audio_head/tail; audio evicts oldest beyond 12 items / 24 KiB;
+     *      evicted_head/tail delivers DROPPED receipts serialized on TX thread.
+     *  - Lossless (lossless_audio_tx, Meeting ASR):
+     *      fifo_head/tail preserves strict enqueue order (audio frames sent strictly before
+     *      session.stop) with separate audio/control backpressure quotas (QUEUE_FULL, no eviction). */
     orb_ws_tx_node_t *ctrl_head;
     orb_ws_tx_node_t *ctrl_tail;
     size_t            ctrl_count;
@@ -96,6 +101,8 @@ struct orb_ws {
     orb_ws_tx_node_t *audio_tail;
     size_t            tx_audio_count;
     size_t            tx_audio_bytes;
+    orb_ws_tx_node_t *fifo_head;
+    orb_ws_tx_node_t *fifo_tail;
     orb_ws_tx_node_t *evicted_head;
     orb_ws_tx_node_t *evicted_tail;
     orb_ws_tx_stats_t tx_stats;
@@ -129,6 +136,19 @@ static orb_ws_tx_node_t *ws_detach_tx_queue_locked(orb_ws_t *ws, orb_ws_tx_node_
         }
         ws->audio_head = NULL;
         ws->audio_tail = NULL;
+        ws->tx_audio_count = 0;
+        ws->tx_audio_bytes = 0;
+    }
+    if (ws->fifo_head) {
+        if (tail) {
+            tail->next = ws->fifo_head;
+        } else {
+            head = ws->fifo_head;
+        }
+        ws->fifo_head = NULL;
+        ws->fifo_tail = NULL;
+        ws->ctrl_count = 0;
+        ws->ctrl_bytes = 0;
         ws->tx_audio_count = 0;
         ws->tx_audio_bytes = 0;
     }
@@ -300,7 +320,28 @@ static void ws_tx_task_fn(void *arg)
                     drop_cb = ws->on_tx_result;
                     drop_ud = ws->user_data;
                 }
-                if (ws->ctrl_head) {
+                if (ws->lossless_audio_tx) {
+                    if (ws->fifo_head) {
+                        /* Strict FIFO order: queued audio always flushes before trailing control (session.stop) */
+                        node = ws->fifo_head;
+                        ws->fifo_head = node->next;
+                        if (!ws->fifo_head) ws->fifo_tail = NULL;
+                        if (node->tx_class == ORB_WS_TX_AUDIO) {
+                            if (ws->tx_audio_count > 0) ws->tx_audio_count--;
+                            if (ws->tx_audio_bytes >= node->len) ws->tx_audio_bytes -= node->len;
+                            else ws->tx_audio_bytes = 0;
+                        } else {
+                            if (ws->ctrl_count > 0) ws->ctrl_count--;
+                            if (ws->ctrl_bytes >= node->len) ws->ctrl_bytes -= node->len;
+                            else ws->ctrl_bytes = 0;
+                        }
+                    } else if (ws->close_req) {
+                        do_close = true;
+                        ws->close_req = false;
+                        close_code = ws->req_close_code ? ws->req_close_code : 1000;
+                        snprintf(ws->tx_close_reason, sizeof(ws->tx_close_reason), "%s", ws->req_close_reason);
+                    }
+                } else if (ws->ctrl_head) {
                     /* Strict control priority: always send control frames ahead of queued audio */
                     node = ws->ctrl_head;
                     ws->ctrl_head = node->next;
@@ -650,10 +691,11 @@ orb_ws_t *orb_ws_connect(const orb_ws_config_t *cfg)
     ws->q_mu         = xSemaphoreCreateMutex();
     ws->tx_sem       = xSemaphoreCreateBinary();
     ws->tx_done      = xSemaphoreCreateBinary();
-    ws->on_event     = cfg->on_event;
-    ws->on_tx_result = cfg->on_tx_result;
-    ws->user_data    = cfg->user_data;
-    ws->rx_cap       = cfg->rx_buf_size ? cfg->rx_buf_size : ORB_WS_DEFAULT_RX_BUF;
+    ws->on_event          = cfg->on_event;
+    ws->on_tx_result      = cfg->on_tx_result;
+    ws->user_data         = cfg->user_data;
+    ws->lossless_audio_tx = cfg->lossless_audio_tx;
+    ws->rx_cap            = cfg->rx_buf_size ? cfg->rx_buf_size : ORB_WS_DEFAULT_RX_BUF;
     ws->rx_buf       = (uint8_t *)orb_net_malloc(ws->rx_cap);
     if (!ws->q_mu || !ws->tx_sem || !ws->tx_done || !ws->rx_buf) {
         orb_ws_destroy(ws);
@@ -790,6 +832,40 @@ static int ws_enqueue_tx(orb_ws_t *ws, const uint8_t *data, size_t len,
     if (!ws->connected || ws->closed || ws->closing || ws->destroying || ws->close_req) {
         ws->tx_stats.rejected_closed++;
         rc = ORB_NET_ERR_CLOSED;
+    } else if (ws->lossless_audio_tx) {
+        if (tx_class == ORB_WS_TX_AUDIO) {
+            if (ws->tx_audio_count >= ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS ||
+                ws->tx_audio_bytes + len > ORB_WS_TX_LOSSLESS_AUDIO_MAX_BYTES) {
+                ws->tx_stats.rejected_queue_full++;
+                rc = ORB_NET_ERR_QUEUE_FULL;
+            } else {
+                if (ws->fifo_tail) {
+                    ws->fifo_tail->next = node;
+                } else {
+                    ws->fifo_head = node;
+                }
+                ws->fifo_tail = node;
+                ws->tx_audio_count++;
+                ws->tx_audio_bytes += len;
+                ws->tx_stats.enqueued_audio++;
+            }
+        } else {
+            if (ws->ctrl_count >= ORB_WS_TX_CTRL_MAX_ITEMS ||
+                ws->ctrl_bytes + len > ORB_WS_TX_CTRL_MAX_BYTES) {
+                ws->tx_stats.rejected_queue_full++;
+                rc = ORB_NET_ERR_QUEUE_FULL;
+            } else {
+                if (ws->fifo_tail) {
+                    ws->fifo_tail->next = node;
+                } else {
+                    ws->fifo_head = node;
+                }
+                ws->fifo_tail = node;
+                ws->ctrl_count++;
+                ws->ctrl_bytes += len;
+                ws->tx_stats.enqueued_control++;
+            }
+        }
     } else if (tx_class == ORB_WS_TX_AUDIO) {
         if (len > ORB_WS_TX_AUDIO_MAX_BYTES) {
             ws->tx_stats.rejected_queue_full++;
