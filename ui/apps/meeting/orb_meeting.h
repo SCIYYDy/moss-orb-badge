@@ -32,6 +32,7 @@ typedef enum {
 typedef struct {
     void (*start)(void *ctx);
     void (*stop)(void *ctx);
+    void (*abort)(void *ctx); /**< Optional: abort active/reconnecting session without summarizing */
     void *ctx;
 } orb_meeting_backend_t;
 

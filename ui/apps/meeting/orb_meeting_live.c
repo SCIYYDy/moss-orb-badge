@@ -85,6 +85,7 @@ typedef struct {
     uint32_t cmd_persist_epoch;
     bool     start_req;
     bool     stop_req;
+    bool     stop_has_key;
     bool     abort_req;
     char     api_key[256];
     char     meeting_time_str[40];
@@ -306,18 +307,39 @@ static bool resolve_notes_dir_host(char *out, size_t out_cap)
 #endif
 }
 
-static size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes)
+static void mtg_secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+typedef struct {
+    char dir_path[512];
+    char full[640];
+} notes_scan_scratch_t;
+
+static __attribute__((noinline)) size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes)
 {
     *out_list = NULL;
     *out_total_bytes = 0;
 
     if (!orb_platform_fs_init()) return 0;
 
-    char dir_path[512];
-    if (!resolve_notes_dir_host(dir_path, sizeof(dir_path))) return 0;
+    notes_scan_scratch_t *sc = (notes_scan_scratch_t *)orb_net_malloc(sizeof(*sc));
+    if (!sc) return 0;
 
-    DIR *dir = opendir(dir_path);
-    if (!dir) return 0;
+    if (!resolve_notes_dir_host(sc->dir_path, sizeof(sc->dir_path))) {
+        orb_net_free(sc);
+        return 0;
+    }
+
+    DIR *dir = opendir(sc->dir_path);
+    if (!dir) {
+        orb_net_free(sc);
+        return 0;
+    }
 
     size_t cap = 32;
     size_t count = 0;
@@ -325,6 +347,7 @@ static size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes
     note_entry_t *list = (note_entry_t *)calloc(cap, sizeof(note_entry_t));
     if (!list) {
         closedir(dir);
+        orb_net_free(sc);
         return 0;
     }
 
@@ -332,10 +355,9 @@ static size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes
     while ((ent = readdir(dir)) != NULL) {
         if (ent->d_name[0] == '.' || !has_md_suffix(ent->d_name)) continue;
 
-        char full[640];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        snprintf(sc->full, sizeof(sc->full), "%s/%s", sc->dir_path, ent->d_name);
         struct stat st;
-        if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        if (stat(sc->full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
 
         if (count >= cap) {
             size_t ncap = cap * 2;
@@ -352,6 +374,7 @@ static size_t scan_notes_sorted(note_entry_t **out_list, size_t *out_total_bytes
         count++;
     }
     closedir(dir);
+    orb_net_free(sc);
 
     if (count > 1) {
         qsort(list, count, sizeof(note_entry_t), cmp_note_oldest_first);
@@ -452,14 +475,19 @@ bool orb_meeting_notes_total_bytes(size_t *out_count, size_t *out_total_bytes)
 
 static bool erase_mtg_kv_str_checked(const char *key)
 {
-    char tmp[256];
-    if (!orb_platform_kv_get_str(key, tmp, sizeof(tmp))) {
+    char *tmp = (char *)orb_net_malloc(256);
+    if (!tmp) return false;
+    bool res = false;
+    if (!orb_platform_kv_get_str(key, tmp, 256)) {
         (void)orb_platform_kv_erase(key);
-        return !orb_platform_kv_get_str(key, tmp, sizeof(tmp));
+        res = !orb_platform_kv_get_str(key, tmp, 256);
+    } else {
+        bool ok = orb_platform_kv_erase(key);
+        res = ok && !orb_platform_kv_get_str(key, tmp, 256);
     }
-    bool ok = orb_platform_kv_erase(key);
-    memset(tmp, 0, sizeof(tmp));
-    return ok && !orb_platform_kv_get_str(key, tmp, sizeof(tmp));
+    mtg_secure_zero(tmp, 256);
+    orb_net_free(tmp);
+    return res;
 }
 
 bool orb_meeting_notes_wipe_all(void)
@@ -540,7 +568,8 @@ uint32_t orb_meeting_persist_epoch(void)
     return atomic_load(&s_mtg.persist_epoch);
 }
 
-static void write_note_md_on_lvgl_thread(const char *note_id, const char *md, size_t md_len)
+static __attribute__((noinline)) void write_note_md_on_lvgl_thread(
+    const char *note_id, const char *md, size_t md_len)
 {
     if (!note_id || !note_id[0] || !md || md_len == 0) return;
     if (atomic_load(&s_mtg.persist_barrier)) {
@@ -996,10 +1025,13 @@ static void transcript_append_locked(const char *spk, double start_s, double end
         }
     }
 
-    char line[400];
-    int n = snprintf(line, sizeof(line), "[%s %.2f-%.2fs] %s\n", s, start_s, end_s, text);
-    if (n <= 0) return;
-    transcript_append_raw_locked(line);
+    char *line = (char *)orb_net_malloc(400);
+    if (!line) return;
+    int n = snprintf(line, 400, "[%s %.2f-%.2fs] %s\n", s, start_s, end_s, text);
+    if (n > 0) {
+        transcript_append_raw_locked(line);
+    }
+    orb_net_free(line);
 }
 
 /* Strip inline Markdown markers (**bold**, *italic*, `code`) & copy UTF-8 safely */
@@ -1091,53 +1123,60 @@ static void trim_utf8_display_units(char *s, int max_units)
     }
 }
 
-static void extract_title_and_bullets(const char *md,
-                                      char *out_title, size_t title_cap,
-                                      char out_bullets[ORB_MEETING_MAX_BULLETS][160],
-                                      size_t *out_bullet_count)
+typedef struct {
+    char fallback_bullets[ORB_MEETING_MAX_BULLETS][160];
+    char line[512];
+    char cleaned[160];
+} extract_summary_scratch_t;
+
+static __attribute__((noinline)) void extract_title_and_bullets(
+    const char *md,
+    char *out_title, size_t title_cap,
+    char out_bullets[ORB_MEETING_MAX_BULLETS][160],
+    size_t *out_bullet_count)
 {
     snprintf(out_title, title_cap, "会议纪要");
     *out_bullet_count = 0;
     if (!md || !md[0]) return;
 
+    extract_summary_scratch_t *sc = (extract_summary_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) return;
+
     bool have_title = false;
     bool in_key_section = false;
-    char fallback_bullets[ORB_MEETING_MAX_BULLETS][160];
     size_t fb_count = 0;
 
     const char *p = md;
     while (*p) {
         const char *eol = strchr(p, '\n');
         size_t len = eol ? (size_t)(eol - p) : strlen(p);
-        char line[512];
-        size_t copy_n = len < sizeof(line) - 1 ? len : sizeof(line) - 1;
-        memcpy(line, p, copy_n);
-        line[copy_n] = '\0';
-        while (copy_n > 0 && (line[copy_n - 1] == '\r' || line[copy_n - 1] == ' ')) {
-            line[--copy_n] = '\0';
+        size_t copy_n = len < sizeof(sc->line) - 1 ? len : sizeof(sc->line) - 1;
+        memcpy(sc->line, p, copy_n);
+        sc->line[copy_n] = '\0';
+        while (copy_n > 0 && (sc->line[copy_n - 1] == '\r' || sc->line[copy_n - 1] == ' ')) {
+            sc->line[--copy_n] = '\0';
         }
 
-        if (!have_title && line[0] == '#' && line[1] == ' ') {
-            clean_md_text(line + 2, out_title, title_cap);
+        if (!have_title && sc->line[0] == '#' && sc->line[1] == ' ') {
+            clean_md_text(sc->line + 2, out_title, title_cap);
             if (out_title[0] != '\0') have_title = true;
-        } else if (line[0] == '#' && line[1] == '#') {
-            in_key_section = (strstr(line, "要点") != NULL ||
-                              strstr(line, "核心") != NULL ||
-                              strstr(line, "决议") != NULL ||
-                              strstr(line, "总结") != NULL);
+        } else if (sc->line[0] == '#' && sc->line[1] == '#') {
+            in_key_section = (strstr(sc->line, "要点") != NULL ||
+                              strstr(sc->line, "核心") != NULL ||
+                              strstr(sc->line, "决议") != NULL ||
+                              strstr(sc->line, "总结") != NULL);
         } else {
-            const char *item = match_list_item(line);
+            const char *item = match_list_item(sc->line);
             if (item && item[0] != '\0') {
-                char cleaned[160];
-                clean_md_text(item, cleaned, sizeof(cleaned));
-                if (cleaned[0] != '\0') {
+                clean_md_text(item, sc->cleaned, sizeof(sc->cleaned));
+                if (sc->cleaned[0] != '\0') {
                     if (in_key_section && *out_bullet_count < ORB_MEETING_MAX_BULLETS) {
-                        snprintf(out_bullets[*out_bullet_count], 160, "%s", cleaned);
+                        snprintf(out_bullets[*out_bullet_count], 160, "%s", sc->cleaned);
                         (*out_bullet_count)++;
                     } else if (fb_count < ORB_MEETING_MAX_BULLETS &&
-                               strstr(cleaned, "会议时间") == NULL &&
-                               strstr(cleaned, "参会人") == NULL) {
-                        snprintf(fallback_bullets[fb_count], 160, "%s", cleaned);
+                               strstr(sc->cleaned, "会议时间") == NULL &&
+                               strstr(sc->cleaned, "参会人") == NULL) {
+                        snprintf(sc->fallback_bullets[fb_count], 160, "%s", sc->cleaned);
                         fb_count++;
                     }
                 }
@@ -1149,9 +1188,10 @@ static void extract_title_and_bullets(const char *md,
     }
 
     for (size_t i = 0; i < fb_count && *out_bullet_count < ORB_MEETING_MAX_BULLETS; i++) {
-        snprintf(out_bullets[*out_bullet_count], 160, "%s", fallback_bullets[i]);
+        snprintf(out_bullets[*out_bullet_count], 160, "%s", sc->fallback_bullets[i]);
         (*out_bullet_count)++;
     }
+    orb_net_free(sc);
 
     /* Keep UI summary preview crisp on the 466x466 round screen (full text is in /media/notes/<id>.md) */
     trim_utf8_display_units(out_title, 34);
@@ -1325,7 +1365,7 @@ static bool llm_md_chunk_cb(const char *delta, size_t len, void *ud)
     return true;
 }
 
-static void append_summary_gap_notice(md_buf_t *md)
+static __attribute__((noinline)) void append_summary_gap_notice(md_buf_t *md)
 {
     if (!md || !md->buf || md->len == 0) return;
 
@@ -1354,21 +1394,27 @@ static void append_summary_gap_notice(md_buf_t *md)
     if (drop_sec < 0.1) drop_sec = 0.1;
     if (gap_count == 0) gap_count = 1;
 
-    char note[512];
-    int pos = snprintf(note, sizeof(note),
+    const size_t note_cap = 512U;
+    char *note = (char *)orb_net_malloc(note_cap);
+    if (!note) return;
+
+    int pos = snprintf(note, note_cap,
                        "\n\n## 录音遗漏标记\n\n"
                        "- 录音缓冲超限或网络中断，累计遗漏 %.1f 秒语音（%u 次，%u 段），对应时段内容可能不完整。\n",
                        drop_sec, (unsigned)gap_count, (unsigned)drop_frames);
-    if (pos < 0) return;
-    if ((size_t)pos < sizeof(note) && gap_stored > 0) {
-        int n = snprintf(note + pos, sizeof(note) - (size_t)pos, "- 遗漏时段：");
+    if (pos < 0) {
+        orb_net_free(note);
+        return;
+    }
+    if ((size_t)pos < note_cap && gap_stored > 0) {
+        int n = snprintf(note + pos, note_cap - (size_t)pos, "- 遗漏时段：");
         if (n > 0) pos += n;
-        for (size_t i = 0; i < gap_stored && (size_t)pos + 24 < sizeof(note); i++) {
+        for (size_t i = 0; i < gap_stored && (size_t)pos + 24 < note_cap; i++) {
             uint32_t s_total = gaps[i].start_rel_ms / 1000U;
             uint32_t g_ms = (uint32_t)(((uint64_t)gaps[i].dropped_bytes * 1000ULL + 16000ULL) / 32000ULL);
             double g_sec = (double)(g_ms ? g_ms : 1U) / 1000.0;
             if (g_sec < 0.1) g_sec = 0.1;
-            n = snprintf(note + pos, sizeof(note) - (size_t)pos,
+            n = snprintf(note + pos, note_cap - (size_t)pos,
                          "%s%02u:%02u（%.1f 秒）",
                          i > 0 ? "、" : "",
                          (unsigned)(s_total / 60U),
@@ -1376,7 +1422,7 @@ static void append_summary_gap_notice(md_buf_t *md)
                          g_sec);
             if (n > 0) pos += n;
         }
-        if ((size_t)pos + 2 < sizeof(note)) {
+        if ((size_t)pos + 2 < note_cap) {
             note[pos++] = '\n';
             note[pos] = '\0';
         }
@@ -1386,16 +1432,22 @@ static void append_summary_gap_notice(md_buf_t *md)
     if (md->len + add + 1 > md->cap) {
         size_t ncap = md->len + add + 1;
         char *nb = (char *)orb_net_realloc(md->buf, ncap);
-        if (!nb) return;
+        if (!nb) {
+            orb_net_free(note);
+            return;
+        }
         md->buf = nb;
         md->cap = ncap;
     }
     memcpy(md->buf + md->len, note, add + 1);
     md->len += add;
+    orb_net_free(note);
 }
 
 static svc_asr_rt_t *open_asr_session(const char *api_key)
 {
+    /* Never let svc_asr_rt_start() fall back to NVS orb_net_get_api_key() on PSRAM stack */
+    if (!api_key || api_key[0] == '\0') return NULL;
     static const char *k_keyterms[] = {"Orb Badge", "ESP32-S3", "PCM", "Markdown", "MOSS"};
     svc_asr_rt_config_t cfg;
     memset(&cfg, 0, sizeof(cfg));
@@ -1413,6 +1465,8 @@ static svc_asr_rt_t *open_asr_session(const char *api_key)
     return svc_asr_rt_start(&cfg);
 }
 
+/* Runs on PSRAM-stack worker: NEVER call orb_net_get_status() (touches NVS)!
+ * Base URL is cached on Internal-SRAM threads (orb_net_evt / LVGL meeting_live_start). */
 static void build_note_url(const char *note_id, char *out, size_t out_cap)
 {
     char base[128] = {0};
@@ -1421,13 +1475,7 @@ static void build_note_url(const char *note_id, char *out, size_t out_cap)
     unlock_cmd();
 
     if (base[0] == '\0') {
-        orb_net_status_t st;
-        orb_net_get_status(&st);
-        if (st.state == ORB_WIFI_CONNECTED && st.ip[0] != '\0') {
-            snprintf(base, sizeof(base), "http://%s", st.ip);
-        } else {
-            snprintf(base, sizeof(base), "http://192.168.4.1");
-        }
+        snprintf(base, sizeof(base), "http://192.168.4.1");
     }
     size_t blen = strlen(base);
     while (blen > 0 && base[blen - 1] == '/') {
@@ -1436,7 +1484,33 @@ static void build_note_url(const char *note_id, char *out, size_t out_cap)
     snprintf(out, out_cap, "%s/notes/%s", base, note_id);
 }
 
-static void worker_abort_recording(void)
+static void mtg_release_session_buffers(void)
+{
+    lock_uplink();
+    uint8_t *ring = s_mtg.uplink_ring;
+    s_mtg.uplink_ring           = NULL;
+    s_mtg.uplink_head           = 0;
+    s_mtg.uplink_tail           = 0;
+    s_mtg.uplink_count          = 0;
+    s_mtg.uplink_head_seq       = 0;
+    s_mtg.uplink_pending_drop_b = 0;
+    unlock_uplink();
+    orb_net_free(ring);
+
+    lock_data();
+    mtg_seg_track_t *segs = s_mtg.segs;
+    char *tr = s_mtg.transcript;
+    s_mtg.segs            = NULL;
+    s_mtg.seg_track_count = 0;
+    s_mtg.transcript      = NULL;
+    s_mtg.transcript_len  = 0;
+    s_mtg.transcript_cap  = 0;
+    unlock_data();
+    orb_net_free(segs);
+    orb_net_free(tr);
+}
+
+static __attribute__((noinline)) void worker_abort_recording(void)
 {
     atomic_store(&s_mtg.aborting, true);
     atomic_store(&s_mtg.recording, false);
@@ -1454,10 +1528,11 @@ static void worker_abort_recording(void)
         svc_asr_rt_destroy(s_mtg.asr);
         s_mtg.asr = NULL;
     }
+    mtg_release_session_buffers();
     atomic_store(&s_mtg.aborting, false);
 }
 
-static void worker_start_recording(uint32_t gen, const char *api_key)
+static __attribute__((noinline)) void worker_start_recording(uint32_t gen, const char *api_key)
 {
     worker_abort_recording();
 
@@ -1474,6 +1549,7 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
         s_mtg.segs = (mtg_seg_track_t *)orb_net_calloc(MTG_MAX_TRACKED_SEGS, sizeof(mtg_seg_track_t));
     }
     if (!s_mtg.uplink_ring || !s_mtg.segs) {
+        mtg_release_session_buffers();
         post_error(gen, "内存不足", false);
         return;
     }
@@ -1507,6 +1583,7 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
 
     s_mtg.asr = open_asr_session(api_key);
     if (!s_mtg.asr) {
+        mtg_release_session_buffers();
         post_error(gen, "转写建连失败", false);
         return;
     }
@@ -1529,7 +1606,7 @@ static void worker_start_recording(uint32_t gen, const char *api_key)
     MTG_LOGI("t=+0ms recording started (gen=%u, mic=%d)", (unsigned)gen, s_mtg.mic_started ? 1 : 0);
 }
 
-static void mtg_finish_asr_session(uint8_t *tail_buf, size_t tail_cap)
+static __attribute__((noinline)) void mtg_finish_asr_session(uint8_t *tail_buf, size_t tail_cap)
 {
     if (!s_mtg.asr) {
         mtg_account_remaining_ring_as_dropped();
@@ -1647,12 +1724,17 @@ static void mtg_finish_asr_session(uint8_t *tail_buf, size_t tail_cap)
     uplink_clear();
 }
 
-static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
-                                      const char *api_key,
-                                      const char *time_str, const char *note_id)
-{
-    uint8_t tail_buf[MTG_FEED_CHUNK_BYTES];
+typedef struct {
+    uint8_t         tail_buf[MTG_FEED_CHUNK_BYTES];
+    char            speakers_copy[128];
+    svc_llm_stats_t lst;
+} worker_stop_scratch_t;
 
+static __attribute__((noinline)) void worker_stop_and_summarize(
+    uint32_t gen, uint32_t persist_epoch,
+    const char *api_key,
+    const char *time_str, const char *note_id)
+{
     atomic_store(&s_mtg.recording, false);
     s_mtg.reconnecting = false;
 
@@ -1667,8 +1749,15 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
         return;
     }
 
+    worker_stop_scratch_t *sc = (worker_stop_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) {
+        worker_abort_recording();
+        post_error(gen, "内存不足", false);
+        return;
+    }
+
     /* Flush remaining buffered mic audio and gracefully finish ASR */
-    mtg_finish_asr_session(tail_buf, sizeof(tail_buf));
+    mtg_finish_asr_session(sc->tail_buf, sizeof(sc->tail_buf));
     if (s_mtg.rt_ps_held) {
         orb_net_set_realtime_ps(false);
         s_mtg.rt_ps_held = false;
@@ -1689,23 +1778,25 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
     }
 
     char *transcript_copy = NULL;
-    char speakers_copy[128] = {0};
     if (s_mtg.transcript && s_mtg.transcript_len > 0) {
         transcript_copy = (char *)orb_net_malloc(s_mtg.transcript_len + 1);
         if (transcript_copy) {
             memcpy(transcript_copy, s_mtg.transcript, s_mtg.transcript_len + 1);
         }
     }
-    snprintf(speakers_copy, sizeof(speakers_copy), "%s",
+    snprintf(sc->speakers_copy, sizeof(sc->speakers_copy), "%s",
              s_mtg.speakers_csv[0] ? s_mtg.speakers_csv : "S01");
     unlock_data();
 
+    /* Free recording buffers now that transcript_copy is detached */
+    mtg_release_session_buffers();
+
     lock_cmd();
-    snprintf(s_mtg.stats.speakers, sizeof(s_mtg.stats.speakers), "%s", speakers_copy);
+    snprintf(s_mtg.stats.speakers, sizeof(s_mtg.stats.speakers), "%s", sc->speakers_copy);
     unlock_cmd();
 
     md_buf_t md = {0};
-    if (transcript_copy && transcript_copy[0] != '\0') {
+    if (transcript_copy && transcript_copy[0] != '\0' && api_key && api_key[0] != '\0') {
         svc_llm_config_t lcfg;
         memset(&lcfg, 0, sizeof(lcfg));
         lcfg.api_key            = api_key;
@@ -1715,27 +1806,29 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
         lcfg.chunk_timeout_ms   = 30000;
         lcfg.total_timeout_ms   = 120000;
 
-        svc_llm_stats_t lst;
         MTG_LOGI("t=+%ums calling Nex-N2.6 summarize (transcript=%zu B, speakers=%s)",
-                 rel_ms(), strlen(transcript_copy), speakers_copy);
-        int rc = svc_llm_summarize_meeting(&lcfg, time_str, speakers_copy,
-                                           transcript_copy, llm_md_chunk_cb, &md, &lst);
+                 rel_ms(), strlen(transcript_copy), sc->speakers_copy);
+        int rc = svc_llm_summarize_meeting(&lcfg, time_str, sc->speakers_copy,
+                                           transcript_copy, llm_md_chunk_cb, &md, &sc->lst);
         MTG_LOGI("t=+%ums Nex-N2.6 done rc=%d http=%d elapsed=%ums ttft_content=%ums content=%zuB reasoning=%zuB tokens=%d/%d/%d model=%s",
-                 rel_ms(), rc, lst.http_status, lst.elapsed_ms, lst.ttft_content_ms,
-                 lst.content_chars, lst.reasoning_chars,
-                 lst.prompt_tokens, lst.completion_tokens, lst.total_tokens,
-                 lst.model_used);
+                 rel_ms(), rc, sc->lst.http_status, sc->lst.elapsed_ms, sc->lst.ttft_content_ms,
+                 sc->lst.content_chars, sc->lst.reasoning_chars,
+                 sc->lst.prompt_tokens, sc->lst.completion_tokens, sc->lst.total_tokens,
+                 sc->lst.model_used);
         lock_cmd();
-        s_mtg.stats.llm_elapsed_ms      = lst.elapsed_ms;
-        s_mtg.stats.llm_ttft_content_ms = lst.ttft_content_ms;
+        s_mtg.stats.llm_elapsed_ms      = sc->lst.elapsed_ms;
+        s_mtg.stats.llm_ttft_content_ms = sc->lst.ttft_content_ms;
         unlock_cmd();
     }
 
     /* Fallback Markdown if transcript was empty or LLM failed */
     if (!md.buf || md.len == 0) {
         orb_net_free(md.buf);
+        md.buf = NULL;
+        md.cap = 0;
+        md.len = 0;
         const char *tr = (transcript_copy && transcript_copy[0]) ? transcript_copy : "（未检测到有效语音内容）";
-        size_t need = strlen(tr) + 256;
+        size_t need = strlen(tr) + strlen(note_id) + strlen(time_str) + strlen(sc->speakers_copy) + 256;
         md.buf = (char *)orb_net_malloc(need);
         if (md.buf) {
             md.cap = need;
@@ -1747,11 +1840,12 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
                              "## 会议要点\n\n"
                              "- 已保存原始语音转写逐字稿\n\n"
                              "## 逐字稿\n\n%s\n",
-                             note_id, time_str, speakers_copy, tr);
-            md.len = (n > 0) ? (size_t)n : 0;
+                             note_id, time_str, sc->speakers_copy, tr);
+            md.len = (n > 0) ? ((size_t)n < need ? (size_t)n : need - 1) : 0;
         }
     }
     orb_net_free(transcript_copy);
+    orb_net_free(sc);
 
     /* Always mark any real uplink buffer-limit audio drops in the generated Markdown summary */
     append_summary_gap_notice(&md);
@@ -1787,7 +1881,7 @@ static void worker_stop_and_summarize(uint32_t gen, uint32_t persist_epoch,
     }
 }
 
-static void mtg_drain_recording_uplink(uint8_t *pcm_buf, size_t pcm_cap)
+static __attribute__((noinline)) void mtg_drain_recording_uplink(uint8_t *pcm_buf, size_t pcm_cap)
 {
     if (s_mtg.asr && svc_asr_rt_is_ready(s_mtg.asr)) {
         /* Drain 50 ms PCM frames into ASR WebSocket; advance ring head ONLY after
@@ -1814,32 +1908,42 @@ static void mtg_drain_recording_uplink(uint8_t *pcm_buf, size_t pcm_cap)
     mtg_account_pending_drops(false);
 }
 
-static void mtg_worker_loop(void)
-{
+typedef struct {
     uint8_t pcm_buf[MTG_FEED_CHUNK_BYTES];
-    char cur_key[256] = {0};
-    char cur_time[40] = {0};
-    char cur_note_id[64] = {0};
+    char    cur_key[256];
+    char    cur_time[40];
+    char    cur_note_id[64];
+} mtg_worker_scratch_t;
+
+static __attribute__((noinline)) void mtg_worker_loop(void)
+{
+    mtg_worker_scratch_t *ws = (mtg_worker_scratch_t *)orb_net_calloc(1, sizeof(*ws));
+    if (!ws) {
+        MTG_LOGW("failed to allocate worker scratch in PSRAM");
+        return;
+    }
     uint32_t cur_persist_epoch = 0;
 
     while (true) {
-        bool do_shutdown = false;
-        bool do_start    = false;
-        bool do_stop     = false;
-        bool do_abort    = false;
-        uint32_t gen     = 0;
+        bool do_shutdown     = false;
+        bool do_start        = false;
+        bool do_stop         = false;
+        bool do_stop_has_key = false;
+        bool do_abort        = false;
+        uint32_t gen         = 0;
 
         lock_cmd();
-        do_shutdown = s_mtg.shutdown_req;
-        do_start    = s_mtg.start_req;
-        do_stop     = s_mtg.stop_req;
-        do_abort    = s_mtg.abort_req;
-        gen         = s_mtg.session_gen;
+        do_shutdown     = s_mtg.shutdown_req;
+        do_start        = s_mtg.start_req;
+        do_stop         = s_mtg.stop_req;
+        do_stop_has_key = s_mtg.stop_has_key;
+        do_abort        = s_mtg.abort_req;
+        gen             = s_mtg.session_gen;
         if (do_start) {
             cur_persist_epoch = s_mtg.cmd_persist_epoch;
-            snprintf(cur_key, sizeof(cur_key), "%s", s_mtg.api_key);
-            snprintf(cur_time, sizeof(cur_time), "%s", s_mtg.meeting_time_str);
-            snprintf(cur_note_id, sizeof(cur_note_id), "%s", s_mtg.note_id);
+            snprintf(ws->cur_key, sizeof(ws->cur_key), "%s", s_mtg.api_key);
+            snprintf(ws->cur_time, sizeof(ws->cur_time), "%s", s_mtg.meeting_time_str);
+            snprintf(ws->cur_note_id, sizeof(ws->cur_note_id), "%s", s_mtg.note_id);
         }
         s_mtg.start_req = false;
         s_mtg.stop_req  = false;
@@ -1848,28 +1952,35 @@ static void mtg_worker_loop(void)
 
         if (do_shutdown) {
             worker_abort_recording();
-            memset(cur_key, 0, sizeof(cur_key));
+            mtg_secure_zero(ws->cur_key, sizeof(ws->cur_key));
             break;
         }
         if (do_abort) {
             worker_abort_recording();
-            memset(cur_key, 0, sizeof(cur_key));
+            mtg_secure_zero(ws->cur_key, sizeof(ws->cur_key));
             continue;
         }
         if (do_start) {
-            worker_start_recording(gen, cur_key);
+            worker_start_recording(gen, ws->cur_key);
         }
         if (do_stop) {
+            bool summarized = false;
             if (atomic_load(&s_mtg.recording) || s_mtg.asr) {
+                /* Key presence was checked on LVGL Internal-SRAM stack inside meeting_live_stop() */
                 if (!atomic_load(&s_mtg.persist_barrier) &&
                     atomic_load(&s_mtg.persist_epoch) == cur_persist_epoch &&
-                    cur_key[0] != '\0' && orb_net_has_api_key()) {
-                    worker_stop_and_summarize(gen, cur_persist_epoch, cur_key, cur_time, cur_note_id);
+                    ws->cur_key[0] != '\0' && do_stop_has_key) {
+                    worker_stop_and_summarize(gen, cur_persist_epoch,
+                                              ws->cur_key, ws->cur_time, ws->cur_note_id);
+                    summarized = true;
                 } else {
                     worker_abort_recording();
                 }
             }
-            memset(cur_key, 0, sizeof(cur_key));
+            if (!summarized && !atomic_load(&s_mtg.persist_barrier)) {
+                post_state(gen, ORB_MEETING_STATE_IDLE);
+            }
+            mtg_secure_zero(ws->cur_key, sizeof(ws->cur_key));
         }
 
         if (atomic_load(&s_mtg.recording)) {
@@ -1901,7 +2012,7 @@ static void mtg_worker_loop(void)
                 } else if (!s_mtg.asr && now >= s_mtg.reconn_next_ms) {
                     uint32_t next_ep = atomic_fetch_add(&s_mtg.asr_epoch, 1u) + 1u;
                     MTG_LOGI("t=+%ums reconnecting ASR (epoch=%u)", rel_ms(), (unsigned)next_ep);
-                    s_mtg.asr = open_asr_session(cur_key);
+                    s_mtg.asr = open_asr_session(ws->cur_key);
                     if (!s_mtg.asr) {
                         s_mtg.reconn_next_ms = now + s_mtg.reconn_backoff_ms;
                         if (s_mtg.reconn_backoff_ms < 8000) s_mtg.reconn_backoff_ms *= 2;
@@ -1909,7 +2020,7 @@ static void mtg_worker_loop(void)
                 }
                 mtg_account_pending_drops(false);
             } else {
-                mtg_drain_recording_uplink(pcm_buf, sizeof(pcm_buf));
+                mtg_drain_recording_uplink(ws->pcm_buf, sizeof(ws->pcm_buf));
             }
 
             if (now - s_mtg.last_mic_push_ms >= 60) {
@@ -1922,6 +2033,9 @@ static void mtg_worker_loop(void)
             wait_worker_ms(100);
         }
     }
+
+    mtg_secure_zero(ws, sizeof(*ws));
+    orb_net_free(ws);
 }
 
 #ifdef ESP_PLATFORM
@@ -1987,48 +2101,82 @@ static bool ensure_worker_started(void)
 
 /* ---- orb_meeting_backend_t Vtable (LVGL Thread) ---- */
 
+typedef struct {
+    char             key_buf[256];
+    char             tbuf[40];
+    char             idbuf[64];
+    orb_net_status_t net_st;
+} meeting_start_scratch_t;
+
 static void meeting_live_start(void *ctx)
 {
     (void)ctx;
     if (atomic_load(&s_mtg.persist_barrier)) {
         return;
     }
+
+    meeting_start_scratch_t *sc = (meeting_start_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) {
+        orb_meeting_push_error("内存不足", false);
+        return;
+    }
+
+    /* Pre-read API key, Wi-Fi status, and wall clock on LVGL thread (internal SRAM stack) */
+    bool has_key = orb_net_get_api_key(sc->key_buf, sizeof(sc->key_buf)) && sc->key_buf[0] != '\0';
+    if (!has_key) {
+        MTG_LOGW("MOSS API key missing");
+        mtg_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
+        orb_meeting_push_error("未配置 API Key", false);
+        return;
+    }
+
+    orb_net_get_status(&sc->net_st);
+    if (sc->net_st.state != ORB_WIFI_CONNECTED) {
+        MTG_LOGW("Wi-Fi not connected (state=%d)", (int)sc->net_st.state);
+        mtg_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
+        orb_meeting_push_error("未连接 Wi-Fi", false);
+        return;
+    }
+
     if (!ensure_worker_started()) {
+        mtg_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         orb_meeting_push_error("无法启动转写任务", false);
         return;
     }
 
-    /* Pre-read API key and wall clock on LVGL thread (internal SRAM stack) */
-    char key_buf[256] = {0};
-    (void)orb_net_get_api_key(key_buf, sizeof(key_buf));
-
-    char tbuf[40];
-    char idbuf[64];
     orb_wall_time_t wt;
     if (orb_platform_wall_time(&wt) && wt.valid) {
-        snprintf(tbuf, sizeof(tbuf), "%04d-%02d-%02d %02d:%02d",
+        snprintf(sc->tbuf, sizeof(sc->tbuf), "%04d-%02d-%02d %02d:%02d",
                  wt.year, wt.month, wt.day, wt.hour, wt.minute);
-        snprintf(idbuf, sizeof(idbuf), "%04d%02d%02d-%02d%02d%02d",
+        snprintf(sc->idbuf, sizeof(sc->idbuf), "%04d%02d%02d-%02d%02d%02d",
                  wt.year, wt.month, wt.day, wt.hour, wt.minute, wt.second);
     } else {
         uint32_t up = orb_platform_uptime_ms();
-        snprintf(tbuf, sizeof(tbuf), "本次会议");
-        snprintf(idbuf, sizeof(idbuf), "note-%u", (unsigned)up);
+        snprintf(sc->tbuf, sizeof(sc->tbuf), "本次会议");
+        snprintf(sc->idbuf, sizeof(sc->idbuf), "note-%u", (unsigned)up);
     }
 
     lock_cmd();
+    if (s_mtg.base_url[0] == '\0' && sc->net_st.ip[0] != '\0') {
+        snprintf(s_mtg.base_url, sizeof(s_mtg.base_url), "http://%s", sc->net_st.ip);
+    }
     s_mtg.session_gen++;
     s_mtg.cmd_persist_epoch = atomic_load(&s_mtg.persist_epoch);
-    snprintf(s_mtg.api_key, sizeof(s_mtg.api_key), "%s", key_buf);
-    snprintf(s_mtg.meeting_time_str, sizeof(s_mtg.meeting_time_str), "%s", tbuf);
-    snprintf(s_mtg.note_id, sizeof(s_mtg.note_id), "%s", idbuf);
-    s_mtg.stop_req  = false;
-    s_mtg.abort_req = false;
-    s_mtg.start_req = true;
+    snprintf(s_mtg.api_key, sizeof(s_mtg.api_key), "%s", sc->key_buf);
+    snprintf(s_mtg.meeting_time_str, sizeof(s_mtg.meeting_time_str), "%s", sc->tbuf);
+    snprintf(s_mtg.note_id, sizeof(s_mtg.note_id), "%s", sc->idbuf);
+    s_mtg.stop_req     = false;
+    s_mtg.stop_has_key = true;
+    s_mtg.abort_req    = false;
+    s_mtg.start_req    = true;
     wake_worker();
     unlock_cmd();
 
-    memset(key_buf, 0, sizeof(key_buf));
+    mtg_secure_zero(sc, sizeof(*sc));
+    orb_net_free(sc);
     orb_meeting_push_state(ORB_MEETING_STATE_RECORDING);
 }
 
@@ -2037,9 +2185,13 @@ static void meeting_live_stop(void *ctx)
     (void)ctx;
     if (!s_mtg.worker_started) return;
 
+    /* Check NVS key presence here on LVGL Internal-SRAM stack (never on PSRAM worker) */
+    bool has_key = orb_net_has_api_key();
+
     lock_cmd();
-    s_mtg.start_req = false;
-    s_mtg.stop_req  = true;
+    s_mtg.start_req    = false;
+    s_mtg.stop_has_key = has_key;
+    s_mtg.stop_req     = true;
     s_mtg.stats.ui_state = ORB_MEETING_STATE_GENERATING;
     wake_worker();
     unlock_cmd();
@@ -2047,9 +2199,30 @@ static void meeting_live_stop(void *ctx)
     orb_meeting_push_state(ORB_MEETING_STATE_GENERATING);
 }
 
+void orb_meeting_live_abort(void)
+{
+    if (!s_mtg.worker_started) return;
+    lock_cmd();
+    s_mtg.session_gen++;
+    s_mtg.start_req    = false;
+    s_mtg.stop_req     = false;
+    s_mtg.stop_has_key = false;
+    s_mtg.abort_req    = true;
+    mtg_secure_zero(s_mtg.api_key, sizeof(s_mtg.api_key));
+    wake_worker();
+    unlock_cmd();
+}
+
+static void meeting_live_abort_cb(void *ctx)
+{
+    (void)ctx;
+    orb_meeting_live_abort();
+}
+
 static const orb_meeting_backend_t s_meeting_live_backend = {
     .start = meeting_live_start,
     .stop  = meeting_live_stop,
+    .abort = meeting_live_abort_cb,
     .ctx   = NULL,
 };
 
@@ -2162,8 +2335,10 @@ void orb_meeting_live_test_push_mic_pcm(const int16_t *pcm, size_t samples)
 
 void orb_meeting_live_test_drain_once(void)
 {
-    uint8_t pcm_buf[MTG_FEED_CHUNK_BYTES];
-    mtg_drain_recording_uplink(pcm_buf, sizeof(pcm_buf));
+    uint8_t *pcm_buf = (uint8_t *)orb_net_malloc(MTG_FEED_CHUNK_BYTES);
+    if (!pcm_buf) return;
+    mtg_drain_recording_uplink(pcm_buf, MTG_FEED_CHUNK_BYTES);
+    orb_net_free(pcm_buf);
 }
 
 void orb_meeting_live_test_stop_and_summarize(const char *api_key,
@@ -2206,5 +2381,21 @@ void orb_meeting_live_test_reconnect_drop(const char *api_key)
     if (api_key && api_key[0] != '\0') {
         s_mtg.asr = open_asr_session(api_key);
     }
+}
+
+void orb_meeting_live_test_abort_recording(void)
+{
+    worker_abort_recording();
+}
+
+bool orb_meeting_live_test_has_session_buffers(void)
+{
+    lock_uplink();
+    bool has_ring = (s_mtg.uplink_ring != NULL);
+    unlock_uplink();
+    lock_data();
+    bool has_data = (s_mtg.segs != NULL) || (s_mtg.transcript != NULL);
+    unlock_data();
+    return has_ring || has_data;
 }
 #endif /* ORB_MEETING_LIVE_TESTING */

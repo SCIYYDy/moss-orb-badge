@@ -29,6 +29,9 @@ const orb_meeting_backend_t *orb_meeting_live_backend(void);
  */
 void orb_meeting_live_set_base_url(const char *base_url);
 
+/** Abort any active recording/reconnecting session without stopping the worker thread. */
+void orb_meeting_live_abort(void);
+
 /** Gracefully stop any active session and terminate the worker thread (simulator exit). */
 void orb_meeting_live_shutdown(void);
 

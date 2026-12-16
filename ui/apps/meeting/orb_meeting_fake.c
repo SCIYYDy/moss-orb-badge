@@ -284,8 +284,15 @@ void orb_meeting_fake_reset(void)
     memset(&s_fake, 0, sizeof(s_fake));
 }
 
+static void fake_abort(void *ctx)
+{
+    (void)ctx;
+    orb_meeting_fake_reset();
+}
+
 const orb_meeting_backend_t orb_meeting_fake_backend = {
     .start = fake_start,
     .stop  = fake_stop,
+    .abort = fake_abort,
     .ctx   = NULL,
 };

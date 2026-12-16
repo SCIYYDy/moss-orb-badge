@@ -271,6 +271,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         fake_repo = self.tmp_dir / "repo"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
         (fake_repo / "ui/apps/frame").mkdir(parents=True)
+        (fake_repo / "ui/apps/meeting").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
@@ -279,6 +280,7 @@ class StackAuditHardeningTests(unittest.TestCase):
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
         shutil.copy2(REPO_ROOT / "ui/apps/frame/orb_frame_live.c", fake_repo / "ui/apps/frame/orb_frame_live.c")
+        shutil.copy2(REPO_ROOT / "ui/apps/meeting/orb_meeting_live.c", fake_repo / "ui/apps/meeting/orb_meeting_live.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_audio.c", fake_repo / "firmware/components/orb_hal/orb_hal_audio.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
@@ -487,6 +489,7 @@ class StackAuditHardeningTests(unittest.TestCase):
         fake_repo = self.tmp_dir / "repo_afe"
         (fake_repo / "ui/apps/moss").mkdir(parents=True)
         (fake_repo / "ui/apps/frame").mkdir(parents=True)
+        (fake_repo / "ui/apps/meeting").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_net").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_hal").mkdir(parents=True)
         (fake_repo / "firmware/components/orb_web").mkdir(parents=True)
@@ -495,6 +498,7 @@ class StackAuditHardeningTests(unittest.TestCase):
 
         shutil.copy2(REPO_ROOT / "ui/apps/moss/orb_moss_live.c", fake_repo / "ui/apps/moss/orb_moss_live.c")
         shutil.copy2(REPO_ROOT / "ui/apps/frame/orb_frame_live.c", fake_repo / "ui/apps/frame/orb_frame_live.c")
+        shutil.copy2(REPO_ROOT / "ui/apps/meeting/orb_meeting_live.c", fake_repo / "ui/apps/meeting/orb_meeting_live.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_wifi.c", fake_repo / "firmware/components/orb_net/orb_net_wifi.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_net/orb_net_ws.c", fake_repo / "firmware/components/orb_net/orb_net_ws.c")
         shutil.copy2(REPO_ROOT / "firmware/components/orb_hal/orb_hal_display.c", fake_repo / "firmware/components/orb_hal/orb_hal_display.c")
@@ -591,6 +595,48 @@ class StackAuditHardeningTests(unittest.TestCase):
         res = self._run_cli(objdump_path=mock)
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("svc_imagegen_generate", res.stderr)
+
+    def test_rejects_bloated_mtg_worker_loop_on_meeting_worker_stack(self) -> None:
+        """Regression guard: inlining summary/PCM buffers back onto mtg_worker_loop
+        (previously 5,024 B on 8 KiB PSRAM stack) must fail the stack audit."""
+        mock = self.tmp_dir / "mtg_worker_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"mtg_worker_loop": 5024}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("mtg_worker_loop", res.stderr)
+
+    def test_rejects_bloated_svc_asr_rt_start_on_meeting_worker_stack(self) -> None:
+        """Regression guard: placing url/kt_enc/auth_val/key_buf back onto
+        svc_asr_rt_start (previously 2,048 B) must fail the stack audit."""
+        mock = self.tmp_dir / "asr_rt_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"svc_asr_rt_start": 2048}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("svc_asr_rt_start", res.stderr)
+
+    def test_rejects_bloated_scan_notes_sorted_on_lvgl_stack(self) -> None:
+        """Regression guard: placing dir_path[512]+full[640] back onto
+        scan_notes_sorted (previously 1,312 B on LVGL SRAM stack) must fail."""
+        mock = self.tmp_dir / "scan_notes_bloat_objdump"
+        _write_mock_objdump(
+            mock,
+            i_out=self._valid_i(),
+            f_out=self._valid_f(),
+            d_out=_build_synthetic_disassembly(frame_overrides={"scan_notes_sorted": 1312}),
+        )
+        res = self._run_cli(objdump_path=mock)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("scan_notes_sorted", res.stderr)
 
 
 if __name__ == "__main__":
