@@ -384,8 +384,11 @@ void   orb_meeting_live_test_stop_and_summarize(const char *api_key,
                                                 const char *note_id);
 bool   orb_meeting_live_test_asr_dropped(void);
 size_t orb_meeting_live_test_uplink_count(void);
+size_t orb_meeting_live_test_uplink_cap(void);
 void   orb_meeting_live_test_get_stats(orb_meeting_live_stats_t *out);
 void   orb_meeting_live_test_reconnect_drop(const char *api_key);
+void   orb_meeting_live_test_abort_recording(void);
+bool   orb_meeting_live_test_has_session_buffers(void);
 
 /* ---- Platform, UI & LLM Spies ---- */
 
@@ -395,6 +398,14 @@ static uint32_t            s_ui_last_drop_frames = 0;
 static uint32_t            s_ui_last_drop_ms = 0;
 static int                 s_ui_summary_pushes = 0;
 static char                s_ui_last_summary_title[128];
+static char                s_ui_last_summary_url[160];
+static char                s_ui_last_summary_bullets[ORB_MEETING_MAX_BULLETS][128];
+static size_t              s_ui_last_summary_bullet_count = 0;
+static int                 s_ui_error_pushes = 0;
+static char                s_ui_last_error[128];
+static int                 s_has_api_key_calls = 0;
+static int                 s_get_status_calls = 0;
+static orb_net_wifi_state_t s_wifi_state = ORB_WIFI_CONNECTED;
 static char                s_written_md[32768];
 static size_t              s_written_md_len = 0;
 static char                s_llm_seen_transcript[32768];
@@ -409,6 +420,14 @@ static void reset_spies(void)
     s_ui_last_drop_ms = 0;
     s_ui_summary_pushes = 0;
     s_ui_last_summary_title[0] = '\0';
+    s_ui_last_summary_url[0] = '\0';
+    memset(s_ui_last_summary_bullets, 0, sizeof(s_ui_last_summary_bullets));
+    s_ui_last_summary_bullet_count = 0;
+    s_ui_error_pushes = 0;
+    s_ui_last_error[0] = '\0';
+    s_has_api_key_calls = 0;
+    s_get_status_calls = 0;
+    s_wifi_state = ORB_WIFI_CONNECTED;
     s_written_md[0] = '\0';
     s_written_md_len = 0;
     s_llm_seen_transcript[0] = '\0';
@@ -441,14 +460,24 @@ void orb_meeting_push_speaker_update(const char *segment_id, const char *speaker
 void orb_meeting_push_summary(const char *title, const char *const *bullets,
                               size_t bullet_count, const char *url)
 {
-    (void)bullets; (void)bullet_count; (void)url;
     s_ui_summary_pushes++;
     snprintf(s_ui_last_summary_title, sizeof(s_ui_last_summary_title), "%s",
              title ? title : "");
+    snprintf(s_ui_last_summary_url, sizeof(s_ui_last_summary_url), "%s",
+             url ? url : "");
+    s_ui_last_summary_bullet_count = 0;
+    for (size_t i = 0; i < bullet_count && i < ORB_MEETING_MAX_BULLETS; i++) {
+        if (bullets && bullets[i]) {
+            snprintf(s_ui_last_summary_bullets[s_ui_last_summary_bullet_count],
+                     sizeof(s_ui_last_summary_bullets[0]), "%s", bullets[i]);
+            s_ui_last_summary_bullet_count++;
+        }
+    }
 }
 void orb_meeting_push_error(const char *message, bool recoverable)
 {
-    (void)message;
+    s_ui_error_pushes++;
+    snprintf(s_ui_last_error, sizeof(s_ui_last_error), "%s", message ? message : "");
     s_ui_state = recoverable ? ORB_MEETING_STATE_RECONNECTING : ORB_MEETING_STATE_ERROR;
 }
 void orb_meeting_push_mic_level(float level) { (void)level; }
@@ -467,12 +496,17 @@ bool orb_audio_mic_start(const orb_audio_mic_cfg_t *cfg, orb_audio_mic_cb_t cb, 
 }
 void orb_audio_mic_stop(void) {}
 float orb_audio_mic_get_rms(void) { return 0.1f; }
-bool orb_net_has_api_key(void) { return true; }
+bool orb_net_has_api_key(void)
+{
+    s_has_api_key_calls++;
+    return true;
+}
 void orb_net_get_status(orb_net_status_t *out)
 {
+    s_get_status_calls++;
     if (!out) return;
     memset(out, 0, sizeof(*out));
-    out->state = ORB_WIFI_CONNECTED;
+    out->state = s_wifi_state;
     snprintf(out->ip, sizeof(out->ip), "127.0.0.1");
 }
 uint32_t orb_platform_uptime_ms(void) { return (uint32_t)orb_net_now_ms(); }
@@ -646,6 +680,7 @@ static void test_meeting_transient_queue_full_preserves_both_frames_in_order(voi
     ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
 
     orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
     mock_net_reset();
 }
 
@@ -671,19 +706,23 @@ static void test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_sum
     ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 32);
     ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
 
-    /* Now sustained backpressure: push 14 more 1600B frames (22,400 B > 16,384 B ring -> 6,016 B overflow) */
+    /* Now sustained backpressure beyond full ring capacity -> genuine ring overflow */
     mock_net_advance_ms(5000);
-    for (int i = 0; i < 14; i++) {
-        memset(frame, (uint8_t)(0x80 + i), sizeof(frame));
+    const size_t ring_cap = orb_meeting_live_test_uplink_cap();
+    ORB_TEST_CHECK(ring_cap >= (256U * 1024U));
+    const size_t push_frames = (ring_cap / 1600U) + 4U; /* Exceeds ring by ~4 frames (~6 KB) */
+    const size_t expected_drop = (push_frames * 1600U) - ring_cap;
+    for (size_t i = 0; i < push_frames; i++) {
+        memset(frame, (uint8_t)(0x80 + (i & 0x3FU)), sizeof(frame));
         orb_meeting_live_test_push_mic_pcm(frame, 800);
         orb_meeting_live_test_drain_once();
     }
 
     orb_meeting_live_stats_t st;
     orb_meeting_live_test_get_stats(&st);
-    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 22400 - 16384); /* 6016 B exact */
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, (int)expected_drop);
     ORB_TEST_CHECK(st.dropped_audio_frames >= 4);
-    ORB_TEST_CHECK(st.dropped_audio_ms >= 180);
+    ORB_TEST_CHECK(st.dropped_audio_ms >= 150);
     ORB_TEST_EQ_INT(st.drop_gap_count, 1);
     /* Restrained UI drop hint MUST have been pushed (not silently healthy!) */
     ORB_TEST_CHECK(s_ui_drop_pushes >= 1);
@@ -693,9 +732,10 @@ static void test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_sum
 
     /* Receive a normal transcribed segment, drain WS FIFO, then stop & summarize */
     emit_asr_segment_done("seg_0001", "S01", 0.0, 4.0, "今天同步一下会议录制的稳定性方案。");
-    mock_ws_fifo_drain(32, false);
-    /* Drain buffered ring frames after recovery */
-    for (int i = 0; i < 4; i++) orb_meeting_live_test_drain_once();
+    while (orb_meeting_live_test_uplink_count() > 0) {
+        mock_ws_fifo_drain(32, false);
+        for (int i = 0; i < 8; i++) orb_meeting_live_test_drain_once();
+    }
     mock_ws_fifo_drain(32, false);
 
     /* Disable FIFO before stop so session.stop completes synchronously in this test */
@@ -722,8 +762,8 @@ static void test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_sum
         orb_meeting_live_test_push_mic_pcm(frame, 800);
         orb_meeting_live_test_drain_once();
     }
-    /* Overflow ring by 1600B while audio FIFO is full */
-    for (int i = 0; i < 12; i++) {
+    /* Overflow ring beyond full capacity while audio FIFO is full */
+    for (size_t i = 0; i < push_frames; i++) {
         memset(frame, 0x55, sizeof(frame));
         orb_meeting_live_test_push_mic_pcm(frame, 800);
         orb_meeting_live_test_drain_once();
@@ -731,6 +771,8 @@ static void test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_sum
     /* Reserved CONTROL quota still accepts session.stop even while audio FIFO is 32/32 full! */
     ORB_TEST_EQ_INT(mock_ws_fifo_audio_depth(), 32);
     mock_ws_enable_fifo_quota(false, 48, 32);
+    /* Drain buffered ring before stop so only the genuine overflow is accounted */
+    while (orb_meeting_live_test_uplink_count() > 0) orb_meeting_live_test_drain_once();
     s_llm_should_fail = true;
     emit_asr_segment_done("seg_0001", "S01", 0.0, 2.0, "兜底摘要测试文本。");
     emit_asr_completed(1, 3.0);
@@ -740,6 +782,7 @@ static void test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_sum
     ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
 
     orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
     mock_net_reset();
 }
 
@@ -877,6 +920,7 @@ static void test_meeting_stop_wire_failure_retries_and_disconnect_exits_promptly
     ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
 
     orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
     mock_net_reset();
 }
 
@@ -1019,6 +1063,293 @@ static void test_meeting_ws_dropped_and_failed_audio_marks_gap_and_summary(void)
     ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
 
     orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
+    mock_net_reset();
+}
+
+/* ---- Test 5: PSRAM-stack safety (0 NVS/net_status calls on worker) & session buffer release ---- */
+static void test_meeting_worker_no_nvs_calls_and_releases_session_buffers(void)
+{
+    int16_t frame[800];
+    memset(frame, 0x15, sizeof(frame));
+
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+
+    /* Cached base URL set from SRAM/LVGL thread propagates without touching orb_net_get_status */
+    orb_meeting_live_set_base_url("http://10.20.30.40/");
+    s_has_api_key_calls = 0;
+    s_get_status_calls = 0;
+
+    orb_meeting_live_test_start_recording("test-key");
+    ORB_TEST_CHECK(orb_meeting_live_test_has_session_buffers());
+    emit_asr_session_created();
+    orb_meeting_live_test_push_mic_pcm(frame, 800);
+    orb_meeting_live_test_drain_once();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 2.0, "第一项讨论固件发布，第二项安排回归验证。");
+    emit_asr_completed(1, 2.5);
+
+    s_llm_canned_md = "# 固件发布评审\n\n## 核心结论\n\n- 完成静态栈帧审计\n- 实板全链路压测通过\n- 本周五发布镜像\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 10:00", "20261216-100000");
+
+    /* Worker path MUST NEVER invoke NVS-backed orb_net_has_api_key / orb_net_get_status */
+    ORB_TEST_EQ_INT(s_has_api_key_calls, 0);
+    ORB_TEST_EQ_INT(s_get_status_calls, 0);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+    ORB_TEST_EQ_STR(s_ui_last_summary_url, "http://10.20.30.40/notes/20261216-100000");
+    ORB_TEST_EQ_STR(s_ui_last_summary_title, "固件发布评审");
+    ORB_TEST_EQ_INT(s_ui_last_summary_bullet_count, 3);
+    /* All session buffers (uplink_ring, segs, transcript) must be freed once idle */
+    ORB_TEST_CHECK(!orb_meeting_live_test_has_session_buffers());
+
+    /* Clearing base URL falls back cleanly to http://192.168.4.1 without calling orb_net_get_status */
+    reset_spies();
+    orb_meeting_live_set_base_url("");
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 1.0, "默认地址回退检查。");
+    emit_asr_completed(1, 1.0);
+    s_llm_canned_md = "# 默认地址测试\n- 要点一\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 10:05", "20261216-100500");
+    ORB_TEST_EQ_INT(s_has_api_key_calls, 0);
+    ORB_TEST_EQ_INT(s_get_status_calls, 0);
+    ORB_TEST_EQ_STR(s_ui_last_summary_url, "http://192.168.4.1/notes/20261216-100500");
+    ORB_TEST_CHECK(!orb_meeting_live_test_has_session_buffers());
+
+    orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
+    mock_net_reset();
+}
+
+/* ---- Test 6: Preflight Wi-Fi guard, abort buffer release & LLM fallback / UTF-8 truncation ---- */
+static void test_meeting_preflight_abort_and_summary_boundaries(void)
+{
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+
+    /* Subcase A: Disconnected Wi-Fi fails preflight synchronously on LVGL thread with Chinese error */
+    s_wifi_state = ORB_WIFI_DISCONNECTED;
+    const orb_meeting_backend_t *be = orb_meeting_live_backend();
+    ORB_TEST_CHECK(be != NULL && be->start != NULL && be->abort != NULL);
+    be->start(be->ctx);
+    ORB_TEST_EQ_INT(s_ui_error_pushes, 1);
+    ORB_TEST_EQ_STR(s_ui_last_error, "未连接 Wi-Fi");
+    ORB_TEST_EQ_INT(s_ui_state, ORB_MEETING_STATE_ERROR);
+    ORB_TEST_CHECK(!orb_meeting_live_test_has_session_buffers());
+
+    /* Subcase B: Worker abort frees all session buffers cleanly */
+    reset_spies();
+    orb_meeting_live_test_start_recording("test-key");
+    ORB_TEST_CHECK(orb_meeting_live_test_has_session_buffers());
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 1.0, "中断前片段");
+    orb_meeting_live_test_abort_recording();
+    ORB_TEST_CHECK(!orb_meeting_live_test_has_session_buffers());
+    ORB_TEST_EQ_INT(s_has_api_key_calls, 0);
+    ORB_TEST_EQ_INT(s_get_status_calls, 0);
+
+    /* Subcase C: LLM failure still produces graceful Chinese fallback summary with transcript bullets */
+    reset_spies();
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 1.5, "第一段需要保留的口述记录。");
+    emit_asr_segment_done("seg_0002", "S02", 1.5, 3.0, "第二段补充测试计划。");
+    emit_asr_completed(2, 3.0);
+    s_llm_should_fail = true;
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 11:00", "20261216-110000");
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+    ORB_TEST_CHECK(s_ui_last_summary_bullet_count >= 1);
+    ORB_TEST_CHECK(strstr(s_written_md, "第一段需要保留的口述记录") != NULL);
+    ORB_TEST_CHECK(!orb_meeting_live_test_has_session_buffers());
+
+    /* Subcase D: Oversized Chinese title truncates cleanly on valid UTF-8 boundary */
+    reset_spies();
+    orb_meeting_live_test_start_recording("test-key");
+    emit_asr_session_created();
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 1.0, "长标题边界测试。");
+    emit_asr_completed(1, 1.0);
+    s_llm_canned_md = "# 这是一个非常非常非常长的中文会议标题用来验证截断后不会出现半个多字节编码乱码字符\n"
+                      "- 要点一：验证截断边界\n"
+                      "- 要点二：验证正常显示\n"
+                      "- 要点三：验证多要点截断\n"
+                      "- 要点四：超出三条应忽略\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 11:10", "20261216-111000");
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+    ORB_TEST_EQ_INT(s_ui_last_summary_bullet_count, 3);
+    /* Verify every UTF-8 byte sequence in truncated title is structurally valid */
+    const unsigned char *p = (const unsigned char *)s_ui_last_summary_title;
+    while (*p) {
+        if (*p < 0x80) {
+            p += 1;
+        } else if ((*p & 0xE0) == 0xC0) {
+            ORB_TEST_CHECK((p[1] & 0xC0) == 0x80);
+            p += 2;
+        } else if ((*p & 0xF0) == 0xE0) {
+            ORB_TEST_CHECK((p[1] & 0xC0) == 0x80 && (p[2] & 0xC0) == 0x80);
+            p += 3;
+        } else {
+            ORB_TEST_CHECK((*p & 0xF8) == 0xF0 && (p[1] & 0xC0) == 0x80 &&
+                           (p[2] & 0xC0) == 0x80 && (p[3] & 0xC0) == 0x80);
+            p += 4;
+        }
+    }
+
+    orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
+    mock_net_reset();
+}
+
+/* ---- Test 7: Handshake buffering, stop-time handshake/tail drain zero-drop, & genuine outage threshold ---- */
+typedef struct {
+    int  step;
+    bool ready_emitted;
+    bool completed_emitted;
+} hs_stop_hook_ctx_t;
+
+static void hs_stop_sleep_hook(uint32_t ms, void *ud)
+{
+    (void)ms;
+    hs_stop_hook_ctx_t *ctx = (hs_stop_hook_ctx_t *)ud;
+    ctx->step++;
+    if (!ctx->ready_emitted && ctx->step == 3) {
+        ctx->ready_emitted = true;
+        emit_asr_session_created();
+    } else if (ctx->ready_emitted && !ctx->completed_emitted) {
+        /* Drain any queued frames (audio before session.stop) and complete once stop hits wire */
+        mock_ws_fifo_drain(64, false);
+        if (mock_ws_tx_count() > 0) {
+            const char *last = mock_ws_tx_text(mock_ws_tx_count() - 1U);
+            if (last && strstr(last, "session.stop") != NULL) {
+                ctx->completed_emitted = true;
+                emit_asr_segment_done("seg_0001", "S01", 0.0, 1.0, "起录握手期间的完整首句。");
+                emit_asr_completed(1, 1.0);
+            }
+        }
+    }
+}
+
+static void test_meeting_handshake_buffering_stop_drain_and_genuine_outage_gap(void)
+{
+    int16_t frame[800];
+    orb_meeting_live_stats_t st;
+
+    /* Subcase A: Slow 2.5 s startup TLS/WS handshake (50 x 50 ms = 80,000 B buffered BEFORE session.created)
+     * MUST suffer 0 dropped bytes, 0 UI drop warnings, and deliver all 50 frames in exact order + clean stop! */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 24);
+
+    orb_meeting_live_test_start_recording("test-key");
+    ORB_TEST_CHECK(orb_net_is_realtime_ps_active());
+    for (int i = 0; i < 50; i++) {
+        memset(frame, (uint8_t)(0x10 + i), sizeof(frame));
+        orb_meeting_live_test_push_mic_pcm(frame, 800);
+        orb_meeting_live_test_drain_once(); /* ASR not ready yet -> must stay safely buffered */
+    }
+    ORB_TEST_EQ_INT(orb_meeting_live_test_uplink_count(), 50 * 1600);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 0);
+    ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
+
+    /* Handshake completes -> catch up across multiple 24-slot backpressure cycles with 0 drops */
+    emit_asr_session_created();
+    while (orb_meeting_live_test_uplink_count() > 0) {
+        for (int b = 0; b < 8; b++) orb_meeting_live_test_drain_once();
+        mock_ws_fifo_drain(24, false);
+    }
+    mock_ws_fifo_drain(24, false);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 50);
+    for (size_t i = 0; i < 50; i++) {
+        ORB_TEST_EQ_INT(extract_first_pcm_byte_from_tx(i), (uint8_t)(0x10 + i));
+    }
+
+    /* Push 3 tail frames (4,800 B) + 640 B partial tail right before stop -> stop drains 100% cleanly */
+    for (int i = 0; i < 3; i++) {
+        memset(frame, (uint8_t)(0x60 + i), sizeof(frame));
+        orb_meeting_live_test_push_mic_pcm(frame, 800);
+    }
+    memset(frame, 0x63, 640);
+    orb_meeting_live_test_push_mic_pcm(frame, 320);
+
+    mock_ws_enable_fifo_quota(false, 48, 24);
+    emit_asr_segment_done("seg_0001", "S01", 0.0, 2.7, "握手期及停录尾音全部完整转写。");
+    hs_stop_hook_ctx_t hctx = {.step = 0, .ready_emitted = true, .completed_emitted = false};
+    mock_net_set_sleep_hook(hs_stop_sleep_hook, &hctx);
+    s_llm_canned_md = "# 零遗漏验证\n\n## 会议要点\n\n- 握手缓冲与停录排水零丢帧\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 15:30", "20261216-153000");
+
+    /* 50 catch-up + 3 full tail + 1 partial 640B tail + 1 session.stop = 55 wire frames, stop LAST */
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 55);
+    ORB_TEST_CHECK(strstr(mock_ws_tx_text(54), "session.stop") != NULL);
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 0);
+    ORB_TEST_EQ_INT(st.dropped_audio_frames, 0);
+    ORB_TEST_EQ_INT(st.dropped_audio_ms, 0);
+    ORB_TEST_EQ_INT(st.drop_gap_count, 0);
+    ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
+    ORB_TEST_CHECK(strstr(s_llm_seen_transcript, "录音遗漏") == NULL);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏") == NULL);
+    ORB_TEST_EQ_INT(s_ui_summary_pushes, 1);
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
+
+    /* Subcase B: User stops quickly while initial handshake is still in flight ->
+     * mtg_finish_asr_session waits briefly for session.created and flushes buffered audio with 0 drops! */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    mock_ws_enable_fifo_quota(true, 48, 24);
+
+    orb_meeting_live_test_start_recording("test-key");
+    for (int i = 0; i < 10; i++) {
+        memset(frame, (uint8_t)(0x70 + i), sizeof(frame));
+        orb_meeting_live_test_push_mic_pcm(frame, 800);
+    }
+    ORB_TEST_EQ_INT(orb_meeting_live_test_uplink_count(), 16000);
+
+    hs_stop_hook_ctx_t hctx2 = {.step = 0, .ready_emitted = false, .completed_emitted = false};
+    mock_net_set_sleep_hook(hs_stop_sleep_hook, &hctx2);
+    s_llm_canned_md = "# 快速起停验证\n\n## 会议要点\n\n- 握手期内停录依然零丢帧\n";
+    orb_meeting_live_test_stop_and_summarize("test-key", "2026-12-16 15:31", "20261216-153100");
+
+    ORB_TEST_CHECK(hctx2.ready_emitted && hctx2.completed_emitted);
+    ORB_TEST_EQ_INT(mock_ws_tx_count(), 11); /* 10 audio frames + 1 session.stop */
+    ORB_TEST_CHECK(strstr(mock_ws_tx_text(10), "session.stop") != NULL);
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 0);
+    ORB_TEST_EQ_INT(st.drop_gap_count, 0);
+    ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
+    ORB_TEST_CHECK(strstr(s_written_md, "录音遗漏") == NULL);
+
+    /* Subcase C: Genuine sustained outage exceeding ring capacity (> 8.19 s) accurately triggers gap notice,
+     * while a recoverable <= 8.0 s outage buffers cleanly with 0 drops! */
+    mock_net_reset();
+    reset_spies();
+    orb_meeting_live_test_reset();
+    orb_meeting_live_test_start_recording("test-key");
+    /* 160 frames x 50 ms = 8.0 s = 256,000 B <= 262,144 B -> still 0 drops! */
+    memset(frame, 0x22, sizeof(frame));
+    for (int i = 0; i < 160; i++) {
+        orb_meeting_live_test_push_mic_pcm(frame, 800);
+        orb_meeting_live_test_drain_once();
+    }
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 0);
+    ORB_TEST_EQ_INT(s_ui_drop_pushes, 0);
+
+    /* Push 10 more frames (+16,000 B -> total 272,000 B > 262,144 B -> genuine 9,856 B overflow!) */
+    for (int i = 0; i < 10; i++) {
+        orb_meeting_live_test_push_mic_pcm(frame, 800);
+        orb_meeting_live_test_drain_once();
+    }
+    orb_meeting_live_test_get_stats(&st);
+    ORB_TEST_EQ_INT(st.dropped_audio_bytes, 272000 - (int)orb_meeting_live_test_uplink_cap());
+    ORB_TEST_EQ_INT(st.drop_gap_count, 1);
+    ORB_TEST_CHECK(s_ui_drop_pushes >= 1);
+
+    orb_meeting_live_test_reset();
+    ORB_TEST_CHECK(!orb_net_is_realtime_ps_active());
     mock_net_reset();
 }
 
@@ -1028,6 +1359,9 @@ int main(void)
     ORB_TEST_RUN(test_meeting_buffer_overflow_records_stats_notifies_ui_and_marks_summary_gap);
     ORB_TEST_RUN(test_meeting_stop_wire_failure_retries_and_disconnect_exits_promptly);
     ORB_TEST_RUN(test_meeting_ws_dropped_and_failed_audio_marks_gap_and_summary);
+    ORB_TEST_RUN(test_meeting_worker_no_nvs_calls_and_releases_session_buffers);
+    ORB_TEST_RUN(test_meeting_preflight_abort_and_summary_boundaries);
+    ORB_TEST_RUN(test_meeting_handshake_buffering_stop_drain_and_genuine_outage_gap);
     ORB_TEST_SUMMARY("test_meeting_live");
 }
 #endif /* ORB_TEST_SIM_NET_WS */

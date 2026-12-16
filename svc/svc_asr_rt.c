@@ -480,58 +480,83 @@ static void asr_ws_tx_result_cb(orb_ws_t *ws, const orb_ws_tx_result_t *res, voi
     svc_asr_rt_handle_tx_result((svc_asr_rt_t *)user_data, res);
 }
 
+static void asr_secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+typedef struct {
+    char key_buf[256];
+    char url[1024];
+    char model_enc[160];
+    char kt_enc[512];
+    char auth_val[300];
+} asr_rt_start_scratch_t;
+
 svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
 {
     const char *base = (cfg && cfg->base_url) ? cfg->base_url : SVC_ASR_RT_DEFAULT_BASE;
     const char *model = (cfg && cfg->model) ? cfg->model : SVC_ASR_RT_DEFAULT_MODEL;
 
-    char key_buf[256] = {0};
-    const char *key = (cfg && cfg->api_key && cfg->api_key[0]) ? cfg->api_key : NULL;
-    if (!key) {
-        if (!orb_net_get_api_key(key_buf, sizeof(key_buf))) {
-            return NULL;
-        }
-        key = key_buf;
+    asr_rt_start_scratch_t *sc = (asr_rt_start_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) {
+        return NULL;
     }
 
-    char url[1024];
-    char model_enc[160];
-    svc_url_encode(model, model_enc, sizeof(model_enc));
+    const char *key = (cfg && cfg->api_key && cfg->api_key[0]) ? cfg->api_key : NULL;
+    if (!key) {
+        if (!orb_net_get_api_key(sc->key_buf, sizeof(sc->key_buf))) {
+            asr_secure_zero(sc, sizeof(*sc));
+            orb_net_free(sc);
+            return NULL;
+        }
+        key = sc->key_buf;
+    }
+
+    svc_url_encode(model, sc->model_enc, sizeof(sc->model_enc));
 
     if (cfg && cfg->keyterms && cfg->keyterm_count > 0) {
         cJSON *arr = cJSON_CreateArray();
-        for (size_t i = 0; i < cfg->keyterm_count; i++) {
-            if (cfg->keyterms[i]) {
-                cJSON_AddItemToArray(arr, cJSON_CreateString(cfg->keyterms[i]));
+        if (arr) {
+            for (size_t i = 0; i < cfg->keyterm_count; i++) {
+                if (cfg->keyterms[i]) {
+                    cJSON_AddItemToArray(arr, cJSON_CreateString(cfg->keyterms[i]));
+                }
+            }
+            char *kt_json = cJSON_PrintUnformatted(arr);
+            cJSON_Delete(arr);
+            if (kt_json) {
+                svc_url_encode(kt_json, sc->kt_enc, sizeof(sc->kt_enc));
+                free(kt_json);
             }
         }
-        char *kt_json = cJSON_PrintUnformatted(arr);
-        cJSON_Delete(arr);
-        char kt_enc[512] = {0};
-        if (kt_json) {
-            svc_url_encode(kt_json, kt_enc, sizeof(kt_enc));
-            free(kt_json);
-        }
-        snprintf(url, sizeof(url), "%s?model=%s&keyterms=%s", base, model_enc, kt_enc);
+        snprintf(sc->url, sizeof(sc->url), "%s?model=%s&keyterms=%s",
+                 base, sc->model_enc, sc->kt_enc);
     } else {
-        snprintf(url, sizeof(url), "%s?model=%s", base, model_enc);
+        snprintf(sc->url, sizeof(sc->url), "%s?model=%s", base, sc->model_enc);
     }
 
     svc_asr_rt_t *asr = (svc_asr_rt_t *)orb_net_calloc(1, sizeof(svc_asr_rt_t));
     if (!asr) {
-        memset(key_buf, 0, sizeof(key_buf));
+        asr_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         return NULL;
     }
 #ifdef ESP_PLATFORM
     asr->mu = xSemaphoreCreateMutex();
     if (!asr->mu) {
-        memset(key_buf, 0, sizeof(key_buf));
+        asr_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         orb_net_free(asr);
         return NULL;
     }
 #else
     if (pthread_mutex_init(&asr->mu, NULL) != 0) {
-        memset(key_buf, 0, sizeof(key_buf));
+        asr_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
         orb_net_free(asr);
         return NULL;
     }
@@ -542,15 +567,14 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
         asr->user_data = cfg->user_data;
     }
 
-    char auth_val[300];
-    snprintf(auth_val, sizeof(auth_val), "Bearer %s", key);
+    snprintf(sc->auth_val, sizeof(sc->auth_val), "Bearer %s", key);
     orb_http_header_t hdrs[1] = {
-        {.name = "Authorization", .value = auth_val},
+        {.name = "Authorization", .value = sc->auth_val},
     };
 
     orb_ws_config_t wcfg;
     memset(&wcfg, 0, sizeof(wcfg));
-    wcfg.url = url;
+    wcfg.url = sc->url;
     wcfg.headers = hdrs;
     wcfg.header_count = 1;
     wcfg.connect_timeout_ms = (cfg && cfg->connect_timeout_ms) ? cfg->connect_timeout_ms : 10000;
@@ -558,10 +582,13 @@ svc_asr_rt_t *svc_asr_rt_start(const svc_asr_rt_config_t *cfg)
     wcfg.on_event = asr_ws_event_cb;
     wcfg.on_tx_result = asr_ws_tx_result_cb;
     wcfg.user_data = asr;
+    /* Meeting ASR requires lossless backpressure (no stale eviction) and strict FIFO wire order
+     * so session.stop never overtakes queued tail input_audio_buffer.append frames. */
+    wcfg.lossless_audio_tx = true;
 
     asr->ws = orb_ws_connect(&wcfg);
-    memset(key_buf, 0, sizeof(key_buf));
-    memset(auth_val, 0, sizeof(auth_val));
+    asr_secure_zero(sc, sizeof(*sc));
+    orb_net_free(sc);
 
     if (!asr->ws) {
 #ifdef ESP_PLATFORM

@@ -44,6 +44,7 @@ REQUIRED_TASK_ENTRIES: tuple[str, ...] = (
     "audio_play_task",
     "lvgl_worker",
     "frm_worker_task_fn",
+    "mtg_worker_task_fn",
 )
 
 # Prebuilt third-party library functions with known bounded VLAs whose stack cost
@@ -193,6 +194,36 @@ FUNCTION_LIMITS: dict[str, int] = {
     "transcode_png_streaming_pass": 192,
     "transcode_png_full_fallback": 288,
     "orb_frame_jpeg_decode_512": 384,
+    # Meeting Notes UI & FATFS retention on LVGL Internal SRAM stack (8192 B)
+    "meeting_on_enter": 512,
+    "meeting_on_exit": 128,
+    "meeting_on_tick": 128,
+    "ensure_idle_glow_buf": 128,
+    "meeting_live_start": 160,
+    "meeting_live_stop": 128,
+    "mtg_ui_async_cb": 128,
+    "write_note_md_on_lvgl_thread": 256,
+    "orb_meeting_notes_enforce_limits": 320,
+    "scan_notes_sorted": 256,
+    "orb_meeting_notes_reclaim_bytes": 320,
+    "orb_meeting_notes_wipe_all": 320,
+    # Meeting Notes live worker, realtime ASR & streaming LLM (8192 B PSRAM stack / WS RX stack)
+    "mtg_worker_task_fn": 128,
+    "mtg_worker_loop": 160,
+    "worker_start_recording": 160,
+    "worker_stop_and_summarize": 320,
+    "worker_abort_recording": 128,
+    "mtg_finish_asr_session": 160,
+    "mtg_drain_recording_uplink": 128,
+    "extract_title_and_bullets": 160,
+    "append_summary_gap_notice": 192,
+    "svc_asr_rt_start": 160,
+    "svc_asr_rt_handle_text_event": 256,
+    "asr_ws_event_cb": 128,
+    "on_asr_segment": 256,
+    "svc_llm_summarize_meeting": 128,
+    "svc_llm_chat_stream": 256,
+    "orb_http_post_json_stream": 320,
 }
 
 
@@ -683,6 +714,95 @@ CALL_CHAINS: tuple[CallChainSpec, ...] = (
         ),
         notes="PSRAM stack; svc_asr_file_transcribe_wav was 704 B and orb_http_post_multipart 960 B before heap offload.",
     ),
+    CallChainSpec(
+        name="Meeting live start recording -> ASR WS connect",
+        task_name="orb_meeting_live",
+        max_static_bytes=1000,
+        leaf_reserve_bytes=2560,
+        chain=(
+            "mtg_worker_task_fn",
+            "mtg_worker_loop",
+            "worker_start_recording",
+            "svc_asr_rt_start",
+            "orb_ws_connect",
+            "esp_websocket_client_init",
+        ),
+        notes="PSRAM stack; previously 7,440 B static (mtg_worker_loop 5,024 B + svc_asr_rt_start 2,048 B) causing instant 8 KiB stack overflow.",
+    ),
+    CallChainSpec(
+        name="Meeting live stop -> Nex-N2.6 LLM HTTPS SSE summarize",
+        task_name="orb_meeting_live",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=4096,
+        chain=(
+            "mtg_worker_task_fn",
+            "mtg_worker_loop",
+            "worker_stop_and_summarize",
+            "svc_llm_summarize_meeting",
+            "svc_llm_chat_stream",
+            "orb_http_post_json_stream",
+        ),
+        notes="PSRAM stack; previously 6,208 B static before heap offload; reserve covers mbedTLS + LwIP + SSE streaming.",
+    ),
+    CallChainSpec(
+        name="Meeting live stop -> summary extract & gap notice",
+        task_name="orb_meeting_live",
+        max_static_bytes=1000,
+        leaf_reserve_bytes=2048,
+        chain=(
+            "mtg_worker_task_fn",
+            "mtg_worker_loop",
+            "worker_stop_and_summarize",
+            "extract_title_and_bullets",
+        ),
+        notes="PSRAM stack; title/bullets extraction offloaded to PSRAM scratch (previously inlined into 5,024 B mtg_worker_loop).",
+    ),
+    CallChainSpec(
+        name="LVGL enter Meeting app + idle glow LUT",
+        task_name="lvgl",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "lvgl_worker",
+            "ui_timer_cb",
+            "orb_ui_tick",
+            "orb_ui_enter_app",
+            "meeting_on_enter",
+            "ensure_idle_glow_buf",
+        ),
+        notes="Internal SRAM stack; LUT glow builder + 5-page Meeting UI init.",
+    ),
+    CallChainSpec(
+        name="LVGL Meeting note write -> retention scan",
+        task_name="lvgl",
+        max_static_bytes=1200,
+        leaf_reserve_bytes=3072,
+        chain=(
+            "lvgl_worker",
+            "mtg_ui_async_cb",
+            "write_note_md_on_lvgl_thread",
+            "orb_meeting_notes_enforce_limits",
+            "scan_notes_sorted",
+        ),
+        notes="Internal SRAM stack; scan_notes_sorted was 1,312 B before heap offload; reserve covers FATFS + Wear Levelling + Flash.",
+    ),
+    CallChainSpec(
+        name="WS RX Meeting ASR transcript event -> on_asr_segment",
+        task_name="websocket_task",
+        max_static_bytes=1400,
+        leaf_reserve_bytes=2048,
+        chain=(
+            "esp_websocket_client_task",
+            "esp_websocket_client_recv",
+            "esp_websocket_client_dispatch_event",
+            "esp_event_loop_run",
+            "ws_event_handler",
+            "asr_ws_event_cb",
+            "svc_asr_rt_handle_text_event",
+            "on_asr_segment",
+        ),
+        notes="Internal SRAM stack; JSON segment decode + UI async push.",
+    ),
 )
 
 
@@ -809,6 +929,7 @@ def load_task_stack_budgets(
     """Resolve task stack sizes from authoritative C definitions & sdkconfig."""
     moss_src = repo_root / "ui/apps/moss/orb_moss_live.c"
     frame_src = repo_root / "ui/apps/frame/orb_frame_live.c"
+    meeting_src = repo_root / "ui/apps/meeting/orb_meeting_live.c"
     ws_src = repo_root / "firmware/components/orb_net/orb_net_ws.c"
     wifi_src = repo_root / "firmware/components/orb_net/orb_net_wifi.c"
     audio_src = repo_root / "firmware/components/orb_hal/orb_hal_audio.c"
@@ -825,6 +946,7 @@ def load_task_stack_budgets(
 
     moss_stack = _extract_c_macro(moss_src, "MOSS_WORKER_STACK_BYTES")
     frame_stack = _extract_c_macro(frame_src, "FRM_WORKER_STACK_BYTES")
+    meeting_stack = _extract_c_macro(meeting_src, "MTG_WORKER_STACK_BYTES")
     ws_tx_stack = _extract_c_macro(ws_src, "ORB_WS_TX_TASK_STACK")
     net_evt_stack = _extract_c_macro(wifi_src, "ORB_NET_EVT_TASK_STACK_BYTES")
     afe_feed_stack = _extract_c_macro(audio_src, "ORB_AFE_FEED_STACK_BYTES")
@@ -927,6 +1049,12 @@ def load_task_stack_budgets(
             stack_bytes=frame_stack,
             stack_region="PSRAM",
             source_desc="ui/apps/frame/orb_frame_live.c (FRM_WORKER_STACK_BYTES)",
+        ),
+        "orb_meeting_live": TaskBudget(
+            task_name="orb_meeting_live",
+            stack_bytes=meeting_stack,
+            stack_region="PSRAM",
+            source_desc="ui/apps/meeting/orb_meeting_live.c (MTG_WORKER_STACK_BYTES)",
         ),
     }
 

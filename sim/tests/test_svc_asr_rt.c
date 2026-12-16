@@ -840,6 +840,137 @@ static void test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipt
     ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
 }
 
+static void test_fw_orb_net_ws_lossless_audio_backpressure_and_fifo_order(void)
+{
+    /* Meeting ASR enables lossless_audio_tx = true:
+     *  1. Full audio queue MUST return ORB_NET_ERR_QUEUE_FULL (0 stale evictions!)
+     *  2. Control frame (session.stop) MUST still enqueue using reserved control quota
+     *  3. Wire order MUST be strict FIFO: ALL queued audio frames hit wire BEFORE session.stop
+     *     (preventing server close 1002 "invalid client event" and tail-word truncation)
+     *  4. Abrupt close detaches queued lossless FIFO frames in FIFO order with DROPPED receipts */
+    fw_ws_harness_reset();
+    fw_ws_r9_obs_t obs;
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+
+    orb_ws_config_t cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.url = "ws://127.0.0.1:9999/realtime";
+    cfg.on_event = fw_ws_r9_on_event;
+    cfg.on_tx_result = fw_ws_r9_on_tx_result;
+    cfg.user_data = &obs;
+    cfg.lossless_audio_tx = true;
+
+    orb_ws_t *ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) fw_ws_sleep_ms(5);
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    /* Hold TX gate on a priming audio frame so the lossless queue fills deterministically */
+    fw_ws_set_tx_gate(true);
+    const char *prime = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"PRIME\"}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, prime, strlen(prime), ORB_WS_TX_AUDIO), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) < 1; i++) fw_ws_sleep_ms(5);
+
+    /* Fill all ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS (24) queued audio slots with distinct first bytes */
+    char audio_frame[256];
+    for (uint32_t i = 0; i < ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS; i++) {
+        int n = snprintf(audio_frame, sizeof(audio_frame),
+                         "%c{\"type\":\"input_audio_buffer.append\",\"seq\":%u}",
+                         (char)('A' + (i % 24U)), (unsigned)i);
+        ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, audio_frame, (size_t)n, ORB_WS_TX_AUDIO), ORB_NET_OK);
+    }
+
+    /* 25th queued audio frame MUST be rejected with QUEUE_FULL (NOT evicting oldest frame!) */
+    const char *overflow = "Z{\"type\":\"input_audio_buffer.append\",\"seq\":99}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, overflow, strlen(overflow), ORB_WS_TX_AUDIO),
+                    ORB_NET_ERR_QUEUE_FULL);
+
+    /* Reserved control quota still accepts session.stop immediately even while audio queue is full */
+    const char *stop_msg = "{\"type\":\"session.stop\"}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, stop_msg, strlen(stop_msg)), ORB_NET_OK);
+
+    /* Release TX gate and wait for all 25 audio + 1 control frames to hit wire */
+    fw_ws_set_tx_gate(false);
+    const uint32_t expected_audio = ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS + 1U;
+    for (int i = 0; i < 300; i++) {
+        if ((uint32_t)atomic_load(&obs.tx_sent_audio) >= expected_audio &&
+            atomic_load(&obs.tx_sent_ctrl) >= 1) {
+            break;
+        }
+        fw_ws_sleep_ms(5);
+    }
+
+    orb_ws_tx_stats_t st;
+    ORB_TEST_CHECK(fw_orb_ws_get_tx_stats(ws, &st));
+    ORB_TEST_EQ_INT(st.dropped_audio_stale, 0);
+    ORB_TEST_EQ_INT(st.rejected_queue_full, 1);
+    ORB_TEST_EQ_INT(st.sent_audio, (int)expected_audio);
+    ORB_TEST_EQ_INT(st.sent_control, 1);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_dropped_audio), 0);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_audio), (int)expected_audio);
+    ORB_TEST_EQ_INT(atomic_load(&obs.tx_sent_ctrl), 1);
+
+    /* Verify strict wire order: prime -> A..X (24 queued audio frames) -> '{' (session.stop) LAST! */
+    pthread_mutex_lock(&g_fw_ws.trace_mu);
+    ORB_TEST_EQ_INT(g_fw_ws.sent_log_len, expected_audio + 1U);
+    ORB_TEST_EQ_INT(g_fw_ws.sent_log[0].first_byte, (uint8_t)'{'); /* prime */
+    for (uint32_t i = 0; i < ORB_WS_TX_LOSSLESS_AUDIO_MAX_ITEMS; i++) {
+        ORB_TEST_EQ_INT(g_fw_ws.sent_log[1U + i].first_byte, (uint8_t)('A' + (i % 24U)));
+    }
+    ORB_TEST_EQ_INT(g_fw_ws.sent_log[expected_audio].first_byte, (uint8_t)'{');
+    ORB_TEST_EQ_INT(g_fw_ws.sent_log[expected_audio].len, (int)strlen(stop_msg));
+    pthread_mutex_unlock(&g_fw_ws.trace_mu);
+
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
+
+    /* Subcase B: Abrupt write failure on lossless FIFO detaches queued audio + stop in strict FIFO order */
+    fw_ws_harness_reset();
+    memset(&obs, 0, sizeof(obs));
+    pthread_mutex_init(&obs.log_mu, NULL);
+    ws = fw_orb_ws_connect(&cfg);
+    ORB_TEST_CHECK(ws != NULL);
+    for (int i = 0; i < 100 && !atomic_load(&obs.connected); i++) fw_ws_sleep_ms(5);
+    ORB_TEST_CHECK(atomic_load(&obs.connected));
+
+    fw_ws_set_tx_gate(true);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, prime, strlen(prime), ORB_WS_TX_AUDIO), ORB_NET_OK);
+    for (int i = 0; i < 100 && atomic_load(&g_fw_ws.tx_entered_send) < 1; i++) fw_ws_sleep_ms(5);
+    const char *a2 = "{\"type\":\"input_audio_buffer.append\",\"audio\":\"BBBB\"}";
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text_ex(ws, a2, strlen(a2), ORB_WS_TX_AUDIO), ORB_NET_OK);
+    ORB_TEST_EQ_INT(fw_orb_ws_send_text(ws, stop_msg, strlen(stop_msg)), ORB_NET_OK);
+
+    pthread_mutex_lock(&g_fw_ws.gate_mu);
+    g_fw_ws.send_return_zero_next = 1; /* Aborts connection on prime frame */
+    g_fw_ws.hold_tx_gate = false;
+    pthread_cond_broadcast(&g_fw_ws.gate_cv);
+    pthread_mutex_unlock(&g_fw_ws.gate_mu);
+
+    for (int i = 0; i < 200; i++) {
+        pthread_mutex_lock(&obs.log_mu);
+        size_t cnt = obs.outcome_count;
+        pthread_mutex_unlock(&obs.log_mu);
+        if (cnt >= 3 && atomic_load(&obs.closed_events) >= 1) break;
+        fw_ws_sleep_ms(5);
+    }
+
+    pthread_mutex_lock(&obs.log_mu);
+    ORB_TEST_EQ_INT(obs.outcome_count, 3);
+    ORB_TEST_EQ_INT(obs.outcomes[0], ORB_WS_TX_OUTCOME_FAILED);
+    ORB_TEST_EQ_INT(obs.classes[0], ORB_WS_TX_AUDIO);
+    ORB_TEST_EQ_INT(obs.outcomes[1], ORB_WS_TX_OUTCOME_DROPPED);
+    ORB_TEST_EQ_INT(obs.classes[1], ORB_WS_TX_AUDIO);
+    ORB_TEST_EQ_INT(obs.outcomes[2], ORB_WS_TX_OUTCOME_DROPPED);
+    ORB_TEST_EQ_INT(obs.classes[2], ORB_WS_TX_CONTROL);
+    pthread_mutex_unlock(&obs.log_mu);
+
+    fw_orb_ws_destroy(ws);
+    pthread_mutex_destroy(&obs.log_mu);
+    ORB_TEST_EQ_INT(atomic_load(&g_fw_ws.uaf_violations), 0);
+}
+
 int main(void)
 {
     ORB_TEST_RUN(test_asr_probe_jsonl_replay);
@@ -850,5 +981,6 @@ int main(void)
     ORB_TEST_RUN(test_asr_stop_enqueued_vs_sent_frame_correlation_and_drop_on_close);
     ORB_TEST_RUN(test_asr_audio_tx_receipt_failed_dropped_and_destroy_settlement);
     ORB_TEST_RUN(test_fw_orb_net_ws_zero_and_short_write_and_incomplete_close_receipts);
+    ORB_TEST_RUN(test_fw_orb_net_ws_lossless_audio_backpressure_and_fifo_order);
     ORB_TEST_SUMMARY("test_svc_asr_rt");
 }

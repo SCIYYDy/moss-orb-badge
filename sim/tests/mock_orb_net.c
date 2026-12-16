@@ -54,6 +54,7 @@ static mock_fifo_item_t s_fifo[MOCK_MAX_FIFO];
 static size_t           s_fifo_head = 0;
 static size_t           s_fifo_count = 0;
 static size_t           s_fifo_audio_count = 0;
+static int              s_rt_ps_refs = 0;
 
 void mock_ws_clear_tx(void)
 {
@@ -88,6 +89,7 @@ void mock_net_reset(void)
     s_sync_ctrl_fail_err = ORB_NET_ERR_IO;
 
     s_fifo_enabled = false;
+    s_rt_ps_refs = 0;
     s_fifo_max_items = 48;
     s_fifo_audio_max_items = 32;
     s_fifo_head = 0;
@@ -453,5 +455,16 @@ bool orb_ws_get_tx_stats(const orb_ws_t *ws, orb_ws_tx_stats_t *out)
     return true;
 }
 
-void orb_net_set_realtime_ps(bool enable) { (void)enable; }
-bool orb_net_is_realtime_ps_active(void) { return false; }
+void orb_net_set_realtime_ps(bool enable)
+{
+    if (enable) {
+        s_rt_ps_refs++;
+    } else if (s_rt_ps_refs > 0) {
+        s_rt_ps_refs--;
+    }
+}
+
+bool orb_net_is_realtime_ps_active(void)
+{
+    return s_rt_ps_refs > 0;
+}

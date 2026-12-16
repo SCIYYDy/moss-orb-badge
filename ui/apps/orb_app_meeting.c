@@ -132,6 +132,8 @@ typedef struct {
     lv_obj_t *err_wrap;
     lv_obj_t *err_hint_lbl;
     lv_obj_t *err_save_btn;
+    lv_obj_t *err_save_lbl;
+    char      err_msg[64];
 
     /* Generating widgets */
     lv_obj_t *gen_arc_pri;
@@ -171,7 +173,6 @@ typedef struct {
 
 static const orb_meeting_backend_t *s_backend = NULL;
 static mt_summary_data_t            s_last;
-static bool                         s_last_loaded = false;
 static mt_ctx_t                     s_mt;
 static lv_draw_buf_t               *s_idle_glow_buf = NULL;
 
@@ -233,13 +234,53 @@ static void format_speaker_tag(const char *raw, char *out, size_t out_sz)
     }
 }
 
-static void ensure_idle_glow_buf(void)
+static void destroy_idle_glow_buf(void)
+{
+    if (s_mt.idle_glow) {
+        lv_image_set_src(s_mt.idle_glow, NULL);
+    }
+    if (s_idle_glow_buf) {
+        lv_draw_buf_destroy(s_idle_glow_buf);
+        s_idle_glow_buf = NULL;
+    }
+}
+
+static __attribute__((noinline)) void ensure_idle_glow_buf(void)
 {
     if (s_idle_glow_buf) return;
     const int size = 196;
     const float half = (float)size * 0.5f;
     s_idle_glow_buf = lv_draw_buf_create(size, size, LV_COLOR_FORMAT_ARGB8888, 0);
     if (!s_idle_glow_buf) return;
+
+    /* Precompute 1D radial LUT over r^2 in [0, 1] (256 bins) so we run 256 sqrtf/expf
+     * calls instead of 38,416 per enter (~40x faster on ESP32-S3, ~3 ms vs ~131 ms). */
+    typedef struct {
+        float rf;
+        float gf;
+        float bf;
+        uint8_t a;
+    } glow_lut_t;
+    glow_lut_t *lut = (glow_lut_t *)lv_malloc(256 * sizeof(glow_lut_t));
+    if (!lut) {
+        lv_draw_buf_destroy(s_idle_glow_buf);
+        s_idle_glow_buf = NULL;
+        return;
+    }
+    for (int i = 0; i < 256; i++) {
+        float r2 = ((float)i + 0.5f) / 256.0f;
+        float r  = sqrtf(r2);
+        if (r >= 1.0f) {
+            lut[i] = (glow_lut_t){0.0f, 0.0f, 0.0f, 0};
+        } else {
+            float mix = clampf_mt(r * 1.15f, 0.0f, 1.0f);
+            lut[i].rf = 1.00f * (1.0f - mix) + 0.486f * mix;
+            lut[i].gf = 0.302f * (1.0f - mix) + 0.361f * mix;
+            lut[i].bf = 0.369f * (1.0f - mix) + 1.00f * mix;
+            float a   = 0.54f * expf(-2.9f * r2) * (1.0f - r);
+            lut[i].a  = (uint8_t)lroundf(clampf_mt(a, 0.0f, 1.0f) * 255.0f);
+        }
+    }
 
     static const float bayer4[4][4] = {
         { 0.0f / 16.0f,  8.0f / 16.0f,  2.0f / 16.0f, 10.0f / 16.0f},
@@ -248,35 +289,35 @@ static void ensure_idle_glow_buf(void)
         {15.0f / 16.0f,  7.0f / 16.0f, 13.0f / 16.0f,  5.0f / 16.0f},
     };
 
+    const float inv_half2 = 1.0f / (half * half);
     for (int y = 0; y < size; y++) {
+        float dy = ((float)y + 0.5f) - half;
+        float dy2 = dy * dy;
         lv_color32_t *row = (lv_color32_t *)(s_idle_glow_buf->data +
                                              (uint32_t)y * s_idle_glow_buf->header.stride);
         for (int x = 0; x < size; x++) {
             float dx = ((float)x + 0.5f) - half;
-            float dy = ((float)y + 0.5f) - half;
-            float r = sqrtf(dx * dx + dy * dy) / half;
-            if (r >= 1.0f) {
+            float r2 = (dx * dx + dy2) * inv_half2;
+            if (r2 >= 1.0f) {
                 row[x] = (lv_color32_t){0, 0, 0, 0};
                 continue;
             }
-            float mix = clampf_mt(r * 1.15f, 0.0f, 1.0f);
-            float rf = 1.00f * (1.0f - mix) + 0.486f * mix;
-            float gf = 0.302f * (1.0f - mix) + 0.361f * mix;
-            float bf = 0.369f * (1.0f - mix) + 1.00f * mix;
-            float a  = 0.54f * expf(-2.9f * r * r) * (1.0f - r);
-            float d  = (bayer4[y & 3][x & 3] - 0.5f) * (1.0f / 36.0f);
-            row[x].red   = (uint8_t)lroundf(clampf_mt(rf + d, 0.0f, 1.0f) * 255.0f);
-            row[x].green = (uint8_t)lroundf(clampf_mt(gf + d * 0.5f, 0.0f, 1.0f) * 255.0f);
-            row[x].blue  = (uint8_t)lroundf(clampf_mt(bf + d, 0.0f, 1.0f) * 255.0f);
-            row[x].alpha = (uint8_t)lroundf(clampf_mt(a, 0.0f, 1.0f) * 255.0f);
+            int idx = (int)(r2 * 256.0f);
+            if (idx < 0) idx = 0;
+            if (idx > 255) idx = 255;
+            const glow_lut_t *g = &lut[idx];
+            float d = (bayer4[y & 3][x & 3] - 0.5f) * (1.0f / 36.0f);
+            row[x].red   = (uint8_t)lroundf(clampf_mt(g->rf + d, 0.0f, 1.0f) * 255.0f);
+            row[x].green = (uint8_t)lroundf(clampf_mt(g->gf + d * 0.5f, 0.0f, 1.0f) * 255.0f);
+            row[x].blue  = (uint8_t)lroundf(clampf_mt(g->bf + d, 0.0f, 1.0f) * 255.0f);
+            row[x].alpha = g->a;
         }
     }
+    lv_free(lut);
 }
 
 static void load_last_meeting_from_kv(void)
 {
-    if (s_last_loaded) return;
-    s_last_loaded = true;
     memset(&s_last, 0, sizeof(s_last));
 
     if (orb_platform_kv_get_str(MT_KV_LAST_TITLE, s_last.title, sizeof(s_last.title)) &&
@@ -563,8 +604,8 @@ static void refresh_summary_views(void)
     }
 
     const char *url = (s_last.url[0] != '\0') ? s_last.url : "http://192.168.4.1/";
-    lv_qrcode_set_data(s_mt.sum_qr, url);
-    lv_qrcode_set_data(s_mt.zoom_qr, url);
+    if (s_mt.sum_qr) lv_qrcode_set_data(s_mt.sum_qr, url);
+    if (s_mt.zoom_qr) lv_qrcode_set_data(s_mt.zoom_qr, url);
 }
 
 static void show_qr_zoom(bool zoomed)
@@ -669,14 +710,25 @@ static void apply_ui_state(orb_meeting_state_t next)
             lv_obj_set_style_border_color(s_mt.live_status_pill, orb_color_hex(0xFF4D5E), 0);
             lv_obj_set_style_bg_color(s_mt.live_status_dot, orb_color_hex(0xFF4D5E), 0);
             lv_obj_set_style_text_color(s_mt.live_status_lbl, orb_color_hex(0xFF9AA4), 0);
-            lv_label_set_text(s_mt.live_status_lbl, "网络未恢复");
+            lv_label_set_text(s_mt.live_status_lbl,
+                              s_mt.err_msg[0] != '\0' ? s_mt.err_msg : "网络未恢复");
 
             lv_obj_add_flag(s_mt.stop_wrap, LV_OBJ_FLAG_HIDDEN);
             lv_obj_remove_flag(s_mt.err_wrap, LV_OBJ_FLAG_HIDDEN);
-            {
+            if (s_mt.seg_count > 0) {
                 char hbuf[48];
                 snprintf(hbuf, sizeof(hbuf), "已保留 %u 段识别文字", (unsigned)s_mt.seg_count);
                 lv_label_set_text(s_mt.err_hint_lbl, hbuf);
+                if (s_mt.err_save_lbl) lv_label_set_text(s_mt.err_save_lbl, "保存已有内容");
+            } else {
+                const char *hint = "请检查网络后重试";
+                if (strstr(s_mt.err_msg, "Key") != NULL) {
+                    hint = "请先在设置中配置 Key";
+                } else if (strstr(s_mt.err_msg, "Wi-Fi") != NULL) {
+                    hint = "请先连接 Wi-Fi 后重试";
+                }
+                lv_label_set_text(s_mt.err_hint_lbl, hint);
+                if (s_mt.err_save_lbl) lv_label_set_text(s_mt.err_save_lbl, "返回");
             }
             update_drop_pill_visibility();
             update_live_caret();
@@ -705,6 +757,9 @@ static void on_rec_btn_clicked(lv_event_t *e)
 {
     (void)e;
     if (!s_mt.active || s_mt.state != ORB_MEETING_STATE_IDLE) return;
+    /* Guard against accidental touch pass-through during the 240 ms enter fade-in */
+    if (s_mt.root && lv_obj_get_style_opa(s_mt.root, 0) < 200) return;
+    s_mt.err_msg[0] = '\0';
     orb_feedback(ORB_FB_TICK, s_mt.idle_rec_btn);
     const orb_meeting_backend_t *be = orb_meeting_get_backend();
     if (be && be->start) {
@@ -716,6 +771,7 @@ static void on_prev_card_clicked(lv_event_t *e)
 {
     (void)e;
     if (!s_mt.active || s_mt.state != ORB_MEETING_STATE_IDLE || !s_last.valid) return;
+    if (s_mt.root && lv_obj_get_style_opa(s_mt.root, 0) < 200) return;
     orb_feedback(ORB_FB_TICK, s_mt.idle_prev_card);
     apply_ui_state(ORB_MEETING_STATE_SUMMARY);
 }
@@ -756,24 +812,33 @@ static void on_save_partial_clicked(lv_event_t *e)
     (void)e;
     if (!s_mt.active || s_mt.state != ORB_MEETING_STATE_ERROR) return;
 
-    memset(&s_last, 0, sizeof(s_last));
-    s_last.valid = true;
-    s_last_loaded = true;
-    snprintf(s_last.title, sizeof(s_last.title), "未完成会议录音（已保存）");
-    format_wall_time_short(s_last.time_str, sizeof(s_last.time_str));
-    for (size_t i = 0; i < ORB_MEETING_MAX_BULLETS && i < s_mt.seg_count; i++) {
-        size_t idx = s_mt.seg_count > ORB_MEETING_MAX_BULLETS
-                         ? (s_mt.seg_count - ORB_MEETING_MAX_BULLETS + i)
-                         : i;
-        snprintf(s_last.bullets[s_last.bullet_count], sizeof(s_last.bullets[0]),
-                 "%s", s_mt.segs[idx].text);
-        s_last.bullet_count++;
+    if (s_mt.seg_count > 0) {
+        memset(&s_last, 0, sizeof(s_last));
+        s_last.valid = true;
+        snprintf(s_last.title, sizeof(s_last.title), "未完成会议录音（已保存）");
+        format_wall_time_short(s_last.time_str, sizeof(s_last.time_str));
+        for (size_t i = 0; i < ORB_MEETING_MAX_BULLETS && i < s_mt.seg_count; i++) {
+            size_t idx = s_mt.seg_count > ORB_MEETING_MAX_BULLETS
+                             ? (s_mt.seg_count - ORB_MEETING_MAX_BULLETS + i)
+                             : i;
+            snprintf(s_last.bullets[s_last.bullet_count], sizeof(s_last.bullets[0]),
+                     "%s", s_mt.segs[idx].text);
+            s_last.bullet_count++;
+        }
+        snprintf(s_last.url, sizeof(s_last.url), "http://192.168.4.1/meetings/draft");
+        save_last_meeting_to_kv();
+        orb_feedback(ORB_FB_SUCCESS, s_mt.err_save_btn);
+    } else {
+        orb_feedback(ORB_FB_TICK, s_mt.err_save_btn);
     }
-    snprintf(s_last.url, sizeof(s_last.url), "http://192.168.4.1/meetings/draft");
-    save_last_meeting_to_kv();
 
-    orb_meeting_fake_reset();
-    orb_feedback(ORB_FB_SUCCESS, s_mt.err_save_btn);
+    const orb_meeting_backend_t *be = orb_meeting_get_backend();
+    if (be && be->abort) {
+        be->abort(be->ctx);
+    } else if (be == &orb_meeting_fake_backend) {
+        orb_meeting_fake_reset();
+    }
+    s_mt.err_msg[0] = '\0';
     apply_ui_state(ORB_MEETING_STATE_IDLE);
 }
 
@@ -1019,8 +1084,8 @@ static void build_live_page(lv_obj_t *parent)
     /* Reconnect / Error status pill */
     s_mt.live_status_pill = lv_obj_create(s_mt.page_live);
     orb_theme_style_clean(s_mt.live_status_pill);
-    lv_obj_set_size(s_mt.live_status_pill, 194, 36);
-    lv_obj_set_pos(s_mt.live_status_pill, (ORB_SCREEN_W - 194) / 2, 40);
+    lv_obj_set_size(s_mt.live_status_pill, 232, 36);
+    lv_obj_set_pos(s_mt.live_status_pill, (ORB_SCREEN_W - 232) / 2, 40);
     lv_obj_set_style_radius(s_mt.live_status_pill, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_opa(s_mt.live_status_pill, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_mt.live_status_pill, 1, 0);
@@ -1036,8 +1101,9 @@ static void build_live_page(lv_obj_t *parent)
     lv_obj_remove_flag(s_mt.live_status_dot, LV_OBJ_FLAG_CLICKABLE);
 
     s_mt.live_status_lbl = lv_label_create(s_mt.live_status_pill);
-    lv_obj_set_width(s_mt.live_status_lbl, 146);
+    lv_obj_set_width(s_mt.live_status_lbl, 184);
     lv_obj_set_pos(s_mt.live_status_lbl, 34, 6);
+    lv_label_set_long_mode(s_mt.live_status_lbl, LV_LABEL_LONG_DOT);
     lv_obj_set_style_text_align(s_mt.live_status_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_mt.live_status_lbl, ORB_FONT_BODY, 0);
 
@@ -1174,11 +1240,11 @@ static void build_live_page(lv_obj_t *parent)
     lv_obj_add_flag(s_mt.err_save_btn, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_mt.err_save_btn, on_save_partial_clicked, LV_EVENT_CLICKED, NULL);
 
-    lv_obj_t *save_lbl = lv_label_create(s_mt.err_save_btn);
-    lv_obj_set_style_text_font(save_lbl, ORB_FONT_BODY, 0);
-    lv_obj_set_style_text_color(save_lbl, orb_color_hex(0xFFFFFF), 0);
-    lv_label_set_text(save_lbl, "保存已有内容");
-    lv_obj_center(save_lbl);
+    s_mt.err_save_lbl = lv_label_create(s_mt.err_save_btn);
+    lv_obj_set_style_text_font(s_mt.err_save_lbl, ORB_FONT_BODY, 0);
+    lv_obj_set_style_text_color(s_mt.err_save_lbl, orb_color_hex(0xFFFFFF), 0);
+    lv_label_set_text(s_mt.err_save_lbl, "保存已有内容");
+    lv_obj_center(s_mt.err_save_lbl);
 }
 
 static void build_gen_page(lv_obj_t *parent)
@@ -1489,7 +1555,6 @@ void orb_meeting_push_summary(const char *title,
 {
     memset(&s_last, 0, sizeof(s_last));
     s_last.valid = true;
-    s_last_loaded = true;
 
     snprintf(s_last.title, sizeof(s_last.title), "%s",
              (title && title[0] != '\0') ? title : "会议纪要");
@@ -1515,8 +1580,9 @@ void orb_meeting_push_summary(const char *title,
 
 void orb_meeting_push_error(const char *message, bool recoverable)
 {
-    (void)message;
     if (!s_mt.active) return;
+    snprintf(s_mt.err_msg, sizeof(s_mt.err_msg), "%s",
+             (message && message[0] != '\0') ? message : "");
     orb_feedback(ORB_FB_WARN, s_mt.live_status_pill);
     apply_ui_state(recoverable ? ORB_MEETING_STATE_RECONNECTING : ORB_MEETING_STATE_ERROR);
 }
@@ -1549,9 +1615,10 @@ void orb_meeting_push_audio_drop(uint32_t dropped_frames, uint32_t dropped_ms)
 
 /* ---- orb_app_desc_t Lifecycle ---- */
 
-static void meeting_on_enter(lv_obj_t *parent)
+static __attribute__((noinline)) void meeting_on_enter(lv_obj_t *parent)
 {
     lv_memzero(&s_mt, sizeof(s_mt));
+    destroy_idle_glow_buf();
     load_last_meeting_from_kv();
 
     s_mt.active = true;
@@ -1569,17 +1636,25 @@ static void meeting_on_enter(lv_obj_t *parent)
     apply_ui_state(ORB_MEETING_STATE_IDLE);
 }
 
-static void meeting_on_exit(void)
+static __attribute__((noinline)) void meeting_on_exit(void)
 {
-    orb_power_hold(ORB_POWER_HOLD_MEETING, false);
+    orb_meeting_state_t exit_state = s_mt.state;
+    /* Disarm UI BEFORE notifying backend so synchronous push_state(GENERATING)
+     * cannot re-acquire ORB_POWER_HOLD_MEETING or touch widgets being torn down. */
+    s_mt.active = false;
+    destroy_idle_glow_buf();
+
     const orb_meeting_backend_t *be = orb_meeting_get_backend();
     if (be == &orb_meeting_fake_backend) {
         orb_meeting_fake_reset();
     } else if (be && be->stop &&
-               (s_mt.state == ORB_MEETING_STATE_RECORDING ||
-                s_mt.state == ORB_MEETING_STATE_RECONNECTING)) {
+               (exit_state == ORB_MEETING_STATE_RECORDING ||
+                exit_state == ORB_MEETING_STATE_RECONNECTING)) {
         be->stop(be->ctx);
+    } else if (be && be->abort && exit_state == ORB_MEETING_STATE_ERROR) {
+        be->abort(be->ctx);
     }
+    orb_power_hold(ORB_POWER_HOLD_MEETING, false);
     lv_memzero(&s_mt, sizeof(s_mt));
 }
 
@@ -1622,7 +1697,15 @@ static void tick_live(uint32_t dt_ms)
         }
     } else if (s_mt.state == ORB_MEETING_STATE_RECONNECTING) {
         s_mt.reconnect_ms += dt_ms;
-        if (s_mt.reconnect_ms >= MT_RECONNECT_MAX_MS) {
+        const orb_meeting_backend_t *be = orb_meeting_get_backend();
+        uint32_t ui_timeout_ms = (be == &orb_meeting_fake_backend)
+                                     ? MT_RECONNECT_MAX_MS
+                                     : (MT_RECONNECT_MAX_MS + 2000u);
+        if (s_mt.reconnect_ms >= ui_timeout_ms) {
+            if (be && be->abort && be != &orb_meeting_fake_backend) {
+                be->abort(be->ctx);
+            }
+            snprintf(s_mt.err_msg, sizeof(s_mt.err_msg), "网络未恢复");
             orb_feedback(ORB_FB_WARN, s_mt.live_status_pill);
             apply_ui_state(ORB_MEETING_STATE_ERROR);
             return;

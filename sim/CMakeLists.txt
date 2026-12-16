@@ -666,3 +666,32 @@ set_tests_properties(
     PROPERTIES ENVIRONMENT
         "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
 )
+
+# P4: Meeting Notes UI lifecycle, power-hold release, error/KV preservation & svc_llm SSE bounds tests
+add_executable(test_meeting_ui
+    tests/test_meeting_ui.c
+    ../ui/apps/orb_app_meeting.c
+    ../ui/apps/meeting/orb_meeting_fake.c
+    ../svc/svc_llm.c
+    ../ui/orb_power.c
+    ../ui/orb_theme.c
+    ../ui/fonts/orb_fonts.c
+)
+target_include_directories(test_meeting_ui PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../ui"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../svc"
+    ${CJSON_INCLUDE_DIRS}
+)
+target_link_directories(test_meeting_ui PRIVATE ${CJSON_LIBRARY_DIRS})
+target_link_libraries(test_meeting_ui PRIVATE lvgl ${CJSON_LIBRARIES} m)
+if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
+    target_compile_options(test_meeting_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
+endif()
+add_test(NAME meeting_ui COMMAND test_meeting_ui WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/..")
+set_tests_properties(
+    meeting_ui
+    PROPERTIES ENVIRONMENT
+        "ORB_DISABLE_HOST_SECRETS=1;HOME=${_orb_ctest_empty_home};ORB_SECRETS_PATH=${_orb_ctest_empty_home}/nonexistent_secrets.env;MOSS_API_KEY="
+)

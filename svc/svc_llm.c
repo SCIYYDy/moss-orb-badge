@@ -109,6 +109,23 @@ static bool sse_handle_line(sse_parser_t *p, const char *line, size_t len)
     return keep_going;
 }
 
+#define LLM_SSE_LINE_MAX_CAP (128U * 1024U)
+
+static void llm_secure_zero(void *ptr, size_t len)
+{
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len--) {
+        *p++ = 0;
+    }
+}
+
+typedef struct {
+    char            key_buf[256];
+    char            auth_val[300];
+    svc_llm_stats_t local_stats;
+    sse_parser_t    parser;
+} llm_stream_scratch_t;
+
 static bool sse_chunk_cb(const uint8_t *chunk, size_t len, void *user_data)
 {
     sse_parser_t *p = (sse_parser_t *)user_data;
@@ -125,6 +142,8 @@ static bool sse_chunk_cb(const uint8_t *chunk, size_t len, void *user_data)
         }
         if (p->line_len + 2 > p->line_cap) {
             size_t new_cap = p->line_cap ? p->line_cap * 2 : 4096;
+            if (new_cap > LLM_SSE_LINE_MAX_CAP) new_cap = LLM_SSE_LINE_MAX_CAP;
+            if (p->line_len + 2 > new_cap) return false;
             char *nb = (char *)orb_net_realloc(p->line_buf, new_cap);
             if (!nb) return false;
             p->line_buf = nb;
@@ -146,9 +165,16 @@ int svc_llm_chat_stream(
 {
     if (!user_prompt) return ORB_NET_ERR_INVALID;
 
-    svc_llm_stats_t local_stats;
-    memset(&local_stats, 0, sizeof(local_stats));
-    svc_llm_stats_t *st = out_stats ? out_stats : &local_stats;
+    llm_stream_scratch_t *sc = (llm_stream_scratch_t *)orb_net_calloc(1, sizeof(*sc));
+    if (!sc) {
+        if (out_stats) {
+            memset(out_stats, 0, sizeof(*out_stats));
+            out_stats->err = ORB_NET_ERR_NOMEM;
+        }
+        return ORB_NET_ERR_NOMEM;
+    }
+
+    svc_llm_stats_t *st = out_stats ? out_stats : &sc->local_stats;
     memset(st, 0, sizeof(*st));
 
     const char *url = (cfg && cfg->url) ? cfg->url : SVC_LLM_DEFAULT_URL;
@@ -159,14 +185,15 @@ int svc_llm_chat_stream(
     uint32_t chunk_to = (cfg && cfg->chunk_timeout_ms) ? cfg->chunk_timeout_ms : 30000;
     uint32_t total_to = (cfg && cfg->total_timeout_ms) ? cfg->total_timeout_ms : 120000;
 
-    char key_buf[256] = {0};
     const char *key = (cfg && cfg->api_key && cfg->api_key[0]) ? cfg->api_key : NULL;
     if (!key) {
-        if (!orb_net_get_api_key(key_buf, sizeof(key_buf))) {
+        if (!orb_net_get_api_key(sc->key_buf, sizeof(sc->key_buf))) {
             st->err = ORB_NET_ERR_INVALID;
-            return st->err;
+            llm_secure_zero(sc, sizeof(*sc));
+            orb_net_free(sc);
+            return ORB_NET_ERR_INVALID;
         }
-        key = key_buf;
+        key = sc->key_buf;
     }
 
     cJSON *root = cJSON_CreateObject();
@@ -176,22 +203,27 @@ int svc_llm_chat_stream(
         cJSON_Delete(root);
         cJSON_Delete(msgs);
         cJSON_Delete(stream_opts);
-        memset(key_buf, 0, sizeof(key_buf));
         st->err = ORB_NET_ERR_NOMEM;
-        return st->err;
+        llm_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
+        return ORB_NET_ERR_NOMEM;
     }
 
     if (system_prompt && system_prompt[0] != '\0') {
         cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "role", "system");
-        cJSON_AddStringToObject(m, "content", system_prompt);
-        cJSON_AddItemToArray(msgs, m);
+        if (m) {
+            cJSON_AddStringToObject(m, "role", "system");
+            cJSON_AddStringToObject(m, "content", system_prompt);
+            cJSON_AddItemToArray(msgs, m);
+        }
     }
     {
         cJSON *m = cJSON_CreateObject();
-        cJSON_AddStringToObject(m, "role", "user");
-        cJSON_AddStringToObject(m, "content", user_prompt);
-        cJSON_AddItemToArray(msgs, m);
+        if (m) {
+            cJSON_AddStringToObject(m, "role", "user");
+            cJSON_AddStringToObject(m, "content", user_prompt);
+            cJSON_AddItemToArray(msgs, m);
+        }
     }
 
     cJSON_AddStringToObject(root, "model", model);
@@ -205,47 +237,45 @@ int svc_llm_chat_stream(
     char *body = cJSON_PrintUnformatted(root);
     cJSON_Delete(root);
     if (!body) {
-        memset(key_buf, 0, sizeof(key_buf));
         st->err = ORB_NET_ERR_NOMEM;
-        return st->err;
+        llm_secure_zero(sc, sizeof(*sc));
+        orb_net_free(sc);
+        return ORB_NET_ERR_NOMEM;
     }
 
-    char auth_val[300];
-    snprintf(auth_val, sizeof(auth_val), "Bearer %s", key);
+    snprintf(sc->auth_val, sizeof(sc->auth_val), "Bearer %s", key);
     orb_http_header_t hdrs[2] = {
-        {.name = "Authorization", .value = auth_val},
+        {.name = "Authorization", .value = sc->auth_val},
         {.name = "Content-Type",  .value = "application/json"},
     };
 
-    sse_parser_t parser;
-    memset(&parser, 0, sizeof(parser));
-    parser.on_content = on_content;
-    parser.user_data = user_data;
-    parser.stats = st;
-    parser.t0_ms = orb_net_now_ms();
+    sc->parser.on_content = on_content;
+    sc->parser.user_data = user_data;
+    sc->parser.stats = st;
+    sc->parser.t0_ms = orb_net_now_ms();
 
     int status = 0;
     int rc = orb_http_post_json_stream(
         url, hdrs, 2,
         body, strlen(body),
         conn_to, chunk_to, total_to,
-        sse_chunk_cb, &parser, &status
+        sse_chunk_cb, &sc->parser, &status
     );
 
-    if (parser.line_len > 0 && !parser.aborted) {
-        sse_handle_line(&parser, parser.line_buf, parser.line_len);
+    if (sc->parser.line_len > 0 && !sc->parser.aborted) {
+        sse_handle_line(&sc->parser, sc->parser.line_buf, sc->parser.line_len);
     }
-    orb_net_free(parser.line_buf);
-    free(body);
-    memset(key_buf, 0, sizeof(key_buf));
-    memset(auth_val, 0, sizeof(auth_val));
-
-    st->elapsed_ms = (uint32_t)(orb_net_now_ms() - parser.t0_ms);
+    st->elapsed_ms = (uint32_t)(orb_net_now_ms() - sc->parser.t0_ms);
     st->http_status = status;
     if (rc == ORB_NET_OK && (status < 200 || status >= 300)) {
         rc = ORB_NET_ERR_IO;
     }
     st->err = rc;
+
+    orb_net_free(sc->parser.line_buf);
+    free(body);
+    llm_secure_zero(sc, sizeof(*sc));
+    orb_net_free(sc);
     return rc;
 }
 
